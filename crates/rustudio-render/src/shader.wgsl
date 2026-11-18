@@ -2155,9 +2155,8 @@ fn vs_post(@builtin(vertex_index) i: u32) -> PostOut {
     return o;
 }
 
-// Bloom , as Studio's pyramid: a linear
-// down-sample, mip down-samples, then tent up-samples; the CPU picks the
-// pyramid size and level from the view's resolution.
+// Studio DownSampleGjoelLinearFS -> DownSampleGjoelMipFS -> UpSampleTentFS.
+// CPU size/resolution level selection: Studio.
 @group(1) @binding(2) var bloom_tex: texture_2d<f32>;
 
 fn bloom_source(hdr: vec3<f32>) -> vec3<f32> {
