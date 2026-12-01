@@ -1,12 +1,6 @@
-//! The render thread: Roblox's split of a frame's rendering between the
-//! render job and a render thread (local://threading-research.md A.2).
-//! `SurfaceController::RenderJob::stepDataModelJob` runs
-//! `Render::renderStep`, then `FunctionMarshaller::Submit(scheduleRender)`
-//! hands the frame over ("TransferControlToRenderThread"); `scheduleRender`
-//!  runs `RenderView::renderPrepare` (: the scene
-//! walk and culling, under the DataModel lock) and then
-//! `RenderView::renderPerform` (: GPU command encoding and
-//! submission) while the next jobs run, until "WaitForRenderThread".
+//! The render thread: splits a frame's rendering between prepare (scene walk,
+//! culling, and pass recording on the main thread) and perform (GPU command
+//! encoding and submission on a dedicated render thread).
 //!
 //! Here the main thread prepares: it culls, uploads and records the frame's
 //! passes. wgpu encodes the recorded passes into the driver's command
