@@ -28,6 +28,9 @@ pub const CORE_GUI_ALL: u32 = 4; // Enum.CoreGuiType.All: StarterGui::setCoreGui
 pub const CORE_GUI_TYPE_COUNT: u32 = 10; // setCoreGuiEnabled loops types 0..9
 pub const PLACE_A_GATE_MIN_MOVE: f32 = 2.0; // self-test Place A match: studs the character must cover while the harness holds W (it walked 13 in 3 s; a downed player crawls)
 pub const MOON_PHASE: f32 = 0.75; // Lighting:GetMoonPhase: Roblox's moon has no cycle; the phase is a constant (estimated)
+/// Nominal grade of Studio's one-stud walkable climb per one-stud cell.
+/// The continuous face-angle cutoff approximates the voxel boundary.
+pub const NAV_MAX_SLOPE_DEG: f32 = 45.0;
 pub const SHAPECAST_MAX_SIZE: f32 = 512.0; // FInt ShapecastMaxSize (value at ): sphere diameter (radius + radius, compared ), block / part side length
 pub const SHAPECAST_MAX_DISTANCE: f32 = 1024.0; // FInt ShapecastMaxDistance (value at ): the cast direction's length
 pub const MOUSE_RAY_LENGTH: f32 = 10000.0; // studs: how far Mouse.Hit / Mouse.Target look for terrain in Play
