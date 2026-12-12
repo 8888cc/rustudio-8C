@@ -1758,6 +1758,39 @@ mod sky_env_tests {
     use super::*;
 
     #[test]
+    fn reflection_base_matches_shader_for_any_face_size() {
+        // env_sky_lod offsets the requested roughness by the number of
+        // extra levels, including for sizes without an exact 128px mip.
+        for (size, expected) in [
+            (1, 0), (64, 0), (128, 0), (255, 0), (256, 1), (384, 1),
+            (512, 2), (900, 2), (1023, 2), (1024, 3), (1536, 3), (2048, 4),
+        ] {
+            assert_eq!(reflection_base_mip(size), expected, "face size {size}");
+        }
+    }
+
+    #[test]
+    fn plain_sky_preserves_visible_mips_and_filters_linear_radiance() {
+        // One bright face against black. The rough levels on adjacent
+        // faces must pick up light, but the base must stay byte-exact.
+        let size = 384;
+        let faces = std::array::from_fn(|f| [if f == 0 { 255 } else { 0 }, 128, 0, 255]
+            .repeat((size * size) as usize));
+        let data = cube_mips(size, &faces);
+        let stride = data.len() / 6;
+        let visible = (size * size + (size / 2).pow(2)) as usize * 4;
+        for (f, face) in data.chunks_exact(stride).enumerate() {
+            assert_eq!(&face[..visible], &rustudio_core::texture::mip_chain(size, size, &faces[f])[..visible]);
+            for p in face[visible..].chunks_exact(4) {
+                assert!(p[1].abs_diff(128) <= 4, "constant channel changed: {p:?}");
+                assert_eq!(&p[2..], &[0, 255]);
+            }
+        }
+        let adjacent = &data[2 * stride + visible..3 * stride];
+        assert!(adjacent.chunks_exact(4).any(|p| p[0] > 0));
+    }
+
+    #[test]
     fn prefilter_takes_only_six_faces_of_its_size() {
         let pre = rustudio_core::mech::ENV_PREFILTER_SIZE as usize;
         // A level of another size (a sky whose faces aren't 128 x 2^n) is
@@ -1857,7 +1890,15 @@ mod cull_tests {
     #[test]
     fn clouds_depth_test_matches_studio_composite() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::assets::resolve("rbxasset://sky/clouds.dds", None).is_none() {
+        if [
+            "rbxasset://sky/clouds.dds",
+            "rbxasset://sky/cloudAdvection.dds",
+            "rbxasset://sky/cloudDetail3D.dds",
+            "rbxasset://sky/bn.dds",
+        ]
+        .iter()
+        .any(|id| !rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file()))
+        {
             eprintln!("no Studio cloud textures, skipped");
             return;
         }
@@ -7776,7 +7817,7 @@ impl Renderer {
                 let pre = rustudio_core::mech::ENV_PREFILTER_SIZE;
                 if size >= pre * 2 {
                     let levels = mip_levels(size, size) as usize;
-                    let base = (size / pre).trailing_zeros() as usize;
+                    let base = reflection_base_mip(size) as usize;
                     let w = (size >> base) as usize;
                     let face_len: usize = (0..levels).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
                     let base_off: usize = (0..base).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
@@ -7856,7 +7897,7 @@ impl Renderer {
         };
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
-                let base = (self.sky_size / pre).trailing_zeros();
+                let base = reflection_base_mip(self.sky_size);
                 let sync = cfg!(target_arch = "wasm32") || rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
                 if sync {
                     let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
@@ -13557,7 +13598,7 @@ impl SkyEnvKey {
 }
 
 /// Evaluates Studio's `AdvSkyLinearEnvFS` (when `atmos` is `Some`) at `base_size`
-/// (128px), filters its environment mips, and
+/// or SkyLinearFS for a plain sky, filters its environment mips, and
 /// encodes each mip level as 6 contiguous RGBA8 cube faces.
 fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) -> Vec<(u32, Vec<u8>)> {
     use rustudio_core::mech as m;
@@ -13568,16 +13609,6 @@ fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) 
         return Vec::new();
     }
     let levels = mip_levels(base_size, base_size) as usize;
-    let to_lin_srgb: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2));
-    let th_srgb: [f32; 255] = std::array::from_fn(|i| ((i as f32 + 0.5) / 255.0).powf(2.2));
-    let encode_px = |lin: [f32; 3]| -> [u8; 4] {
-        [
-            th_srgb.partition_point(|&t| t <= lin[0]) as u8,
-            th_srgb.partition_point(|&t| t <= lin[1]) as u8,
-            th_srgb.partition_point(|&t| t <= lin[2]) as u8,
-            255,
-        ]
-    };
     let mut mip0 = Vec::with_capacity(6 * bw * bw);
     if let Some(g) = atmos {
         let c0 = [
@@ -13636,273 +13667,56 @@ fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) 
                 }
             }
         }
-        return sky_env_filter::filter(mip0, base_size, levels);
     } else {
+        // SkyLinearFS: square the sky texel before filtering. The visible
+        // sky shares this texture and still needs the exact original base.
         for p in base_raw.chunks_exact(4) {
-            mip0.push([to_lin_srgb[p[0] as usize], to_lin_srgb[p[1] as usize], to_lin_srgb[p[2] as usize]]);
+            let rgb = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0;
+            mip0.push((rgb * rgb * (p[3] as f32 / 255.0)).to_array());
         }
     }
-
-    let mut src: Vec<(usize, Vec<[f32; 3]>)> = Vec::with_capacity(levels);
-    src.push((bw, mip0));
-    for l in 1..levels {
-        let (pw, prev) = &src[l - 1];
-        let pw = *pw;
-        let w = (pw >> 1).max(1);
-        let mut next = Vec::with_capacity(6 * w * w);
-        for f in 0..6 {
-            let base = f * pw * pw;
-            for ty in 0..w {
-                for tx in 0..w {
-                    let (x0, y0) = (tx * 2, ty * 2);
-                    let (x1, y1) = ((x0 + 1).min(pw - 1), (y0 + 1).min(pw - 1));
-                    let s00 = prev[base + y0 * pw + x0];
-                    let s10 = prev[base + y0 * pw + x1];
-                    let s01 = prev[base + y1 * pw + x0];
-                    let s11 = prev[base + y1 * pw + x1];
-                    next.push([
-                        (s00[0] + s10[0] + s01[0] + s11[0]) * 0.25,
-                        (s00[1] + s10[1] + s01[1] + s11[1]) * 0.25,
-                        (s00[2] + s10[2] + s01[2] + s11[2]) * 0.25,
-                    ]);
-                }
-            }
-        }
-        src.push((w, next));
-    }
-    let fetch = |level: usize, d: Vec3| -> [f32; 3] {
-        let (w, px) = &src[level.min(src.len() - 1)];
-        let w = *w;
-        let (f, sc, tc) = cube_face_st(d);
-        let x = ((sc * w as f32 - 0.5).max(0.0)).min(w as f32 - 1.0);
-        let y = ((tc * w as f32 - 0.5).max(0.0)).min(w as f32 - 1.0);
-        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(w - 1));
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let at = |xx: usize, yy: usize| px[f * w * w + yy * w + xx];
-        let mut c = [0f32; 3];
-        for (xx, yy, wt) in [
-            (x0, y0, (1.0 - fx) * (1.0 - fy)),
-            (x1, y0, fx * (1.0 - fy)),
-            (x0, y1, (1.0 - fx) * fy),
-            (x1, y1, fx * fy),
-        ] {
-            let s = at(xx, yy);
-            for ch in 0..3 {
-                c[ch] += s[ch] * wt;
-            }
-        }
-        c
-    };
-    let n_samples = m::ENV_PREFILTER_SAMPLES;
-    let texel_sa = 4.0 * std::f32::consts::PI / (6.0 * (bw as f32) * (bw as f32));
-    let mut out: Vec<(u32, Vec<u8>)> = (0..levels)
-        .map(|l| {
-            let w = (base_size >> l).max(1);
-            (w, vec![255u8; 6 * (w as usize) * (w as usize) * 4])
-        })
-        .collect();
-    // Mip 0: the unfiltered clear sky.
-    for (i, lin) in src[0].1.iter().enumerate() {
-        out[0].1[i * 4..i * 4 + 4].copy_from_slice(&encode_px(*lin));
-    }
-    // Mips 1..levels: GGX-prefiltered across the 6 faces (parallel on native, sequential on wasm32).
-    let filter_face = |f: usize| -> Vec<Vec<u8>> {
-        let mut per_level = Vec::with_capacity(levels - 1);
-        for l in 1..levels {
-            let w = (base_size >> l).max(1) as usize;
-            let rough = (l as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
-            let a = rough * rough;
-            let a2 = a * a;
-            let mut bytes = vec![255u8; w * w * 4];
-            for ty in 0..w {
-                for tx in 0..w {
-                    let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
-                    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-                    let tx_ = up.cross(n).normalize();
-                    let ty_ = n.cross(tx_);
-                    let mut acc = [0f32; 3];
-                    let mut wsum = 0f32;
-                    for i in 0..n_samples {
-                        let u = (i as f32 + 0.5) / n_samples as f32;
-                        let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
-                        let phi = 2.0 * std::f32::consts::PI * v;
-                        let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
-                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                        let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
-                        let lv = h * (2.0 * cos_t) - n;
-                        let nl = n.dot(lv);
-                        if nl <= 0.0 {
-                            continue;
-                        }
-                        let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
-                        let d = a2 / (std::f32::consts::PI * dd * dd);
-                        let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
-                        let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
-                        let m0 = mip.floor() as usize;
-                        let t = mip - m0 as f32;
-                        let c0 = fetch(m0, lv);
-                        let c1 = fetch(m0 + 1, lv);
-                        for ch in 0..3 {
-                            acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
-                        }
-                        wsum += nl;
-                    }
-                    let inv = 1.0 / wsum.max(1e-6);
-                    let p = (ty * w + tx) * 4;
-                    bytes[p..p + 4].copy_from_slice(&encode_px(
-                        [acc[0] * inv, acc[1] * inv, acc[2] * inv],
-                    ));
-                }
-            }
-            per_level.push(bytes);
-        }
-        per_level
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let face_mips: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..6).map(|f| scope.spawn(move || filter_face(f))).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let face_mips: Vec<Vec<Vec<u8>>> = (0..6).map(filter_face).collect();
-    for l in 1..levels {
-        let w = out[l].0 as usize;
-        let face_bytes = w * w * 4;
-        for f in 0..6 {
-            out[l].1[f * face_bytes..(f + 1) * face_bytes].copy_from_slice(&face_mips[f][l - 1]);
-        }
-    }
-    out
+    sky_env_filter::filter(mip0, base_size, levels, atmos.is_none().then_some(base_raw))
 }
 
 /// Six square faces, each with its mip chain, layer-major (a cube upload).
 pub fn cube_mips(size: u32, faces: &[Vec<u8>; 6]) -> Vec<u8> {
-    let mut data: Vec<u8> = faces.iter().flat_map(|f| rustudio_core::texture::mip_chain(size, size, f)).collect();
-    ggx_prefilter_cube(size, &mut data);
+    if size <= 1 {
+        return faces.concat();
+    }
+    let mut data = Vec::new();
+    let base = reflection_base_mip(size);
+    let width = size >> base;
+    let offset = (0..base).map(|l| ((size >> l) as usize).pow(2) * 4).sum::<usize>();
+    let stride = (width as usize).pow(2) * 4;
+    let mut raw = Vec::with_capacity(6 * stride);
+    for face in faces {
+        let chain = rustudio_core::texture::mip_chain(size, size, face);
+        if data.is_empty() {
+            data.reserve_exact(6 * chain.len());
+        }
+        raw.extend_from_slice(&chain[offset..offset + stride]);
+        data.extend_from_slice(&chain);
+    }
+    // Keep the visible levels intact. Only the rough reflection levels
+    // below the base use Studio's linear convolution pyramid.
+    let face_len = data.len() / 6;
+    let mut dst = offset + stride;
+    for (w, pixels) in prefilter_env_mips(&raw, width, None).into_iter().skip(1) {
+        let bytes = (w as usize).pow(2) * 4;
+        for (face, src) in pixels.chunks_exact(bytes).enumerate() {
+            let start = face * face_len + dst;
+            data[start..start + bytes].copy_from_slice(src);
+        }
+        dst += bytes;
+    }
+    debug_assert_eq!(dst, face_len);
     data
 }
 
-/// Studio's PrefilteredEnvTexture: the sky at ENV_PREFILTER_SIZE px, each
-/// mip below it GGX-filtered for roughness mip / ENV_SPEC_MIP_PER_ROUGHNESS
-/// (FastConvolutionPS, Manson & Sloan's fast filtering, run per face and
-/// level; the part FS reads it at lod roughness × 5). The
-/// shader reads those levels of the skybox's own chain (lod offset by the
-/// levels above ENV_PREFILTER_SIZE), so they're replaced in place here:
-/// box-filtered levels left rough parts with sharp, glossy sky reflections.
-/// Importance-sampled GGX (α = roughness², as the FS's sun term), N = V,
-/// reading the box chain at the sample's solid angle.
-fn ggx_prefilter_cube(size: u32, data: &mut [u8]) {
-    use rustudio_core::mech as m;
-    let levels = mip_levels(size, size) as usize;
-    let base = (size.max(1) / m::ENV_PREFILTER_SIZE.min(size.max(1))).trailing_zeros() as usize;
-    if base + 1 >= levels {
-        return;
-    }
-    let to_lin: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2));
-    let th: [f32; 255] = std::array::from_fn(|i| ((i as f32 + 0.5) / 255.0).powf(2.2));
-    let to_srgb = |v: f32| th.partition_point(|&t| t <= v) as u8;
-    let face_len: usize = (0..levels).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
-    let level_off = |l: usize| -> usize { (0..l).map(|k| ((size >> k).max(1) as usize).pow(2) * 4).sum() };
-    // The source: the box chain from the base level down, linear RGB.
-    let src: Vec<(usize, Vec<[f32; 3]>)> = (base..levels)
-        .map(|l| {
-            let w = (size >> l).max(1) as usize;
-            let mut v = Vec::with_capacity(6 * w * w);
-            for f in 0..6 {
-                let o = f * face_len + level_off(l);
-                for t in 0..w * w {
-                    let p = &data[o + t * 4..o + t * 4 + 3];
-                    v.push([to_lin[p[0] as usize], to_lin[p[1] as usize], to_lin[p[2] as usize]]);
-                }
-            }
-            (w, v)
-        })
-        .collect();
-    let fetch = |level: usize, d: Vec3| -> [f32; 3] {
-        let (w, px) = &src[level.min(src.len() - 1)];
-        let w = *w;
-        let (f, sc, tc) = cube_face_st(d);
-        let x = ((sc * w as f32 - 0.5).max(0.0)).min(w as f32 - 1.0);
-        let y = ((tc * w as f32 - 0.5).max(0.0)).min(w as f32 - 1.0);
-        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(w - 1));
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let at = |xx: usize, yy: usize| px[f * w * w + yy * w + xx];
-        let mut c = [0f32; 3];
-        for (xx, yy, wt) in [(x0, y0, (1.0 - fx) * (1.0 - fy)), (x1, y0, fx * (1.0 - fy)), (x0, y1, (1.0 - fx) * fy), (x1, y1, fx * fy)] {
-            let s = at(xx, yy);
-            for ch in 0..3 {
-                c[ch] += s[ch] * wt;
-            }
-        }
-        c
-    };
-    let n_samples = m::ENV_PREFILTER_SAMPLES;
-    let base_w = src[0].0 as f32;
-    let texel_sa = 4.0 * std::f32::consts::PI / (6.0 * base_w * base_w);
-    // One thread per face on native, sequential on wasm32.
-    let fill_face = |f: usize, face: &mut [u8]| {
-        for l in base + 1..levels {
-            let w = (size >> l).max(1) as usize;
-            let rough = ((l - base) as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
-            let a = rough * rough;
-            let a2 = a * a;
-            let o = level_off(l);
-            for ty in 0..w {
-                for tx in 0..w {
-                    let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
-                    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-                    let tx_ = up.cross(n).normalize();
-                    let ty_ = n.cross(tx_);
-                    let mut acc = [0f32; 3];
-                    let mut wsum = 0f32;
-                    for i in 0..n_samples {
-                        // Hammersley point → GGX half vector.
-                        let u = (i as f32 + 0.5) / n_samples as f32;
-                        let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
-                        let phi = 2.0 * std::f32::consts::PI * v;
-                        let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
-                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                        let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
-                        let lv = h * (2.0 * cos_t) - n;
-                        let nl = n.dot(lv);
-                        if nl <= 0.0 {
-                            continue;
-                        }
-                        // pdf (N = V) = D / 4; the source mip whose
-                        // texel covers this sample's solid angle.
-                        let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
-                        let d = a2 / (std::f32::consts::PI * dd * dd);
-                        let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
-                        let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
-                        let m0 = mip.floor() as usize;
-                        let t = mip - m0 as f32;
-                        let c0 = fetch(m0, lv);
-                        let c1 = fetch(m0 + 1, lv);
-                        for ch in 0..3 {
-                            acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
-                        }
-                        wsum += nl;
-                    }
-                    let p = o + (ty * w + tx) * 4;
-                    for ch in 0..3 {
-                        face[p + ch] = to_srgb(acc[ch] / wsum.max(1e-6));
-                    }
-                }
-            }
-        }
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::scope(|scope| {
-        for (f, face) in data.chunks_mut(face_len).enumerate() {
-            scope.spawn(move || fill_face(f, face));
-        }
-    });
-    #[cfg(target_arch = "wasm32")]
-    for (f, face) in data.chunks_mut(face_len).enumerate() {
-        fill_face(f, face);
-    }
+/// Match env_sky_lod in shader.wgsl. A 900px sky has ten levels, so the
+/// shader starts at level two (225px), even though no level is exactly 128px.
+fn reflection_base_mip(size: u32) -> u32 {
+    mip_levels(size, size).saturating_sub(rustudio_core::mech::ATMOS_ENV_CUBE_LEVELS as u32)
 }
 
 /// A unit direction's cube face (wgpu order +X, −X, +Y, −Y, +Z, −Z) and its

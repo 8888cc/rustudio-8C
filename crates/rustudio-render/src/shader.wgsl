@@ -2447,11 +2447,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
-        // and AO"). GlassTransparentVS.55 puts clip W into VARYING4.w.
-        // GlassTransparentFS.8 uses it for specular fade, including off axis.
+        // and AO"). Tiled, Plastic, FlatOpaque and Glass use clip W
+        // for specular fade, including off axis (VARYING4.w or VARYING3.w).
         let v = normalize(g.cam_pos.xyz - in_world);
         let nv = max(dot(n, v), 1e-4);
-        let spec_depth = select(length(g.cam_pos.xyz - in_world), 1.0 / in.clip.w, is_glass);
+        let spec_depth = 1.0 / in.clip.w;
         let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);
         let sS = select(0.0, g.sky_grad[1].w * fade, is_glass || spec_pred(32u, g.env_spec.z > 0.5));
         // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss

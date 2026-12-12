@@ -1336,10 +1336,46 @@
       /(?:^|\s)(?:end|else|elseif|until)[A-Za-z_]?$/.test(
         ta.value.slice(Math.max(0, ta.selectionStart - 12), ta.selectionStart) + key
       );
+    const shouldAcceptAcOnEnter = () => {
+      if (!acOpen || acItems.length === 0) return false;
+      if (explicitSelection) return true;
+      const item = acItems[acSelected];
+      const label = item && item.label;
+      if (!label) return false;
+      // Snippets expand a template rather than repeating the typed prefix.
+      if (item.kind === "s") return true;
+      // If the user already typed the exact word (e.g. `if ok then` + Enter or `end` + Enter)
+      // without explicitly choosing from the popup, let Enter insert a newline instead of
+      // performing a no-op completion — unless `.Method` rewrites dot to colon.
+      const pos = ta.selectionStart || 0;
+      if (pos === (ta.selectionEnd || 0)) {
+        let start = pos;
+        while (start > 0 && isIdentCont(ta.value.charCodeAt(start - 1))) start--;
+        const typed = ta.value.slice(start, pos);
+        if (typed === label) {
+          const isDotMethod = item.kind === "M" && start > 0 && ta.value.charCodeAt(start - 1) === 46;
+          if (!isDotMethod) return false;
+        }
+      }
+      return true;
+    };
+    const acceptAc = (e) => {
+      e.preventDefault();
+      acOpen = false;
+      explicitSelection = false;
+      renderAutocomplete();
+      pushEvent({ kind: "accept_ac", scriptId, index: acSelected });
+    };
     // Virtual keyboards may skip keydown or send only "Unidentified".
     ta.addEventListener("beforeinput", e => {
       if (applyingEdit || e.isComposing) return;
-      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") smartKey(e, "Enter");
+      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+        if (e.cancelable && shouldAcceptAcOnEnter()) {
+          acceptAc(e);
+          return;
+        }
+        smartKey(e, "Enter");
+      }
       else if (e.inputType === "deleteContentBackward") smartKey(e, "Backspace");
       else if (e.inputType === "insertText" && (smartChar(e.data) || formatCloser(e.data))) smartKey(e, e.data);
     });
@@ -1457,13 +1493,9 @@
           pushEvent({ kind: "dismiss_ac", scriptId });
           return;
         }
-        if ((e.key === "Tab" || (e.key === "Enter" && explicitSelection)) &&
+        if ((e.key === "Tab" || (e.key === "Enter" && shouldAcceptAcOnEnter())) &&
             !hasCtrl && !e.altKey && !e.shiftKey) {
-          e.preventDefault();
-          acOpen = false;
-          explicitSelection = false;
-          renderAutocomplete();
-          pushEvent({ kind: "accept_ac", scriptId, index: acSelected });
+          acceptAc(e);
           return;
         }
       }

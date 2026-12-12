@@ -222,6 +222,36 @@ pub(crate) fn web_release_any_pointer_lock() {
     rustudio_core::studio_vfs::set_cursor_visible(true);
 }
 
+// Touch generates a synthetic pointer jump to the new finger. Touch look
+// already receives that finger's motion, so never feed it to mouse look.
+fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
+    let mut raw = None;
+    let mut moved = false;
+    let mut touch = false;
+    for event in events {
+        match event {
+            egui::Event::MouseMoved(delta) => *raw.get_or_insert(Vec2::ZERO) += *delta,
+            egui::Event::PointerMoved(_) => moved = true,
+            egui::Event::Touch { .. } => touch = true,
+            _ => {}
+        }
+    }
+    raw.unwrap_or(if moved && !touch { pointer_delta } else { Vec2::ZERO })
+}
+
+#[test]
+fn first_person_tap_cannot_rotate_the_mouse_camera() {
+    use egui::Event;
+    let jump = Vec2::new(500., 300.);
+    let mut events = vec![Event::PointerMoved(jump.to_pos2())];
+    assert_eq!(locked_mouse_motion(&events, jump), jump);
+    events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+        phase: egui::TouchPhase::Start, pos: jump.to_pos2(), force: None });
+    assert_eq!(locked_mouse_motion(&events, jump), Vec2::ZERO);
+    events.push(Event::MouseMoved(Vec2::X));
+    assert_eq!(locked_mouse_motion(&events, jump), Vec2::X);
+}
+
 /// Sum of raw (unaccelerated, unclamped) mouse motion this frame.
 fn raw_mouse_delta(ctx: &egui::Context) -> Option<Vec2> {
     ctx.input(|i| {
@@ -609,9 +639,6 @@ impl Game {
         // frames where the pointer really moved: a button press alone can
         // carry the first known position, which would read as one huge
         // flick and throw a first-person camera at the floor.)
-        let pointer_moved = ctx.input(|i| {
-            i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)))
-        });
         // The frame the grab begins carries the pointer's travel into the
         // view (or, with no position known before, its whole position): no
         // look motion from that either.
@@ -619,7 +646,7 @@ impl Game {
         let d = if grabbed && first {
             Vec2::ZERO
         } else if grabbed {
-            raw_mouse_delta(ctx).unwrap_or(if pointer_moved { pointer_delta } else { Vec2::ZERO })
+            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
         } else {
             Vec2::ZERO
         };
@@ -4298,7 +4325,10 @@ impl Game {
     /// on a worker, and uploaded when done; the GPU keeps the last one (with
     /// its own origin) meanwhile. Returns its globals entry (w 0 = none yet).
     fn sync_lightgrid(&mut self, lights: &[rustudio_render::render::LightRaw], sun: Vec3, shadows: bool, voxel_lights: bool) -> [f32; 4] {
-        let lights = if voxel_lights || rustudio_render::lighting::soft_style(&self.doc) { lights } else { &[] };
+        // Realistic parts use tiled lights, but lit beams sample the voxel
+        // volume. Effects are submitted after lighting, so a newly visible
+        // beam requests local patches on the next frame.
+        let lights = if voxel_lights || self.effects.has_lit_beams() || rustudio_render::lighting::soft_style(&self.doc) { lights } else { &[] };
         let st = &mut self.lighting;
         if bytemuck::cast_slice::<_, u8>(&st.lightgrid_lights) != bytemuck::cast_slice::<_, u8>(lights) {
             st.lightgrid_lights = lights.to_vec();
@@ -5083,6 +5113,10 @@ impl Game {
         if shadow_divisor > 1 {
             for cascade in &mut cascades { cascade.tile /= shadow_divisor; }
         }
+        // Native mobile uses half-resolution sun tiles (SunShadows::new).
+        // Apply snapping before deriving both caster and receiver matrices.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        cascades[0].stabilize_xy(2);
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = rustudio_render::sun_shadow::uniforms(&cascades);
         (fl.globals, fl.postfx, lights, fl.shadows, cascades)
     }
@@ -5934,14 +5968,11 @@ impl Game {
                         rustudio_core::studio_vfs::set_cursor_visible(!hidden);
                     }
                 }
-                let pointer_moved = ctx.input(|i| {
-                    i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)))
-                });
                 let first = win.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
                 let d = if grabbed && first {
                     Vec2::ZERO
                 } else if grabbed {
-                    raw_mouse_delta(&ctx).unwrap_or(if pointer_moved { pointer_delta } else { Vec2::ZERO })
+                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
                 } else {
                     Vec2::ZERO
                 };

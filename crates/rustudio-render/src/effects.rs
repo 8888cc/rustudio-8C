@@ -3102,6 +3102,11 @@ impl Effects {
         std::mem::take(&mut self.fresh).then_some(&self.out)
     }
 
+    /// The last submission included a beam that samples local radiance.
+    pub fn has_lit_beams(&self) -> bool {
+        self.out.lit_beams
+    }
+
     /// No effects under Workspace (as of the last frame).
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()

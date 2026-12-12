@@ -50,7 +50,7 @@ const MAX_DROP: f32 = 105.0;
 
 // ------------------------------------------------------------ PathWaypoint
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LPathWaypoint {
     pub pos: Vec3,
     pub action: u32,
@@ -285,13 +285,11 @@ fn mesh_spans(o: &Obstacle, tris: &[[Vec3; 3]], lo: Vec2, cs: f32, nx: usize, nz
                 }
             }
         } else {
-            // Pair an open mesh bottom-up. A single upward triangle
-            // still supplies a surface, without filling space beneath it.
+            // Pair an open mesh bottom-up. Studio walks the unpaired
+            // surface in either winding, including above another floor.
             for pair in c.chunks(2) {
-                let &(hi, enter, gradient) = pair.last().unwrap();
-                if pair.len() == 2 || !enter {
-                    out[i].push(Span { gradient, lo: pair[0].0, hi, label: o.label });
-                }
+                let &(hi, _, gradient) = pair.last().unwrap();
+                out[i].push(Span { gradient, lo: pair[0].0, hi, label: o.label });
             }
         }
     }

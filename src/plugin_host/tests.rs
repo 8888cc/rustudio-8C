@@ -237,6 +237,9 @@ fn editor_edits_reach_plugins_as_signals() {
 fn modules_have_no_plugin_global_and_scripts_run_as_studio_picks() {
     temp_data();
     let mut doc = Document::new_place();
+    doc.insert(doc.workspace().unwrap(), InstanceBuilder::new("ModuleScript")
+        .with_name("PlaceModule")
+        .with_property("Source", "return _G.pluginInit == nil and shared.pluginInit == nil"));
     let mut h = PluginHost::default();
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
@@ -244,9 +247,19 @@ fn modules_have_no_plugin_global_and_scripts_run_as_studio_picks() {
         root,
         InstanceBuilder::new("Script")
             .with_name("Main")
-            .with_property("Source", "print('main', typeof(require(script.Mod)))".to_string()),
+            .with_property("Source", r#"
+                _G.pluginInit = { value = 42 }
+                shared.pluginInit = true
+                assert(require(workspace.PlaceModule))
+                print('main', typeof(require(script.Mod)))
+            "#),
     );
-    dom.insert(main, InstanceBuilder::new("ModuleScript").with_name("Mod").with_property("Source", "print('mod plugin', plugin) printidentity('mod') return 1".to_string()));
+    dom.insert(main, InstanceBuilder::new("ModuleScript").with_name("Mod").with_property("Source", r#"
+        assert(shared.pluginInit and _G.pluginInit.value == 42)
+        print('mod plugin', plugin)
+        printidentity('mod')
+        return 1
+    "#));
     dom.insert(main, InstanceBuilder::new("Script").with_name("Nested").with_property("Source", "print('nested', typeof(plugin))".to_string()));
     dom.insert(main, InstanceBuilder::new("LocalScript").with_name("Loc").with_property("Source", "print('local')".to_string()));
     dom.insert(main, InstanceBuilder::new("Script").with_name("Off").with_property("Source", "print('off')".to_string()).with_property("Disabled", true));
@@ -2558,9 +2571,10 @@ fn plugin_get_keyframe_sequence_and_save_selected_to_roblox_preserves_clip_bytes
     );
     let encoded = src.encode(&[kfs_ref], false).expect("encode test kfs");
 
-    const TEST_ANIM_ID: u64 = 9_876_543_210_988;
+    // Parallel test binaries must not remove each other's fixture.
+    let test_anim_id = 9_876_543_210_988 + u64::from(std::process::id());
     let cache_file = rustudio_core::assets::cache_path(AssetRef {
-        id: TEST_ANIM_ID,
+        id: test_anim_id,
         version: None,
     });
     if let Some(parent) = cache_file.parent() {
@@ -2576,13 +2590,14 @@ fn plugin_get_keyframe_sequence_and_save_selected_to_roblox_preserves_clip_bytes
     let _cleanup = Cleanup(cache_file);
 
     temp_data();
+    let _ = prompts::take_new();
     let mut doc = Document::new_place();
     let mut host = PluginHost::default();
     let code = format!(
         r#"
 local KSP = game:GetService("KeyframeSequenceProvider")
 local Selection = game:GetService("Selection")
-local kfs = KSP:GetKeyframeSequenceAsync("rbxassetid://{TEST_ANIM_ID}")
+local kfs = KSP:GetKeyframeSequenceAsync("rbxassetid://{test_anim_id}")
 assert(kfs:IsA("KeyframeSequence") and #kfs:GetKeyframes() == 2, "expected 2 keyframes")
 kfs.Parent = workspace
 Selection:Set({{ kfs }})
@@ -2593,19 +2608,37 @@ kfs:Destroy()
 "#
     );
     let id = host.load(source("AnimSpoofTest", &code)).unwrap();
-    frames(&mut host, &mut doc, 10);
+
+    // GetKeyframeSequenceAsync yields while the background asset worker decodes
+    // the fixture; advancing simulated frames without wall-clock waiting can
+    // outrun the worker on slower CI runners.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut save = None;
+    loop {
+        host.tick(&mut doc, 1.0 / 60.0, true, false);
+        let opened = prompts::take_new();
+        if let Some(found) = opened.into_iter().find_map(|(_pid, k)| match k {
+            prompts::PromptKind::SaveToRoblox { name, kind, bytes } => Some((name, kind, bytes)),
+            _ => None,
+        }) {
+            save = Some(found);
+            break;
+        }
+        let has_errors = host
+            .loaded()
+            .into_iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| !p.errors.is_empty());
+        if has_errors || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     let p = host.loaded().into_iter().find(|p| p.id == id).unwrap();
     assert!(p.errors.is_empty(), "plugin errors: {:?}", p.errors);
 
-    let opened = prompts::take_new();
-    let save = opened
-        .into_iter()
-        .find_map(|(_pid, k)| match k {
-            prompts::PromptKind::SaveToRoblox { name, kind, bytes } => Some((name, kind, bytes)),
-            _ => None,
-        })
-        .expect("expected SaveToRoblox prompt");
+    let save = save.expect("expected SaveToRoblox prompt");
     assert_eq!(save.0, "Runni");
     assert_eq!(save.1, crate::save_to_roblox::SaveAssetKind::Animation);
     assert!(!save.2.is_empty(), "snapshotted animation bytes must be non-empty");

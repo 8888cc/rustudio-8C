@@ -2,6 +2,13 @@
 
 | Rule | What the code does | Where |
 |---|---|---|
+| Player network ping | Sample transport statistics every 0.5 seconds on the periodic path. | Studio 0.750 |
+| Streaming radii | Clamp the effective minimum to 64 through 2,097,088 studs. Clamp the target between the effective minimum and the same upper bound. | Studio 0.750 Workspace validators |
+| Streaming focus | PauseOutsideLoadedArea uses the rigid assembly's transformed local box center and half diagonal on all three axes. Studio clamps each occupied coordinate to ±1,000,000 studs before converting to 64-stud regions. | Studio 0.750 |
+| Editable assets | Blank image sides can reach 1024 pixels in an experience and 2048 in Edit. Clients reserve four bytes per pixel, 10 MiB per resizable mesh and 1024 bytes per fixed triangle. The revised cost switch uses 10,480,000 bytes and 524 bytes. The compiled budget is 25 MiB through 3072 MiB of RAM and 50 MiB above. | Studio 0.750 AssetService and EditableService |
+| WrapTextureTransfer UV matching | Match cage UVs at squared distance below 2⁻²⁰. | Studio 0.750 |
+| WrapTextureTransfer UV bounds | Snap UV tile edges within 10⁻⁶ of an integer before rescaling. | Studio 0.750 |
+| WrapTarget raster area | Skip triangles when the absolute pixel determinant is at most 10⁻⁵ times one plus its magnitude. | Studio 0.750 |
 | Animation Clip Editor IK | Scale inverse inertia by 0.1 in the position solve. Use the level-one 3° orientation cap and 0.7 correction fraction. | Studio 0.750, verified with the [clip editor probe](../checks/parity/clip-ik.md) |
 | Camera settings |  |; values; getters |
 | Fly step per camera tick | step = 0.5 studs; if Shift is not held and the keys have been held for more than 120 ticks, step = min(ticks / 240, 15). The key direction (W/S, A/D, Q/E, each ±1) is normalised and scaled by the step | |
@@ -66,8 +73,8 @@
 | Never sent to the client | ServerStorage, ServerScriptService (and everything inside) | Roblox docs (ServerStorage, ServerScriptService) |
 | Sent to the client | everything else the client sees: Workspace, ReplicatedStorage, ReplicatedFirst, Lighting, Players, StarterGui/StarterPack/StarterPlayer, Teams, SoundService… | Roblox docs |
 | Server → client | new instances, destroys / reparents, Name and every property change stream over once per frame, after the server's scripts and physics; client-side events (Changed, ChildAdded…) fire for them | Roblox docs; "once per frame" estimated |
-| Client → server | client changes stay on the client, except the character it owns: its pose is copied to the server every frame (network ownership) | Roblox docs (network ownership) |
-| Moving parts | unanchored parts simulate on the server; their CFrame streams to the client | estimated (one shared physics world on the server side) |
+| Client → server | The client moves its character. In classic Play, the owning client's CFrame, velocity, impulse and mover writes drive loose assemblies in the shared solver. | Roblox docs (network ownership), [Play checks](../checks/parity/network-ownership.md) |
+| Moving parts | The server ranks players by root distance and checks that the loose assembly fits strictly inside the simulation region. At stable load the radius starts at 10 studs. Every second it increases by 5% or enough to add 500 square studs of area, whichever is larger, up to 1000 studs. Ties favor the current owner. The transfer buffer is 100 ms. | Studio 0.750 |
 | RemoteEvent | FireServer (client only) → OnServerEvent(player, …); FireClient / FireAllClients (server only) → OnClientEvent(…); calling from the wrong side errors | Roblox docs (RemoteEvent) |
 | UnreliableRemoteEvent | same as RemoteEvent, nothing is ever dropped locally | Roblox docs; no packet loss to simulate |
 | RemoteFunction | InvokeServer yields until OnServerInvoke returns (errors are passed back to the caller); InvokeClient not supported | Roblox docs (RemoteFunction) |
@@ -107,6 +114,7 @@ Workspace.AuthorityMode Server (crates/rustudio-core/src/authority.rs). Studio
 | time() under fixed simulation | the simulation frame × 1/60 in single precision, on both sides, inside callbacks and out (between frames: the frames run so far); 0 at the server's first frame. tick(), os.clock() and task.wait keep their clocks | measured in Studio 0.749 (0.7500000596 at frame 45); Roblox docs (time() fixed-step) |
 | Simulation access (inside a BindToSimulation / BindToAnimation callback) | property reads always pass; a property write passes when the property has SimulationAccess in the API dump, or when the instance is not in the DataModel (unconditionally on the server, and on the client only if tracked as a speculative stitched instance), else `Writing to {Class}.{Property} is not allowed for simulation callbacks on Instances in the DataModel`; a method call passes when the method has SimulationAccess or ThreadSafety Safe, else `Function {Class}.{Method} is not allowed for simulation callbacks` ({Class}: the declaring class). A Parent write to an instance in the DataModel is refused, even to the same parent. rustudio's own Lua acting for a script is not checked; a member the dump lacks is allowed | Studio binary RE (, ; see `docs/Studio`) |
 | What runs "inside" a callback | its code until it first yields, and task.spawn threads it starts; not task.defer threads, not the part after a yield, not deferred signal handlers | measured in Studio 0.749; deferred handlers estimated |
+| Server Authority input backlog | The Play host accepts up to eight ordered samples per guest. A full buffer rejects the incoming sample, keeping the earliest accepted press and release. | Studio 0.750 compiled capacity 4 × 2 |
 | Inputs reaching the server | at the start of every simulation frame, before the callbacks: the state of each InputAction under the client's Player becomes the server copy's (its Pressed / Released / StateChanged fire on a change), each ControlState the player owns gives the server copy its fields (the client's staged values over its committed ones, set as the server's state at once, OnStateChanged on a change), and the client's camera becomes the server's `GetCameraState`. With `sa_latency_frames > 0` (`RUSTUDIO_SA_LATENCY_FRAMES`), inputs queue for delayed delivery and are recorded for forward resimulation replay | Roblox docs; Studio binary RE |
 | GetCameraState | `{ CFrame, FieldOfView, ViewportSize }`; on the server identity / 70 / (1, 1) until the client's first camera; a client answers its own camera, for its LocalPlayer only (else `GetCameraState can only be called on the local player from the client`) | Studio binary RE |
 | Prediction status, misprediction, rollback & resimulation | per instance: the server answers Authoritative; a client Predicted for an instance set On, the root part of a predicted assembly, its Model and that Model's Humanoid; None for other parts, anchored parts, folders, Workspace, Terrain and its own parts. `SetPredictionMode` warns on server, non-SA, or non-predictable classes and propagates to the assembly root. Predicted assemblies: the character's, those holding an instance set On, and unanchored ones within a radius growing 5.3 studs/s from spawn (`SA_PREDICTION_RADIUS_GROWTH`) up to 1024 (`SA_PREDICTION_RADIUS_MAX`). Aurora physics tolerances (`SA_MISPREDICT_TOLERANCE = 0.1`, `SA_MISPREDICT_STEP_WINDOW = 4`, `SA_MISPREDICT_ROT_SCALE = 0.5`): position `0.1`, linvel `6.0`, angvel `3.0`, rotation `(\|q\|+1)·0.05`. Divergences reconcile to authoritative state, roll back speculative stitches, fire `RunService.Misprediction(rollbackTime, reports, { ResimulationTime })` and `RunService.Rollback(rollbackTime)`, and forward-resimulate with `RunService:IsResimulating == true` | Studio binary RE (, ; see `docs/Studio`) |
@@ -126,7 +134,7 @@ Workspace.AuthorityMode Server (crates/rustudio-core/src/authority.rs). Studio
 | Rig | R15 by default (toolbar R15 / R6 picker, or the avatar's own type); a Humanoid Model with HumanoidRootPart and Motor6D joints | StarterPlayer default R15; joint names from the Roblox docs |
 | R15 parts | HumanoidRootPart 2×2×1, LowerTorso 2×0.4×1, UpperTorso 2×1.6×1, Head 1.2³, arms 1 wide (upper 1, lower 0.95, hand 0.3 tall), legs 1 wide (upper 1.15, lower 1.15, foot 0.3 tall) | joint layout from the Roblox docs; sizes estimated |
 | R15 joints | Root, Waist, Neck, Left/Right Shoulder, Elbow, Wrist, Hip, Knee, Ankle; each part has its …RigAttachment | Roblox docs |
-| R6 parts / joints | Torso 2×2×1, Head 1.2³, arms and legs 1×2×1; RootJoint, Neck, Left/Right Shoulder, Left/Right Hip | Roblox docs; sizes estimated |
+| R6 parts / joints | Torso 2×2×1, Head 1.2³, arms and legs 1×2×1; RootJoint, Neck, Left/Right Shoulder, Left/Right Hip | The offline rig uses the same C0 and C1 frames as the classic character loader. Body sizes are estimates. |
 | Hip height | R15 2 studs × height scale, R6 0 (R6 uses its legs) | estimated |
 | Body | Humanoid properties from StarterPlayer (CharacterWalkSpeed, CharacterJumpPower/Height, CharacterUseJumpPower, CharacterMaxSlopeAngle) | Roblox docs (StarterPlayer) |
 | Physics shape | one dynamic assembly: the HumanoidRootPart with every part the joints hold; Head, torso parts and the root collide as their own boxes at the animated pose, limbs don't (R15 CanCollide false); mass, centre and inertia from the joints' own pose. See "Round 27" | Studio code and measurements, checks/humanoid-physics |
@@ -178,6 +186,8 @@ script's source length with the files.
 
 | Value | Setting | Source |
 |---|---|---|
+| Classic animation graph parameters | Coalesce changed numeric and boolean overrides at 15 Hz per playing track. Cap the transport snapshot at 16 keys per track. | Studio 0.750 `AnimationGraphParamSendRateHz`. Rustudio uses `AnimGraphMaxParameterCount` as a local packet bound. |
+| Incoming graph updates | Drop changes above 300 accumulated updates per Animator. Debt caps at 360 and drains by 360 per second. | Studio 0.750. Play counts changed track snapshots and uses simulation time. |
 | Animator | spawned characters carry Humanoid.Animator; Humanoid / AnimationController:LoadAnimation go through their Animator (made on first use); AnimationPlayed fires on the Animator and its Humanoid; GetPlayingAnimationTracks reads the Animator | Roblox docs; humanoidClassicAnimate.lua (FindFirstChildOfClass("Animator")) |
 | Assets | an AnimationId (rbxassetid://, …?id=) loads from KeyframeSequenceProvider registrations, the local asset store, the cache, else public asset delivery in the background; the track has Length 0 until it arrives, then plays; KeyframeSequence decoded from the asset's rbxm / rbxmx (Keyframes → Pose trees, Weight 0 poses skipped, KeyframeMarkers) | Roblox docs (Length is 0 until loaded); verified: 507766388 (R15 idle, 227 keyframes), 180435571 (R6 idle) download without a login |
 | Default ids | Roblox's Animate scripts from the Studio install pick them: R15 idle 507766388 / 507766666, walk 913402848, run 913376220, jump 507765000, fall 507767968, climb 507765644, sit 2506281703, swim 913384386; R6 idle 180435571 / 180435792, walk 180426354, jump 125750702, fall 180436148, climb 180436334, sit 178130996 | humanoidAnimateR15_DEPRECATED_20260813.rbxm, humanoidAnimatePlayEmote.rbxm |
@@ -233,6 +243,7 @@ by id.
 | Value | Number | Source |
 |---|---|---|
 | Gravity | Workspace.Gravity, default 196.2 studs/s² | Roblox docs |
+| Redundant welds | Prefer a Weld over a ManualWeld closing the same loop when the Weld's other endpoint is already reachable. | Estimate from the Racing template. The rear wheels have both joints and the suspension script drives Weld.C0. Exact Studio precedence for arbitrary loops remains unverified. |
 | Step | fixed 60 Hz, 4 solver iterations, at most 3 steps per frame (a slow frame slows the simulation instead of piling up), solver runs on all cores | estimated |
 | Assemblies | parts joined by rigid joints (Weld, ManualWeld, WeldConstraint, Snap, Glue, Motor6D, Motor) are one assembly; an assembly with an Anchored part is anchored | Roblox docs (Assemblies) |
 | Bodies | anchored assembly → fixed colliders built once; other assembly → one dynamic body with one collider per part (root = biggest part); CanCollide=false → sensor (still reports touches) | Roblox docs (Anchored, CanCollide, CanTouch); root choice estimated |
@@ -1688,7 +1699,17 @@ ParticleLightingVS's is the lighting FS. Read by contents.
 | Flipbook blend | ParticleCustomFS: mix(t0.rgb × t0.a, t1.rgb × t1.a, f) and mix(t0.a, t1.a, f); ParticleCustomVS: TEXCOORD7 = (frame, next frame, f), both frames' UVs from the same corner | `GuiVertex::uv2` / `blend`: both frames sampled, egui's premultiplied texels mixed. FlipbookBlendFrames on: Loop / PingPong blend toward the next frame, OneShot toward the next until the last; Random doesn't |
 | Soft particles | Only in Studio's D3D11 and Vulkan shaders (the offline Studio's Studio runs D3D11: FFlagDebugGraphicsPreferD3D11). ParticleCustomVS_Soft: VARYING3 = (screen uv, min(w − ZOffset, 500 − fade), 1 / fade), fade = TEXCOORD5.x, the particle's half size. ParticleCustomFS_Soft: only when Orientation is 0 (FacingCamera), alpha × clamp(|depth × 500 − z| / fade); the depth texture holds view depth / 500 | `GuiVertex::soft` (1 / half size, ZOffset) for FacingCamera particles; world_gui.rs reads the scene's depth as view depth (near / reverse-Z depth), capped at 500 |
 | Particle light | ParticleLightingFS: min(LightMap × 120 a + Ambient + SkyAmbient × skylight.x, cap) + Lamp0 × skylight.y, at the centre + 6 studs toward the camera (ParticleLightingVS) | `SceneLight::at` per particle, on the CPU, at the same point |
-| Trail light | TrailFSLight: the same at the pixel, Lamp0 × (1 − shadow) × skylight.y | per strip vertex |
+| Trail light | TrailFSLight samples the grid per pixel | Trails use strip vertices. Beams use the per-pixel path below. |
+
+For lit Beams, Studio 0.750's `TrailFSLightUnified.8` samples local
+radiance and skylight at the original world position. It applies the
+same ambient terms and indirect cap as lit world GUIs, then adds the
+sun with the shadow cascade to voxel handoff. Rustudio now follows
+this path. Realistic parts still use tiled lights. When a frame
+submits a lit beam, the next grid update includes the local lights
+using the existing incremental update path. Unlit beams need no
+volume and lit beams skip the per-vertex loop over lights. See the
+[matched Studio controls](../checks/parity/sky-reflections.md#live-studio-check-on-the-same-revision).
 
 ### What changed
 
@@ -2045,12 +2066,25 @@ opaque part, with roughness r = 0.089 + 0.911 × a per-material value:
   EnvironmentSpecularScale; the diffuse sun and sky light lose that Fresnel
   share times the scale.
 
-rustudio draws both with r = 0.5 for every material
-(`mech::ENV_SPEC_ROUGHNESS`, estimated; the per-material table isn't read
-yet), the env BRDF from the analytic fit (Karis), and the reflection from
-the skybox's own mip chain (mip coarsest − 5 × (1 − r)). Place B Newer's N1
-road (Color (0, 21, 31)) was navy (16, 41, 64) where Studio shows (49, 68,
-86); now (45, 66, 89).
+Rustudio samples the material roughness map where available and uses
+the BRDF lookup table on the full binding path. The part shaders fade
+specular light by view depth (clip W). Studio 0.750's
+`DefaultUnifiedTiledVS.3` passes clip W in VARYING4.w and
+`DefaultUnifiedTiledFS.3` applies the fade before the reflection blend.
+
+The reflection base in Rustudio's shared sky texture is the first of the
+last eight levels, or level zero for a shorter chain. A 900 px face starts
+at level two (225 px). The ordinary sky uses squared texels and preserves
+the source levels through the base. The first two filtered levels use
+`FastConvolutionPS` weights and levels three through five sample the
+previous filtered level as in `SpecularConvFS`. The Atmosphere path
+stores four times the range in the same eight-bit texture. See the
+[filter measurements](../checks/sky-exposure/RESULTS.md#shader-and-binary-evidence).
+
+The ambient cube integrates the whole face using up to 64 equal intervals
+per side and weights each cell by its solid angle. The six faces share
+these weights. A partial final interval used to count beyond the edge on
+sizes such as 900 px. The uniform white test checks every axis within 0.001.
 
 ### Sky visibility under meshes, CastShadow
 
