@@ -312,7 +312,7 @@ fn has_prop(class: &str, name: &str) -> bool {
         }
     }
     // Fall back to the Studio API dump for newer properties omitted from
-    // rbx_reflection_database (e.g. Folder.IconTint, MaterialService.<Material>Name).
+    // rbx_reflection_database (e.g. MaterialService.<Material>Name).
     if let Some(api) = rustudio_core::api::get() {
         let mut cur = Some(class);
         while let Some(c) = cur {
@@ -4553,7 +4553,7 @@ fn is_non_default(class: &str, name: &str, value: &Variant, ro: bool) -> bool {
 }
 
 /// A property with no stored value and no default in the reflection
-/// database (IgnoreGuiInset, AbsoluteSize, Folder.IconTint…): the empty value of its type.
+/// database (IgnoreGuiInset, AbsoluteSize…): the empty value of its type.
 fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
     use rbx_dom_weak::types::VariantType as T;
     let db = doc::db();
@@ -4595,7 +4595,6 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
         }
     }
     // Fall back to the Studio API dump when rbx_reflection_database predates the property
-    // (e.g. Folder.IconTint: Color3).
     let api = rustudio_core::api::get()?;
     let mut cur = Some(class);
     while let Some(c) = cur {
@@ -5726,16 +5725,11 @@ mod tests {
 
     #[test]
     fn folder_icon_tint_resolves_as_editable_color3() {
-        assert!(
-            super::has_prop("Folder", "IconTint"),
-            "Folder.IconTint must be recognized via API dump fallback"
+        assert!(super::has_prop("Folder", "IconTint"));
+        assert_eq!(
+            rustudio_core::doc::class_default("Folder", "IconTint"),
+            Some(rbx_types::Variant::Color3(rbx_types::Color3::new(0., 0., 0.))),
         );
-        match super::typed_empty("Folder", "IconTint") {
-            Some(rbx_types::Variant::Color3(c)) => {
-                assert!((c.r - 1.0).abs() < 1e-5 && (c.g - 1.0).abs() < 1e-5 && (c.b - 1.0).abs() < 1e-5);
-            }
-            other => panic!("expected Color3 default for Folder.IconTint, got {other:?}"),
-        }
     }
 
     #[test]

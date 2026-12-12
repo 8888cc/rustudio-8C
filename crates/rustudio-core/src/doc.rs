@@ -144,9 +144,11 @@ pub enum Reader {
     ClientSim = 30,
     /// Players / Teams / TextChatService dirty gate (crates/rustudio-engine/src/domains/players_chat.rs).
     PlayersChat = 31,
+    /// A connected Play client receives only changes to its filtered replica.
+    PlayNetwork = 32,
 }
 
-const JOURNAL_READERS: usize = Reader::PlayersChat as usize + 1;
+const JOURNAL_READERS: usize = Reader::PlayNetwork as usize + 1;
 
 const FILTERED_READERS: usize = 10;
 
@@ -263,6 +265,8 @@ pub struct Document {
     pub id: u64,
     /// Bumped when instances are added, moved, removed or renamed.
     pub tree_revision: u64,
+    /// Explorer retains its painted rows independently of the tree structure.
+    pub icon_revision: u64,
     /// Bumped only on structural tree mutations (`mark_tree` / `mark_all`),
     /// not on `Name` changes or general-journal overflows.
     pub structure_revision: u64,
@@ -639,6 +643,20 @@ fn prop_plan(class: Ustr, key: Ustr) -> Option<std::rc::Rc<PropPlan>> {
     plan
 }
 
+/// Windows Studio 0.750 stores Folder.IconTint in three bytes. The setter
+/// floors each channel times 256, caps positive overflow, and takes the low
+/// byte for negative values. See checks/parity/folder-icon-tint.md.
+pub fn folder_icon_rgb(c: rbx_dom_weak::types::Color3) -> [u8; 3] {
+    [c.r, c.g, c.b].map(|v| {
+        let scaled = (v * 256.0).floor();
+        if (-2_147_483_648.0..2_147_483_648.0).contains(&scaled) {
+            (scaled as i32).min(255) as u8
+        } else {
+            0
+        }
+    })
+}
+
 pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     // Studio 0.750. Keep descriptors even when the editor beta is off:
     // opening and saving a place must not strip a newer component.
@@ -666,6 +684,17 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             blur.default_properties.insert(name, default);
         }
         db.classes.entry(blur.name).or_insert(blur);
+        // The bundled database predates Folder.IconTint. Binary property
+        // columns fill omitted values from the class default (Studio 0.750).
+        if let Some(folder) = db.classes.get_mut("Folder") {
+            let black = Variant::Color3(Color3::new(0., 0., 0.));
+            folder.properties.entry("IconTint").or_insert_with(|| {
+                let mut tint = PropertyDescriptor::new("IconTint", DataType::Value(black.ty()));
+                tint.scriptability = Scriptability::ReadWrite;
+                tint
+            });
+            folder.default_properties.entry("IconTint").or_insert(black);
+        }
         db
     })
 }
@@ -729,6 +758,18 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                     p.kind = PropertyKind::Canonical {
                         serialization: PropertySerialization::Serializes,
                     };
+                }
+            }
+        }
+        // Both Decal getters read the same slot in Studio 0.750. Use the
+        // existing Texture -> TextureContent migration for legacy ColorMap
+        // too. Texture inherits these descriptors, SurfaceAppearance does not.
+        if let Some(decal) = cloned.classes.get_mut("Decal") {
+            for (name, alias_for) in [("ColorMap", "Texture"), ("ColorMapContent", "TextureContent")] {
+                if decal.properties.contains_key(alias_for) {
+                    if let Some(property) = decal.properties.get_mut(name) {
+                        property.kind = PropertyKind::Alias { alias_for };
+                    }
                 }
             }
         }
@@ -806,16 +847,67 @@ fn expects_color3(class: &str, prop: &str) -> bool {
 }
 
 fn has_color3uint8_mismatch(dom: &WeakDom, refs: &[Ref]) -> bool {
+    refs.iter().any(|&root| dom.descendants_of(root).any(has_legacy_color))
+}
+
+fn has_legacy_color(inst: &rbx_dom_weak::Instance) -> bool {
+    inst.properties.iter().any(|(k, v)| {
+        matches!(v, Variant::Color3uint8(_)) && expects_color3(&inst.class, k.as_str())
+    })
+}
+
+// A raw imported DOM can contain multiple views of one texture. Preserve
+// an explicit modern value (even Content.none) over any stale legacy URI.
+// rbx_binary already prioritizes modern over legacy, but two modern or two
+// legacy properties compete in hash order. XML writes all of them.
+pub(crate) const DECAL_VIEWS: [&str; 4] = ["TextureContent", "ColorMapContent", "Texture", "ColorMap"];
+
+/// Ignore an overridden URI when embedding local bytes or asking to upload
+/// them. Otherwise the file would contain an unreferenced payload.
+pub fn shadowed_decal_view(inst: &rbx_dom_weak::Instance, key: &str) -> bool {
+    matches!(inst.class.as_str(), "Decal" | "Texture")
+        && DECAL_VIEWS.iter().position(|name| *name == key).is_some_and(|i| {
+            DECAL_VIEWS[..i].iter().any(|k| inst.properties.contains_key(&ustr(k)))
+        })
+}
+
+fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
+    static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
+    let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
+    let decal = crate::ukey!("Decal");
+    let texture = crate::ukey!("Texture");
+    let mut decals = Vec::new();
+    let mut colors = false;
     for &root in refs {
         for inst in dom.descendants_of(root) {
-            for (k, v) in &inst.properties {
-                if matches!(v, Variant::Color3uint8(_)) && expects_color3(&inst.class, k.as_str()) {
-                    return true;
+            if (inst.class == decal || inst.class == texture) && inst.properties.len() > 1 {
+                let [texture, map, old_texture, old_map] =
+                    keys.map(|key| inst.properties.contains_key(&key));
+                if (texture && map) || (old_texture && old_map)
+                    || (xml && (texture || map) && (old_texture || old_map))
+                {
+                    decals.push(inst.referent());
                 }
             }
+            colors = colors || has_legacy_color(inst);
         }
     }
-    false
+    if !colors && decals.is_empty() {
+        return None;
+    }
+    let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let (roots, map) = dom.clone_multiple_into_external_mapped(refs, &mut clean);
+    if colors {
+        normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for r in decals {
+        let inst = clean.get_by_ref_mut(map[&r]).unwrap();
+        let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
+        for key in &keys[first + 1..] {
+            inst.properties.remove(key);
+        }
+    }
+    Some((clean, roots))
 }
 
 fn normalize_color3_types_for_refs(dom: &mut WeakDom, refs: &[Ref]) {
@@ -962,6 +1054,23 @@ impl SaveSnapshot {
     }
 }
 
+/// Local saves and recovery files must survive losing the import session.
+/// Publishing uses the ordinary serializers and requires Roblox asset IDs.
+pub fn local_to_writer<W: std::io::Write>(
+    dom: &WeakDom,
+    refs: &[Ref],
+    xml: bool,
+    out: W,
+) -> Result<(), String> {
+    let saved = crate::asset_import::with_imports(dom, refs);
+    let dom = saved.as_ref().unwrap_or(dom);
+    if xml {
+        xml_to_writer(dom, refs, out)
+    } else {
+        binary_to_writer(out, dom, refs).map_err(|e| e.to_string())
+    }
+}
+
 /// Serializes `refs` from `dom` to `out` in Roblox XML format, mirroring
 /// [`binary_to_writer`]'s defense-in-depth `Color3uint8 → Color3` normalization
 /// guard so XML place/model exports never fail on legacy rigs.
@@ -970,13 +1079,11 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
-    if has_color3uint8_mismatch(dom, refs) {
-        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        normalize_color3_types_for_refs(&mut clean, &roots);
-        return rbx_xml::to_writer(out, &clean, &roots, rbx_xml::EncodeOptions::new().reflection_database(db())).map_err(|e| e.to_string());
+    let options = rbx_xml::EncodeOptions::new().reflection_database(serialize_db());
+    if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
+        return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
-    rbx_xml::to_writer(out, dom, refs, rbx_xml::EncodeOptions::new().reflection_database(db())).map_err(|e| e.to_string())
+    rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
 }
 
 fn binary_to_writer_with_compression<W: std::io::Write>(
@@ -985,10 +1092,7 @@ fn binary_to_writer_with_compression<W: std::io::Write>(
     refs: &[Ref],
     compression: rbx_binary::CompressionType,
 ) -> Result<(), rbx_binary::EncodeError> {
-    if has_color3uint8_mismatch(dom, refs) {
-        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        normalize_color3_types_for_refs(&mut clean, &roots);
+    if let Some((clean, roots)) = serialization_snapshot(dom, refs, false) {
         return binary_serializer()
             .compression_type(compression)
             .serialize(writer, &clean, &roots);
@@ -1618,6 +1722,7 @@ impl Document {
             selection: Vec::new(),
             id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tree_revision: 0,
+            icon_revision: 0,
             structure_revision: 0,
             place_tree_revision: 0,
             place_attributes_revision: 0,
@@ -1671,6 +1776,8 @@ impl Document {
             if !in_unsaved {
                 self.place_tree_revision += 1;
             }
+        } else if matches!(s, "IconTint" | "Shape") {
+            self.icon_revision = self.icon_revision.wrapping_add(1);
         } else if s == "Attributes" && !in_unsaved {
             self.place_attributes_revision += 1;
         }
@@ -3162,6 +3269,7 @@ impl Document {
             let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
         };
+        crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
     }
@@ -3478,6 +3586,14 @@ impl Document {
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        self.encode_impl(refs, xml, false)
+    }
+
+    pub fn encode_local(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        self.encode_impl(refs, xml, true)
+    }
+
+    fn encode_impl(&self, refs: &[Ref], xml: bool, local: bool) -> Result<Vec<u8>, String> {
         // (a shared terrain grid's stand-in is saved as its voxels)
         let copied;
         let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
@@ -3490,7 +3606,9 @@ impl Document {
             (&self.dom, refs)
         };
         let mut out = Vec::new();
-        if xml {
+        if local {
+            local_to_writer(dom, refs, xml, &mut out)?;
+        } else if xml {
             xml_to_writer(dom, refs, &mut out)?;
         } else {
             binary_to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
@@ -3502,7 +3620,7 @@ impl Document {
     /// session services that plugins fill (PluginGuiService's widgets,
     /// CoreGui) aren't saved, as in Studio.
     pub fn encode_all(&self, xml: bool) -> Result<Vec<u8>, String> {
-        self.encode(&self.save_roots(), xml)
+        self.encode_local(&self.save_roots(), xml)
     }
 
     /// Captures an O(1) copy-on-write snapshot of the saveable tree for
@@ -3552,7 +3670,7 @@ impl Document {
         let xml = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx"));
-        let bytes = self.encode(&self.top_level(refs), xml)?;
+        let bytes = self.encode_local(&self.top_level(refs), xml)?;
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -9037,6 +9155,70 @@ mod spill_tests {
             raw.get_by_ref(bc_ref).unwrap().properties.get(&ustr("HeadColor3")),
             Some(Variant::Color3(_))
         ));
+    }
+
+    #[test]
+    fn decal_aliases_use_one_texture_content_without_mutating_imports() {
+        use rbx_dom_weak::types::Content;
+        let uri = "rbxassetid://123";
+        let stale = "rbxassetid://456";
+        let modern = Variant::Content(Content::from_uri(uri));
+        let legacy = Variant::ContentId(uri.into());
+        let cases = [
+            vec![("ColorMap", legacy.clone())],
+            vec![("ColorMapContent", modern.clone())],
+            vec![("Texture", legacy.clone())],
+            vec![("TextureContent", modern.clone())],
+            vec![("Texture", legacy), ("ColorMap", Variant::ContentId(stale.into()))],
+            vec![("ColorMapContent", modern.clone()), ("Texture", Variant::ContentId(stale.into()))],
+            vec![("TextureContent", modern.clone()), ("ColorMapContent", Variant::Content(Content::from_uri(stale)))],
+        ];
+        for class in ["Decal", "Texture"] {
+            for properties in &cases {
+                let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+                let mut builder = InstanceBuilder::new(class);
+                for (k, v) in properties {
+                    builder = builder.with_property(*k, v.clone());
+                }
+                let r = dom.insert(dom.root_ref(), builder);
+                let mut lz4 = Vec::new();
+                let mut zstd = Vec::new();
+                let mut xml = Vec::new();
+                binary_to_writer(&mut lz4, &dom, &[r]).unwrap();
+                binary_to_writer_zstd(&mut zstd, &dom, &[r]).unwrap();
+                xml_to_writer(&dom, &[r], &mut xml).unwrap();
+                let text = std::str::from_utf8(&xml).unwrap();
+                assert_eq!(text.matches("name=\"TextureContent\"").count(), 1);
+                assert!(!text.contains("ColorMap"));
+                for data in [lz4, zstd, xml] {
+                    let back = Document::decode(&data).unwrap();
+                    let inst = back.descendants().find(|i| i.class == class).unwrap();
+                    assert_eq!(inst.properties.get(&ustr("TextureContent")), Some(&modern), "{class} {properties:?}");
+                }
+                for (k, v) in properties {
+                    assert_eq!(dom.get_by_ref(r).unwrap().properties.get(&ustr(k)), Some(v));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decal_explicit_empty_beats_stale_aliases_alongside_legacy_colors() {
+        use rbx_dom_weak::types::Content;
+        let mut d = Document::new_place();
+        let ws = d.default_parent();
+        d.insert(ws, InstanceBuilder::new("BodyColors")
+            .with_property("HeadColor3", Color3uint8::new(255, 204, 153)));
+        d.insert(ws, InstanceBuilder::new("Decal")
+            .with_property("TextureContent", Content::none())
+            .with_property("ColorMapContent", Content::from_uri("rbxassetid://456")));
+        for xml in [false, true] {
+            let back = Document::decode(&d.encode_all(xml).unwrap()).unwrap();
+            let inst = back.descendants().find(|i| i.class == "Decal").unwrap();
+            assert_eq!(inst.properties.get(&ustr("TextureContent")), Some(&Variant::Content(Content::none())));
+            let body = back.descendants().find(|i| i.class == "BodyColors").unwrap();
+            assert!(matches!(body.properties.get(&ustr("HeadColor3")), Some(Variant::Color3(_))));
+        }
     }
 
     #[test]

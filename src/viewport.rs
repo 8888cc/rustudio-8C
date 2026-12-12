@@ -500,6 +500,7 @@ pub(crate) struct VisibleAttachments {
 
 #[derive(PartialEq)]
 struct HoverKey {
+    mesh_generation: u64,
     doc: u64,
     journal: u64,
     rect: Rect,
@@ -536,6 +537,50 @@ pub(crate) fn ray_scene_part(
     ray: &rustudio_core::math::Ray,
     sp: &rustudio_render::scene::ScenePart,
 ) -> Option<(f32, Vec3)> {
+    ray_scene_part_for_pick(doc, ray, sp, None)
+}
+
+/// Keep disk reads, decompression and BVH construction off the desktop UI
+/// thread while the mouse moves. Pending requests share a single bounded
+/// worker. Until a tree is ready use the usual unloaded-mesh box for hover.
+/// Clicks and draggers still resolve the exact surface synchronously.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn hover_mesh(id: &str, ctx: &egui::Context) -> Option<std::sync::Arc<rustudio_core::mesh_bvh::MeshBvh>> {
+    use rustudio_core::mesh_bvh;
+    use std::sync::{mpsc, Mutex, OnceLock};
+    if let Some(tree) = mesh_bvh::cached(id) {
+        return Some(tree);
+    }
+    type Request = (String, egui::Context);
+    static WORKER: OnceLock<mpsc::SyncSender<Request>> = OnceLock::new();
+    static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Request>(16);
+        let _ = std::thread::Builder::new().name("mesh-hover".into()).spawn(move || {
+            for (id, ctx) in rx {
+                let ready = mesh_bvh::for_mesh(&id).is_some();
+                PENDING.lock().unwrap().retain(|item| *item != id);
+                if ready {
+                    rustudio_core::assets::bump_mesh_generation();
+                    ctx.request_repaint();
+                }
+            }
+        });
+        tx
+    });
+    let mut pending = PENDING.lock().unwrap();
+    if !pending.iter().any(|item| item == id) && worker.try_send((id.to_owned(), ctx.clone())).is_ok() {
+        pending.push(id.to_owned());
+    }
+    None
+}
+
+fn ray_scene_part_for_pick(
+    doc: &rustudio_core::doc::Document,
+    ray: &rustudio_core::math::Ray,
+    sp: &rustudio_render::scene::ScenePart,
+    _hover: Option<&egui::Context>,
+) -> Option<(f32, Vec3)> {
     let Some(class) = doc.class_of(sp.r) else {
         return enter_obb_normal(ray, &sp.xf, sp.size);
     };
@@ -549,10 +594,23 @@ pub(crate) fn ray_scene_part(
             .mesh_asset
             .as_ref()
             .filter(|a| !a.id.is_empty())
-            .and_then(|a| rustudio_core::mesh_bvh::for_mesh(&a.id))
+            .and_then(|a| {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                if let Some(ctx) = _hover {
+                    return hover_mesh(&a.id, ctx);
+                }
+                rustudio_core::mesh_bvh::for_mesh(&a.id)
+            })
         {
             let inv = gxf.rot.transpose();
-            let size = sp.size.max(Vec3::splat(1e-4));
+            // Match the renderer's Size / InitialSize scaling of mesh units.
+            let mut size = sp.size;
+            if sp.mesh_asset.as_ref().is_some_and(|a| a.fit_to_part) {
+                if let Some(initial) = rustudio_render::skin::initial_size_of(doc, sp.r) {
+                    size *= bvh.extent / initial;
+                }
+            }
+            let size = size.max(Vec3::splat(1e-4));
             let o = (inv * (ray.origin - gxf.pos)) / size;
             let dl = (inv * ray.dir) / size;
             let (t, n) = bvh.ray_normal(o, dl)?;
@@ -674,19 +732,23 @@ impl Editor {
     }
 
     pub fn pick(&self, rect: Rect, p: Pos2, raw: bool) -> Option<Ref> {
+        self.pick_impl(rect, p, raw, false, None)
+    }
+
+    fn pick_impl(&self, rect: Rect, p: Pos2, raw: bool, lock_tool: bool, hover: Option<&egui::Context>) -> Option<Ref> {
         let _p = rustudio_core::bench::scope("viewport_pick");
         let ray = self.game.cam.ray(rect, p);
-        let adorn = self.pick_adorn(&ray, |_| true);
+        let adorn = if lock_tool { None } else { self.pick_adorn(&ray, |_| true) };
         let mut best: Option<(f32, Ref)> = None;
         // Studio DraggerSchemaCore.getMouseTarget: Workspace:Raycast with
         // BruteForceAllSlow = true and CollisionGroup = "StudioSelectable"
         // hits every unlocked BasePart regardless of Transparency or CanCollide
         // (parts containing the camera are skipped by `ray_part` / `enter_obb`).
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
-            if sp.locked {
+            if sp.locked && !lock_tool {
                 return max_t;
             }
-            if let Some((t, _)) = self.ray_part(&ray, sp) {
+            if let Some((t, _)) = ray_scene_part_for_pick(&self.game.doc, &ray, sp, hover) {
                 if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                     return t;
@@ -731,20 +793,7 @@ impl Editor {
     /// locked parts (such as the Baseplate) can be hovered and unlocked.
     /// Holding Alt (`raw = true`) targets an individual part inside a Model.
     pub fn pick_lock_target(&self, rect: Rect, p: Pos2, raw: bool) -> Option<Ref> {
-        let _p = rustudio_core::bench::scope("viewport_pick_lock");
-        let ray = self.game.cam.ray(rect, p);
-        let mut best: Option<(f32, Ref)> = None;
-        self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
-            if let Some((t, _)) = self.ray_part(&ray, sp) {
-                if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
-                    best = Some((t, sp.r));
-                    return t;
-                }
-            }
-            max_t
-        });
-        let r = best?.1;
-        Some(if raw { r } else { self.selection_target(r) })
+        self.pick_impl(rect, p, raw, true, None)
     }
 
     /// All `BasePart` referents affected when locking/unlocking `target`
@@ -794,9 +843,10 @@ impl Editor {
         Some(next_locked)
     }
 
-    fn hover_pick(&mut self, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
+    fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
         let lock_tool = self.tool == Tool::Lock;
         let key = HoverKey {
+            mesh_generation: rustudio_core::assets::mesh_generation(),
             doc: self.game.doc.id,
             journal: self.game.doc.journal_end(),
             rect,
@@ -809,11 +859,7 @@ impl Editor {
             draw_constraints_on_top: self.draw_constraints_on_top,
         };
         if self.game.is_playing() || self.hover_pick.key.as_ref() != Some(&key) {
-            let hit = if lock_tool {
-                self.pick_lock_target(rect, point, raw)
-            } else {
-                self.pick(rect, point, raw)
-            };
+            let hit = self.pick_impl(rect, point, raw, lock_tool, Some(ctx));
             self.hover_pick = HoverPick { key: Some(key), hit };
         }
         self.hover_pick.hit
@@ -2700,7 +2746,7 @@ impl Editor {
                 .filter(|p| self.tool == Tool::Lock || self.weld_place.is_some() || self.screen_gui_at(*p).is_none())
                 .and_then(|p| {
                     if self.weld_place.is_some() {
-                        self.hover_pick(rect, p, true).filter(|&r| {
+                        self.hover_pick(&ctx, rect, p, true).filter(|&r| {
                             self.game
                                 .doc
                                 .class_of(r)
@@ -2708,7 +2754,7 @@ impl Editor {
                                 .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
                         })
                     } else {
-                        self.hover_pick(rect, p, alt)
+                        self.hover_pick(&ctx, rect, p, alt)
                     }
                 })
         } else {
@@ -8060,6 +8106,35 @@ pub(crate) mod gizmo_tests {
         ed.collect_attachment_gizmos();
         assert_eq!(ed.game.extra_adorn.len(), 5, "selected attachment emits sphere + 2 arrows");
         assert_eq!(ed.adorn_picks.len(), 1, "selected attachment emits 1 pickable sphere");
+    }
+
+    #[test]
+    fn mesh_pick_uses_the_rendered_initial_size_and_hover_cache() {
+        use rbx_dom_weak::types::{ContentId, Vector3};
+        let (mut app, _, _) = scale_test_editor(Vec3::ONE, Vec3::splat(100.0));
+        let game = &mut app.ed.game;
+        let id = "rbxtemp://rustudio/test/mesh-pick-initial-size";
+        rustudio_core::assets::register_generated(id,
+            b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]".to_vec());
+        let r = game.doc.insert(
+            game.doc.workspace().unwrap(),
+            rbx_dom_weak::InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("InitialSize", Vector3::new(4.0, 4.0, 4.0)),
+        );
+        game.scene.sync(&mut game.doc);
+        let sp = game.scene.get(r).unwrap();
+        let ray = |x| rustudio_core::math::Ray {
+            origin: sp.xf.pos + Vec3::new(x, -0.5, 5.0), dir: -Vec3::Z,
+        };
+        // The mesh spans [-1,1] along X, the nominal part spans [-2,2].
+        let ctx = egui::Context::default();
+        assert!(ray_scene_part_for_pick(&game.doc, &ray(-1.5), sp, Some(&ctx)).is_some());
+        assert!(ray_scene_part(&game.doc, &ray(-1.5), sp).is_none());
+        assert!(ray_scene_part(&game.doc, &ray(-0.5), sp).is_some());
+        assert!(ray_scene_part_for_pick(&game.doc, &ray(-1.5), sp, Some(&ctx)).is_none());
+        rustudio_core::assets::unregister_generated(id);
     }
 
     #[test]

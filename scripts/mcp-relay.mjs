@@ -1790,6 +1790,24 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     return true;
   }
 
+  // Shared by the standalone listener and the embedded web server.
+  async function serveHttp(req, res) {
+    try {
+      if (!(await handleHttp(req, res)) && !res.headersSent) {
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": req.headers.origin || "*",
+        });
+        res.end(req.method === "HEAD" ? undefined : "Not found");
+      }
+    } catch (err) {
+      if (res.headersSent) return res.destroy();
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(`MCP relay error: ${err?.message || err}`);
+    }
+  }
+
   function close() {
     relayClosed = true;
     clearInterval(pingInterval);
@@ -1800,7 +1818,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     sessions.clear();
   }
 
-  return { handleHttp, handleUpgrade, close, flushStateSync, _sessions: sessions };
+  return { handleHttp, serveHttp, handleUpgrade, close, flushStateSync, _sessions: sessions };
 }
 
 /**

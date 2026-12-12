@@ -79,6 +79,45 @@ fn mesh_gradient_accounts_for_nonuniform_scale_and_shared_edges() {
 }
 
 #[test]
+fn open_mesh_paths_work_on_both_windings_and_keep_the_floor_below() {
+    let quad = |y, up| {
+        let a = Vec3::new(-0.5, y, -0.5);
+        let b = Vec3::new(0.5, y, -0.5);
+        let c = Vec3::new(0.5, y, 0.5);
+        let d = Vec3::new(-0.5, y, 0.5);
+        if up { [[a, c, b], [a, d, c]] } else { [[a, b, c], [a, c, d]] }
+    };
+    let cross = |mesh: &Obstacle, y: f32| {
+        let path = NavInput {
+            agent: Agent { can_jump: false, ..Agent::default() },
+            start: Vec3::new(3., y + 3., -5.),
+            finish: Vec3::new(3., y + 3., 5.),
+            field: input(vec![mesh.clone()]),
+            links: vec![],
+            trusses: vec![],
+        }.solve();
+        assert_eq!(path.status, S_SUCCESS);
+        assert!(path.waypoints.len() >= 2);
+        assert!(path.waypoints.iter().all(|w| (w.pos.y - y).abs() < 1e-4), "{:?}", path.waypoints);
+    };
+    let mut part = obstacle(0, Vec3::new(20., 0.5, 20.));
+    for up in [true, false] {
+        part.mesh = Some(std::sync::Arc::new(quad(0., up).to_vec()));
+        cross(&part, 0.);
+    }
+
+    // A lower slab from -1 to 0 and an open deck at +16 in one mesh.
+    part.half.y = 8.5;
+    part.xf.pos.y = 7.5;
+    for up in [true, false] {
+        let layers = [quad(-0.5, false), quad(-7.5 / 17., true), quad(0.5, up)];
+        part.mesh = Some(std::sync::Arc::new(layers.concat()));
+        cross(&part, 0.);
+        cross(&part, 16.);
+    }
+}
+
+#[test]
 fn continuous_grade_does_not_increase_step_height_on_stairs() {
     let n = Node { h: 0.0, gradient: Vec2::splat(0.65), label: 0, clear: 3.0 };
     let high = Node { h: 1.3, ..n };

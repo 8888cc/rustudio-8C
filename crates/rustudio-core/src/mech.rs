@@ -1,6 +1,26 @@
 //! Every number that shapes how the editor feels. Mirrored, with sources, in
 //!
 
+// Player ping refresh in the transport statistics path, Studio 0.750.
+pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
+
+// Replication focus, Studio 0.750.
+pub const STREAM_FOCUS_LIMIT: f32 = 1_000_000.0;
+// Workspace radius validators, Studio 0.750.
+pub const STREAM_RADIUS_MIN: i32 = 64;
+pub const STREAM_RADIUS_MAX: i32 = 2_097_088;
+
+// AssetService, Studio 0.750. See .
+pub const EDITABLE_IMAGE_MAX: u32 = 1024;
+pub const EDITABLE_IMAGE_EDIT_MAX: u32 = 2048;
+pub const EDITABLE_TRIANGLE_BYTES: u64 = 1024;
+pub const EDITABLE_TRIANGLE_BYTES_V2: u64 = 524;
+pub const EDITABLE_RESIZABLE_BYTES_V2: u64 = 10_480_000;
+// WrapTextureTransfer, Studio 0.750.
+pub const WRAP_UV_MATCH_SQUARED: f32 = 1.0 / (1 << 20) as f32;
+pub const WRAP_UV_TILE_EPSILON: f32 = 1e-6;
+pub const WRAP_RASTER_AREA_EPSILON: f32 = 1e-5;
+
 // Camera
 pub const FOV_DEG: f32 = 70.0;
 /// Studio's default R15 Play character's body part sizes (offline Studio,
@@ -26,6 +46,15 @@ pub const R15_DEFAULT_PART_SIZES: &[(&str, [f32; 3])] = &[
 pub const MATERIAL_AIR: u32 = 1792; // Enum.Material.Air (Humanoid.FloorMaterial in the air)
 pub const CORE_GUI_ALL: u32 = 4; // Enum.CoreGuiType.All: StarterGui::setCoreGuiEnabled branches on 4; the All entry key is the constant 4
 pub const CORE_GUI_TYPE_COUNT: u32 = 10; // setCoreGuiEnabled loops types 0..9
+/// Classic Play, Studio 0.750 Player creation and the
+/// stable-load radius adjustment.
+pub const INITIAL_SIMULATION_RADIUS: f32 = 10.0;
+pub const SIMULATION_RADIUS_INTERVAL_S: f64 = 1.0;
+pub const SIMULATION_RADIUS_FACTOR: f32 = 1.05;
+pub const SIMULATION_RADIUS_MIN_AREA_GROWTH: f32 = 500.0;
+pub const MAX_SIMULATION_RADIUS: f32 = 1000.0;
+/// Studio 0.750 NetworkOwnerJob, default 100 ms.
+pub const NETWORK_OWNER_BUFFER_S: f64 = 0.1;
 pub const PLACE_A_GATE_MIN_MOVE: f32 = 2.0; // self-test Place A match: studs the character must cover while the harness holds W (it walked 13 in 3 s; a downed player crawls)
 pub const MOON_PHASE: f32 = 0.75; // Lighting:GetMoonPhase: Roblox's moon has no cycle; the phase is a constant (estimated)
 /// Nominal grade of Studio's one-stud walkable climb per one-stud cell.
@@ -174,7 +203,6 @@ pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); rustudio's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
-pub const ENV_PREFILTER_SAMPLES: usize = 64; // GGX importance samples per texel of those levels (each reads the box chain at its solid angle)
 pub const ATMOS_HAZE_K: f32 = 2.65; // haze = skybox irradiance(dir) × Color² × mean irradiance × this (structure from AdvSkyFS +; this factor is Lighting's members, not yet read: measured on two Colors, day and night alike: 2.93-3.12 from the faces in Python, 2.65 once rustudio draws it (its haze read 6 % over Studio at 2.95))
 pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207]; // Default tone curve a..e: y = x(ax+b)/(x(ax+c)+d)·e, fitted to 16 Studio screenshots, RMS 0.38 levels
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)
@@ -450,6 +478,9 @@ pub const SA_WORLD_STEPS_PER_SIM_FRAME: u32 = 4; // 240 Hz world steps per 60 Hz
 pub const SA_MISPREDICT_TOLERANCE: f32 = 0.1; // 100 * 0.001f
 pub const SA_MISPREDICT_STEP_WINDOW: u32 = 4; // 1 * 4 world steps = 1/60 s
 pub const SA_MISPREDICT_ROT_SCALE: f32 = 0.5; // 0.5f in |a-b| > (|a|+1)*tol*0.5
+// Studio 0.750, AuroraServerInputBufferSize times
+// AuroraServerInputBufferMaxSizeMultiplier (compiled defaults).
+pub const SA_SERVER_INPUT_CAPACITY: usize = 4 * 2;
 pub const SA_HISTORY_FRAMES: usize = 128; // predicted state / input history ring buffer depth
 pub const SA_MAX_RESIM_FRAMES: u32 = 30; // cap on forward resimulation steps per rollback (~0.5 s)
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
@@ -478,6 +509,10 @@ pub const WATER_DENSITY: f32 = 1.0; // Terrain Water density (Wood 0.35 / Plasti
 pub const ROOT_PART_FALLBACK_R15: &str = "UpperTorso"; // Humanoid RootPart / Torso getter Studio: R15 (RigType [] ≠ 0) slot (HumanoidRootPart, index 15 of the R15 name table), else (index 1, "UpperTorso" )
 pub const ROOT_PART_FALLBACK_R6: &str = "Torso"; // same getter, R6: slot (HumanoidRootPart, index 0 of table), else (index 6, "Torso" )
 pub const ATTRIBUTE_NAME_MAX: usize = 100; // Instance:SetAttribute name check Studio: at most 0x64 bytes, [A-Za-z0-9_./-] only, not empty
+pub const GRAPH_PARAM_SEND_HZ: f64 = 15.0; // Studio 0.750 AnimationGraphParamSendRateHz
+pub const GRAPH_PARAM_LIMIT: usize = 16; // Play transport bound based on AnimGraphMaxParameterCount
+pub const GRAPH_PARAM_ASSERT: f64 = 300.0; // Studio 0.750 AnimationGraphParamRateLimiterAssertAmount
+pub const GRAPH_PARAM_MAX: f64 = 360.0; // AnimationGraphParamRateLimiterMaxAmount, one-second decay
 pub const BENCH_WARMUP_S: f32 = 3.0; // frames ignored after load / Play start before measuring
 pub const PERF_SECONDS: f32 = 10.0; // --bench default measured time
 pub const SELFTEST_PERF_SECONDS: f32 = 5.0; // the self-test's perf step (round 20: it runs after the 74 s Place A child and the run has 90 s in all)

@@ -1577,6 +1577,19 @@ impl Editor {
     }
 
 
+    // Treat Files / Open With like a desktop drop. A model belongs in
+    // the open place and must not go through the discard-and-replace path.
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    fn open_mobile_file(&mut self, path: PathBuf) {
+        if !self.start.visible && matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
+            if !self.refuse_during_play("insert a model") {
+                self.insert_model_file(path);
+            }
+        } else {
+            self.request(PendingAction::Open(Some(path)));
+        }
+    }
+
     pub fn open_path(&mut self, path: PathBuf) {
         // File > Recent remembers what a person opens (not test runs).
         let harness = self.harness.run.screenshot.is_some()
@@ -1584,7 +1597,9 @@ impl Editor {
             || self.harness.run.bench.is_some()
             || self.harness.ui_shots.is_some();
         if !harness && path.exists() {
-            crate::studio_ui::remember_recent(&mut self.ui, &path);
+            if let Some(old) = crate::studio_ui::remember_recent(&mut self.ui, &path) {
+                self.start.forget_file_preview(&old);
+            }
         }
         // A copy downloaded from Roblox (places/<id>/origin.json beside it):
         // assets are asked for in that place's context, as when opened from
@@ -1624,6 +1639,7 @@ impl Editor {
                 let n = d.dom.descendants().count();
                 rustudio_core::load_trace::mark("document built");
                 self.set_document(d);
+                self.queue_file_preview(&path);
                 rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
@@ -2243,6 +2259,7 @@ impl Editor {
                     self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("rustudio_export_"));
                 }
                 self.autosave.on_manual_save(self.game.doc.id);
+                self.queue_file_preview(&p);
                 #[cfg(not(target_arch = "wasm32"))]
                 self.flush_clip_scene();
                 self.save_camera_state_now();
@@ -2459,7 +2476,7 @@ impl Editor {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("model");
             let filename = format!("{stem}.rbxm");
-            match self.game.doc.encode(&sel, false) {
+            match self.game.doc.encode_local(&sel, false) {
                 Ok(bytes) => {
                     crate::file_dialog::download_bytes(&filename, &bytes);
                     self.system(format!("Saved {filename} ({} bytes)", bytes.len()));
@@ -5415,7 +5432,7 @@ impl eframe::App for RustudioApp {
                     || self.ed.plugin_ui.open_widget_contains(pos)
                     || self.ed.plugin_ui.core_gui_at(pos)
                     || self.ed.plugin_ui.core_adornment_at(pos, 14.0)
-                    || self.ed.explorer.touch_drag_owns(pos)
+                    || self.ed.explorer.touch_drag_owns(ctx, pos)
                     || (self.ed.output_view.touch_select
                         && self.ed.output_view.last_log_rect.is_some_and(|r| r.contains(pos)))
                     || assistant_select_rect.is_some_and(|r| r.contains(pos))
@@ -5530,6 +5547,11 @@ impl eframe::App for RustudioApp {
             .inject_into_raw_input(raw, vk_text_focus);
         // Drain queued virtual mouse operations (touchpad + Android hardware
         // pointer capture) into `raw.events` on the exact same frame.
+        if self.ed.game.look_grab.is_none() && !self.ed.game.game_cursor_hidden
+            && !self.ed.game.is_multi_window()
+        {
+            crate::virtual_mouse::restore_soft_cursor();
+        }
         crate::virtual_mouse::before_frame(ctx, raw);
         let game_owns_tab = self.ed.game.play_game_input()
             || (self.ed.game.is_multi_window() && self.ed.game.focused_play_client().is_some());
@@ -5853,7 +5875,7 @@ impl RustudioApp {
         #[cfg(target_os = "android")]
         {
             while let Some(p) = rustudio_core::android_ffi::take_pending_open_url() {
-                ed.request(PendingAction::Open(Some(p)));
+                ed.open_mobile_file(p);
             }
             static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
             if rustudio_core::platform::low_memory() {
@@ -5887,7 +5909,7 @@ impl RustudioApp {
         #[cfg(target_os = "ios")]
         {
             while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
-                ed.request(PendingAction::Open(Some(p)));
+                ed.open_mobile_file(p);
             }
             // Periodic iOS Jetsam footprint tracking (logs whenever footprint shifts >= 32 MiB or every 15s on first samples).
             static LAST_MEM_LOG: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
@@ -6079,7 +6101,7 @@ impl RustudioApp {
         ed.project_tick();
         ed.file_sync_tick();
         ed.autosave_tick(&ctx);
-        ed.template_preview_tick();
+        ed.start_preview_tick(&ctx);
         ed.plugins_tick();
         ed.addons_host_tick(&ctx);
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID) {
@@ -7666,6 +7688,31 @@ mod insert_gui_tests {
         ed.confirm_ui(&ctx);
         assert!(ed.confirm_saving.is_none());
         assert_ne!(ed.game.doc.id, orig_doc_id, "successful save should proceed with pending action");
+    }
+
+    #[test]
+    fn mobile_open_model_inserts_into_the_dirty_place() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx, None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        let id = ed.game.doc.id;
+        let keep = ed.game.doc.insert(ed.game.doc.default_parent(), InstanceBuilder::new("Folder"));
+        let path = std::env::temp_dir().join(format!("incoming-{}.RBXMX", std::process::id()));
+        std::fs::write(&path, r#"<roblox version="4"><Item class="Folder" referent="RBX1"><Properties><string name="Name">FromFiles</string></Properties></Item></roblox>"#).unwrap();
+        ed.open_mobile_file(path.clone());
+        assert!(ed.confirm_discard.is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ed.pending_model_imports > 0 && std::time::Instant::now() < deadline {
+            ed.poll_model_imports();
+            std::thread::yield_now();
+        }
+        let _ = std::fs::remove_file(path);
+        assert_eq!(ed.game.doc.id, id);
+        assert!(ed.game.doc.exists(keep));
+        assert!(ed.game.doc.find_named(ed.game.doc.dom.root_ref(), "FromFiles").is_some());
     }
 
     #[test]

@@ -1252,11 +1252,11 @@ mod material_shading_contract {
     }
 
     #[test]
-    fn glass_specular_fade_uses_view_depth_off_axis() {
-        // GlassTransparentVS.55 / FS.8. The fragment builtin supplies
-        // reciprocal clip W. Two points on a frontal pane get equal fade.
+    fn part_specular_fade_uses_view_depth_off_axis() {
+        // DefaultUnifiedTiledVS.3 and GlassTransparentVS.55 supply clip W.
+        // The fragment builtin supplies its reciprocal across the pane.
         let shader = include_str!("shader.wgsl");
-        assert!(shader.contains("let spec_depth = select(length(g.cam_pos.xyz - in_world), 1.0 / in.clip.w, is_glass);"));
+        assert!(shader.contains("let spec_depth = 1.0 / in.clip.w;"));
         assert!(shader.contains("let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);"));
         let projection = glam::Mat4::perspective_infinite_reverse_rh(1.5, 1.8, 0.1);
         for x in [0.0, 600.0] {

@@ -169,6 +169,8 @@ pub struct FxFrame {
     pub sort_depth: f32,
     pub draws: Vec<FxDraw>,
     pub strips: Vec<FxVertex>,
+    /// A submitted beam needs the local radiance volume, even in Realistic.
+    pub lit_beams: bool,
     pub indices: Vec<u32>,
     pub particles: Vec<FxParticle>,
     /// Source effect `Ref` for each entry in `particles` (1:1 when populated by `Effects::frame`).
@@ -188,6 +190,7 @@ impl FxFrame {
         self.sort_depth = 0.0;
         self.draws.clear();
         self.strips.clear();
+        self.lit_beams = false;
         self.indices.clear();
         self.particles.clear();
         self.particle_sources.clear();
@@ -197,6 +200,8 @@ impl FxFrame {
     /// Appends a strip's triangles, joining the last draw when it has the
     /// same texture.
     pub fn push_strip(&mut self, texture: egui::TextureId, wrap: bool, vertices: &[FxVertex], indices: &[u32]) {
+        // Look is constant over a strip, including cached geometry.
+        self.lit_beams |= vertices.first().is_some_and(|v| v.look[2] > 1.5);
         let base = self.strips.len() as u32;
         self.strips.extend_from_slice(vertices);
         let start = self.indices.len() as u32;
@@ -891,7 +896,7 @@ struct StripIn {
 };
 
 // Beams, trails and constraints (TrailVSLightUnified): world position, the
-// row moved ZOffset toward the camera, lit at the row's centre.
+// row moved ZOffset toward the camera. Beam lighting uses the original position.
 @vertex
 fn vs_strip(v: StripIn) -> VOut {
     var o: VOut;
@@ -905,6 +910,7 @@ fn vs_strip(v: StripIn) -> VOut {
         let side = select(tone.right.xyz, c * rcp, rcp > 0.0 && rcp < 3.0e38);
         p += side * v.face.w;
     }
+    let world = p;
     if (v.zoff != 0.0) {
         let s = toward_cam(at) * v.zoff;
         p += s;
@@ -924,21 +930,20 @@ fn vs_strip(v: StripIn) -> VOut {
     // Unpremultiplied vertex colour; glass dims alpha only (trail lighting).
     o.color = vec4<f32>(v.color.rgb, v.color.a * t);
     o.dist = length(p - tone.cam.xyz);
-    o.world = p;
+    o.world = world;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
-    if (v.look.y > 0.0) {
-        let g = fx_grid(at);
-        o.light = fx_look(v.look, fx_scene(at, g));
-        if (v.look.z > 1.5) {
-            // trail lighting: Lamp0 × the sun's visibility per pixel (beam_light).
-            o.beam_sun = tone.lamp.rgb * v.look.y;
-            o.beam_grid = g.y;
-        }
+    o.light = vec3<f32>(v.look.x);
+    if (v.look.z > 1.5 && tone.cam.w <= 0.5) {
+        // TrailFSLightUnified reads both grids at the fragment. Avoid a
+        // second lighting calculation and the per-vertex loop over lights.
+        o.beam_grid = v.look.y;
     } else {
-        o.light = vec3<f32>(v.look.x);
+        if (v.look.y > 0.0) {
+            o.light = fx_look(v.look, fx_scene(at, fx_grid(at)));
+        }
+        fx_checked(&o, o.light * t, v.check);
     }
-    fx_checked(&o, o.light * t, v.check);
     return o;
 }
 
@@ -1199,28 +1204,32 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 // alpha × (1 − LightEmission). Overlapping additive particles add up in
 // that space; tone-mapping each one first (round 25) crushed them in the
 // curve's toe.
-// As Studio's lit trail shader: Lamp0 alone is cut by the
-// sun's visibility, the parts' own (shader.wgsl sun_shadow): the shadow
-// cascade whose sphere holds the pixel, its EVSM moments tested with
-// Chebyshev on both warps, handed to the voxel sun (light grid .y) past
-// sunDist. Skylight, local light and the effect's own parameters stay.
+// TrailFSLightUnified.8 shares the world GUI ambient and local-light
+// constants. Both volumes use the same coordinates with no normal offset.
 fn beam_light(in: VOut) -> vec3<f32> {
-    if (!any(in.beam_sun > vec3<f32>(0.0))) { return in.light; }
-    var visible = -1.0;
+    if (in.beam_grid <= 0.0) { return in.light; }
+    var sky = vec2<f32>(1.0);
+    var local = vec3<f32>(0.0);
+    if (tone.grid.w > 0.0) {
+        let q = (in.world / FX_VOXEL - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
+        if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
+            sky = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).rg;
+            if (tone.amb.w > 0.0) {
+                let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+                local = lm.rgb * (lm.a * 120.0);
+            }
+        }
+    }
+    var visibility = sky.y;
     if (tone.sun.w > 0.5) {
-        visible = evsm_shadow(in.world);
+        let mapped = evsm_shadow(in.world);
+        if (mapped >= 0.0) {
+            visibility = select(sky.y * mapped,
+                mix(mapped, sky.y, clamp((in.dist - tone.sun.y) * tone.sun.z, 0.0, 1.0)), tone.sun.x > 0.5);
+        }
     }
-    var voxel = 1.0;
-    let q = (in.world * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
-    if (tone.grid.w > 0.0 && all(abs(q - vec3<f32>(0.5)) < vec3<f32>(0.4921875))) {
-        voxel = textureSampleLevel(sun_grid, samp, q, 0.0).g;
-    }
-    var visibility = voxel;
-    if (visible >= 0.0) {
-        visibility = select(voxel * visible,
-            mix(visible, voxel, clamp((in.dist - tone.sun.y) * tone.sun.z, 0.0, 1.0)), tone.sun.x > 0.5);
-    }
-    return max(in.light + in.beam_sun * (visibility - in.beam_grid), vec3<f32>(0.0));
+    let indirect = min(local + tone.gui_amb.rgb + tone.gui_sky.rgb * sky.x, vec3<f32>(tone.gui_amb.w));
+    return in.light + in.beam_grid * (indirect + tone.lamp.rgb * visibility);
 }
 
 // Studio's effects buffer is R10G10B10A2_UNORM holding
@@ -3440,6 +3449,20 @@ mod tests {
         assert!(super::changed(&mut previous, &[2, 1], 2));
         assert!(!super::changed(&mut previous, &[], 2));
         assert!(super::changed(&mut previous, &[2], 2));
+    }
+
+    #[test]
+    fn only_lit_beam_strips_request_the_realistic_local_grid() {
+        let mut f = super::FxFrame::default();
+        let mut vertex = super::FxVertex::default();
+        let tex = egui::TextureId::default();
+        for mode in [0.0, 1.0, 2.0, 0.0] {
+            vertex.look[2] = mode;
+            f.push_strip(tex, true, &[vertex; 3], &[0, 1, 2]);
+            assert_eq!(f.lit_beams, f.strips.len() >= 9);
+        }
+        f.clear();
+        assert!(!f.lit_beams);
     }
 
     #[test]

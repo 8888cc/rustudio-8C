@@ -11,7 +11,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachUdpRelay } from "./tc-udp-relay.mjs";
-import { createMcpRelay } from "./mcp-relay.mjs";
 import { createRbxWsRelay } from "./rbx-ws-relay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -704,10 +703,11 @@ async function sendMobilePage(req, res) {
   res.end(req.method === "HEAD" ? undefined : payload);
 }
 
-const mcpRelay = createMcpRelay({
-  publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
-  stateFile: process.env.MCP_STATE_FILE || undefined,
-});
+// Self-hosted installs keep the single-process default. On the VPS only
+// rustudio-mcp owns the WebSockets and the persistent OAuth state.
+const mcpRelay = process.env.MCP_EMBEDDED === "0"
+  ? null
+  : (await import("./mcp-relay.mjs")).createMcpRelay({ publicOrigin: process.env.MCP_PUBLIC_ORIGIN });
 const rbxWsRelay = createRbxWsRelay();
 
 function handle(req, res) {
@@ -722,24 +722,8 @@ function handle(req, res) {
     urlPath === "/.well-known/openid-configuration" ||
     urlPath.startsWith("/.well-known/openid-configuration/")
   ) {
-    mcpRelay
-      .handleHttp(req, res)
-      .then((handled) => {
-        if (!handled && !res.headersSent) {
-          res.writeHead(404, {
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-            "Access-Control-Allow-Origin": req.headers.origin || "*",
-          });
-          res.end(req.method === "HEAD" ? undefined : "Not found");
-        }
-      })
-      .catch((err) => {
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(`MCP relay error: ${err?.message || err}`);
-        }
-      });
+    if (mcpRelay) mcpRelay.serveHttp(req, res);
+    else res.writeHead(404).end();
     return;
   }
   if (urlPath === "/__health" || urlPath === "/__rbx_health") {
@@ -992,10 +976,12 @@ for (const host of HOSTS) {
   });
   srv.on("upgrade", (req, socket, head) => {
     if (rbxWsRelay.handleUpgrade(req, socket, head)) return;
-    mcpRelay.handleUpgrade(req, socket, head);
+    if (mcpRelay?.handleUpgrade(req, socket, head)) return;
+    // The Team Create listener handles its own upgrades.
+    if ((req.url || "").split("?")[0] !== "/__tc_udp") socket.destroy();
   });
   srv.listen(PORT, host, () => {
-    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp + /__mcp + /__rbx_ws relay)`);
+    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp${mcpRelay ? " + /__mcp" : ""} + /__rbx_ws relay)`);
   });
   servers.push(srv);
 }
@@ -1006,7 +992,7 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log(`[rustudio-web] received ${signal}, shutting down...`);
   try {
-    mcpRelay.close();
+    mcpRelay?.close();
   } catch (err) {
     console.error("[rustudio-web] mcpRelay.close failed:", err);
   }

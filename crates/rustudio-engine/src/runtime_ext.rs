@@ -1264,7 +1264,27 @@ pub fn flush_terrain(lua: &Lua) {
     if w.d().dom.get_by_ref(r).is_none() {
         return;
     }
-    let blob = v.encode();
+    // In streamed Play the server and each client already have separate
+    // grids. Publish the server's completed batch without a SmoothGrid
+    // encode/decode round trip. Never mutate a store originating in the
+    // editor, or share mutable terrain across a delayed replication link.
+    let blob = if w.mode == RunMode::Play && w.side == Side::Server && w.has_peer
+        && crate::replicate_streaming::enabled(w.d())
+    {
+        use rustudio_core::terrain_store::{Shared, stand_in_of};
+        let current = GridVoxels::smooth_grid_bytes(&w.d().dom).and_then(Result::ok).and_then(stand_in_of);
+        if let Some(grid) = w.terrain_publication.as_ref().filter(|g| current.is_some_and(|(id, _)| id == g.id())) {
+            if !grid.replace(v) {
+                return;
+            }
+            grid.stand_in()
+        } else {
+            w.terrain_publication.insert(Shared::from_voxels(v)).stand_in()
+        }
+    } else {
+        w.terrain_publication = None;
+        v.encode()
+    };
     if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
         i.properties
             .insert(ustr("SmoothGrid"), Variant::BinaryString(blob.into()));
@@ -8778,10 +8798,21 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if class == "DataModel" {
         let v = match key {
-            // A Studio test session: no job id, no private server.
-            "JobId" | "PrivateServerId" | "VIPServerId" => {
-                Some(Value::String(lua.create_string("")?))
+            // The reflected property points at the service, whose Name is
+            // "Run Service". A same-named child must not shadow the property.
+            "RunService" => return get_service(lua, key, true)?
+                .map(|service| inst_value(lua, service)).transpose(),
+            // Studio 0.750 exposes the null UUID only on the Play client.
+            "JobId" => {
+                let w = world(lua)?;
+                let job = if w.mode == RunMode::Play && w.side == Side::Client {
+                    "00000000-0000-0000-0000-000000000000"
+                } else {
+                    ""
+                };
+                Some(Value::String(lua.create_string(job)?))
             }
+            "PrivateServerId" | "VIPServerId" => Some(Value::String(lua.create_string("")?)),
             "PrivateServerOwnerId" | "VIPServerOwnerId" => Some(Value::Number(0.0)),
             "CreatorType" => {
                 return stored_or(lua, r, key, |l| enum_item(l, "CreatorType", "User"))
@@ -8793,6 +8824,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         if v.is_some() {
             return Ok(v);
         }
+    }
+    if class == "StarterPlayer" && key == "LoadCharacterAppearance" {
+        return stored_or(lua, r, key, |_| Ok(Value::Boolean(true)));
     }
     if class == "Humanoid" && matches!(key, "Sit" | "PlatformStand") {
         return stored_or(lua, r, key, |_| Ok(Value::Boolean(false)));
@@ -10952,7 +10986,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.requests.sits.push((this, h));
             none()
         }
-        "HasAppearanceLoaded" | "IsLoaded" => one(Value::Boolean(true)),
+        // The Player getter reads InternalCharacterAppearanceLoaded,
+        // not the deprecated AppearanceDidLoad property.
+        "HasAppearanceLoaded" => one(Value::Boolean(matches!(
+            world(lua)?.d().prop(this, "InternalCharacterAppearanceLoaded"),
+            Some(Variant::Bool(true))
+        ))),
+        "IsLoaded" => one(Value::Boolean(world(lua)?.loading_scripts.is_none())),
         "SetCoreGuiEnabled" | "GetCoreGuiEnabled" => {
             // Adapted from roblox-engine-emulator (services/mod.rs install_starter_debris):
             // SetCoreGuiEnabled casts enabled (arg 2) first, then CoreGuiType (arg 1).
@@ -11346,7 +11386,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             };
             one(inst_value(lua, m)?)
         }
-        "GetNetworkPing" => one(Value::Number(world(lua)?.network_ping)),
+        "GetNetworkPing" => {
+            let w = world(lua)?;
+            let rtt = if w.side == Side::Client {
+                // Only the local player has a transport sample in this VM.
+                let d = w.d();
+                let local = d.find_child(d.dom.root_ref(), "Players").and_then(|ps| d.prop(ps, "LocalPlayer"));
+                if matches!(local, Some(Variant::Ref(r)) if r == this) { w.network_ping } else { 0.0 }
+            } else {
+                w.player_pings.get(&this).copied().map(f64::from).unwrap_or(w.network_ping)
+            };
+            one(Value::Number(rtt))
+        }
         "DistanceFromCharacter" => {
             let p = vec3_arg(args, 1, "DistanceFromCharacter")?;
             let at = character_root(world(lua)?.d(), this);
@@ -11571,6 +11622,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 }
             }
             if let Some(c) = &editable_src {
+                super::set_prop_ref(&mut *world(lua)?, r, ustr("MeshContent"), c.as_object());
                 super::editable::link(c, r, &content);
             }
             one(inst_value(lua, r)?)
@@ -11867,6 +11919,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_job_id_depends_on_the_play_side() {
+        for (mode, side, job) in [
+            (RunMode::Edit, Side::Client, ""),
+            (RunMode::Run, Side::Server, ""),
+            (RunMode::Play, Side::Server, ""),
+            (RunMode::Play, Side::Client, "00000000-0000-0000-0000-000000000000"),
+        ] {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), mode);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            let ids: (String, String, String) = rt.lua
+                .load("return game.JobId, game.PrivateServerId, game.VIPServerId")
+                .eval().unwrap();
+            assert_eq!(ids, (job.into(), String::new(), String::new()), "{mode:?} {side:?}");
+        }
+    }
 
     /// The shared-walk helpers answer exactly as the per-ref walks they
     /// replace (`layout_ancestor_dirty`, `Document::is_ancestor`), in any

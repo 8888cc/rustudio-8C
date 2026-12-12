@@ -1371,21 +1371,23 @@ pub fn sky_faces(d: &Document) -> [String; 6] {
 pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
     let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
     let mut sum = [Vec3::ZERO; 6];
-    let step = (size / 64).max(1);
-    let inv_size = 1.0 / size as f32;
-    let du = step as f32 * inv_size;
+    // Partition the whole face into equal-sized integration cells in
+    // cube coordinates. Stepping 14 texels on a 900px sky used to integrate
+    // 65 full cells, extending both positive edges past the face.
+    let cells = size.min(64);
+    let du = 1.0 / cells as f32;
     let area = |a: f32, b: f32| (a * b).atan2((a * a + b * b + 1.0).sqrt());
-    for (f, px) in faces.iter().enumerate() {
-        for y in (0..size).step_by(step as usize) {
-            let cy = (y + step / 2).min(size - 1);
-            let v = (y as f32 + 0.5 * step as f32) * inv_size * 2.0 - 1.0;
-            let v0 = v - du;
-            let v1 = v + du;
-            for x in (0..size).step_by(step as usize) {
-                let cx = (x + step / 2).min(size - 1);
-                let u = (x as f32 + 0.5 * step as f32) * inv_size * 2.0 - 1.0;
-                let u0 = u - du;
-                let u1 = u + du;
+    for y in 0..cells {
+        let cy = ((2 * y + 1) * size) / (2 * cells);
+        let v = (2 * y + 1) as f32 * du - 1.0;
+        for x in 0..cells {
+            let cx = ((2 * x + 1) * size) / (2 * cells);
+            let u = (2 * x + 1) as f32 * du - 1.0;
+            // The six faces share the same solid angle at this cell.
+            let dw = area(u + du, v + du) - area(u - du, v + du)
+                - area(u + du, v - du) + area(u - du, v - du);
+            let o = ((cy * size + cx) * 4) as usize;
+            for (f, px) in faces.iter().enumerate() {
                 // Face texel → direction (wgpu / D3D cube convention).
                 let d = match f {
                     0 => Vec3::new(1.0, -v, -u),
@@ -1395,8 +1397,6 @@ pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
                     4 => Vec3::new(u, -v, 1.0),
                     _ => Vec3::new(-u, -v, -1.0),
                 };
-                let dw = area(u1, v1) - area(u0, v1) - area(u1, v0) + area(u0, v0);
-                let o = ((cy * size + cx) * 4) as usize;
                 let Some(t) = px.get(o..o + 3) else { continue };
                 let l = sq([t[0], t[1], t[2]]);
                 let d = d.normalize();
@@ -1983,20 +1983,11 @@ mod tests {
 
     #[test]
     fn sky_irradiance_uniform_white_is_unit() {
-        let face = vec![255u8; 64 * 64 * 4];
-        let faces = [
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face,
-        ];
-        let irr = sky_irradiance(&faces, 64);
-        for (i, v) in irr.iter().enumerate() {
-            assert!((v.x - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-            assert!((v.y - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-            assert!((v.z - 1.0).abs() < 0.02, "axis {i} = {v:?}");
+        for size in [64, 127, 512, 900] {
+            let faces = std::array::from_fn(|_| vec![255u8; (size * size * 4) as usize]);
+            for (axis, v) in sky_irradiance(&faces, size).iter().enumerate() {
+                assert!((*v - Vec3::ONE).abs().max_element() < 0.001, "{size}px axis {axis} = {v:?}");
+            }
         }
     }
 }

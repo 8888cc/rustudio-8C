@@ -2151,11 +2151,7 @@ unsafe fn fast_namecall(
                                         return false;
                                     }
                                 }
-                                if !Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
-                                    s.remote_queue.is_empty() && s.remote_queue_warned.is_empty()
-                                })
-                                .unwrap_or(false)
-                                {
+                                if !w.remote_queue.is_empty() || !w.remote_queue_warned.is_empty() {
                                     return false;
                                 }
                                 if !Lua::rs_fast_app_ref::<SLOT_CACHE, Cache, _>(l, |c| c.callbacks.is_empty())

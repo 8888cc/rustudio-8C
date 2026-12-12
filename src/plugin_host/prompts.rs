@@ -322,7 +322,7 @@ pub fn ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
                     };
                     let xml = filename.ends_with(".rbxmx");
                     let sel = doc.top_level(&doc.selection);
-                    match doc.encode(&sel, xml) {
+                    match doc.encode_local(&sel, xml) {
                         Ok(bytes) => {
                             crate::file_dialog::download_bytes(&filename, &bytes);
                             answer(id, Answer::Paths(vec![PathBuf::from(filename)]));
