@@ -6290,6 +6290,7 @@ impl RustudioApp {
             ed.number_sequence_editor_ui(&ctx);
             ed.color_sequence_editor_ui(&ctx);
             ed.insert_popup_ui(&ctx);
+            ed.script_global_find_ui(&ctx);
             ed.about_ui(&ctx);
             ed.avatar_settings_window(&ctx);
             ed.debug_report_ui(&ctx);
