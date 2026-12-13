@@ -3266,6 +3266,17 @@ impl Game {
         rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level())
     }
 
+    pub fn preparing_editor_viewport(&mut self) -> bool {
+        if self.is_playing() || self.renderer.as_ref().is_none_or(|r| r.texture_id.is_some()) {
+            return false;
+        }
+        let quality = self.quality_profile();
+        match (&mut self.renderer, &self.render_state) {
+            (Some(renderer), Some(rs)) => renderer.preparing_viewport(rs, quality),
+            _ => false,
+        }
+    }
+
     pub fn draw_world(
         &mut self,
         ctx: &egui::Context,
