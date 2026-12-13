@@ -4205,13 +4205,24 @@ pub(crate) enum FastVal<'a> {
     Str(&'a [u8]),
 }
 
-fn joint_pose_property(class: &str, name: &str) -> bool {
+pub fn joint_pose_property(class: &str, name: &str) -> bool {
     match name {
         "Anchored" => doc::is_a(class, "BasePart"),
         "C0" | "C1" | "Enabled" | "Part0" | "Part1" => domains::world::part::poses_immediately(class),
         "Attachment0" | "Attachment1" => class == "RigidConstraint",
         _ => false,
     }
+}
+
+/// Computes rigid-joint part `CFrame` updates caused by changing `name` on `r`
+/// (given its prior value `old`), matching Roblox's immediate joint posing.
+pub fn joint_property_moves(
+    d: &Document,
+    r: Ref,
+    name: &str,
+    old: Option<&Variant>,
+) -> Vec<(Ref, rustudio_core::math::Xform)> {
+    domains::world::part::joint_property_moves(d, r, name, old)
 }
 
 fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
