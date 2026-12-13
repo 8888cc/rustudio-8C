@@ -908,10 +908,11 @@ impl Editor {
                                         TranscriptSegment::User { msg_idx } => {
                                             let msg_key = format!("u:{}:{}", thread.id, msg_idx);
                                             let msg_text = &thread.messages[*msg_idx].text;
+                                            let att_labels = &thread.messages[*msg_idx].attachment_labels;
                                             if active_select_key.as_deref() == Some(msg_key.as_str()) {
                                                 render_selectable_message_box(ui, &msg_key, msg_text);
                                             } else {
-                                                render_user_bubble(ui, msg_text, content_w);
+                                                render_user_bubble(ui, msg_text, att_labels, content_w);
                                                 render_message_actions(ui, &msg_key, msg_text, true);
                                             }
                                             if !is_last {
@@ -996,7 +997,9 @@ impl Editor {
                                                 );
                                                 if !q.options.is_empty() {
                                                     ui.add_space(4.0);
-                                                    ui.horizontal_wrapped(|ui| {
+                                                    let opt_max_w = ui.available_width().max(80.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 5.0;
                                                         for opt in &q.options {
                                                             let sel = q.answer == opt.label;
                                                             let bg = if sel {
@@ -1009,7 +1012,7 @@ impl Editor {
                                                             } else {
                                                                 theme::text()
                                                             };
-                                                            if pill_button(ui, &opt.label, bg, fg)
+                                                            if question_option_button(ui, &opt.label, bg, fg, opt_max_w)
                                                                 .clicked()
                                                             {
                                                                 q.answer = opt.label.clone();
@@ -1601,7 +1604,8 @@ impl Editor {
         send_prompt: &mut Option<String>,
     ) {
         let busy = self.assistant.is_busy();
-        let has_text = !self.assistant.input.trim().is_empty();
+        let has_attachments = !self.assistant.pending_attachments.is_empty();
+        let has_text = !self.assistant.input.trim().is_empty() || has_attachments;
         let focus_id = ui.id().with("assistant_input_focused");
         let was_focused = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
 
@@ -1639,6 +1643,68 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.set_max_width(card_inner_w);
+
+                        // Pending photo / file attachment chips above the input box
+                        if !self.assistant.pending_attachments.is_empty() {
+                            let mut remove_idx: Option<usize> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                for (idx, att) in self.assistant.pending_attachments.iter().enumerate() {
+                                    let icon = if att.is_image { "photo" } else { "file-text" };
+                                    let short_name = truncate_label(&att.name, 22);
+                                    let g = ui.painter().layout_no_wrap(
+                                        short_name,
+                                        FontId::proportional(11.5),
+                                        text_bright(),
+                                    );
+                                    let chip_w = (g.size().x + 42.0).min(card_inner_w);
+                                    let (cr, _) = ui.allocate_exact_size(Vec2::new(chip_w, 24.0), Sense::hover());
+                                    ui.painter().rect(
+                                        cr,
+                                        CornerRadius::same(7),
+                                        pill_bg(),
+                                        Stroke::new(1.0, border_subtle()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ti::paint(
+                                        ui.painter(),
+                                        Rect::from_center_size(Pos2::new(cr.min.x + 12.0, cr.center().y), Vec2::splat(13.0)),
+                                        icon,
+                                        theme::select(),
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(cr.min.x + 22.0, cr.center().y - g.size().y * 0.5),
+                                        g,
+                                        text_bright(),
+                                    );
+                                    let x_rect = Rect::from_center_size(
+                                        Pos2::new(cr.max.x - 11.0, cr.center().y),
+                                        Vec2::splat(16.0),
+                                    );
+                                    let x_resp = ui.interact(
+                                        x_rect,
+                                        ui.id().with(("att_rm", idx)),
+                                        Sense::click(),
+                                    );
+                                    if x_resp.hovered() {
+                                        ui.painter().circle_filled(x_rect.center(), 7.5, pill_hover());
+                                    }
+                                    ti::paint(
+                                        ui.painter(),
+                                        Rect::from_center_size(x_rect.center(), Vec2::splat(10.0)),
+                                        "x",
+                                        text_muted(),
+                                    );
+                                    if x_resp.clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                }
+                            });
+                            if let Some(idx) = remove_idx {
+                                self.assistant.pending_attachments.remove(idx);
+                            }
+                            ui.add_space(4.0);
+                        }
 
                         // Frameless multiline input with a stable explicit ID so
                         // layout changes above (mobile keyboard opening, banners,
@@ -1712,7 +1778,7 @@ impl Editor {
                             if self.assistant.input.ends_with('\n') {
                                 self.assistant.input.pop();
                             }
-                            if !busy && !self.assistant.input.trim().is_empty() {
+                            if !busy && (!self.assistant.input.trim().is_empty() || !self.assistant.pending_attachments.is_empty()) {
                                 *send_prompt = Some(std::mem::take(&mut self.assistant.input));
                             }
                         }
@@ -1730,6 +1796,9 @@ impl Editor {
                                 .show(|ui| {
                                     const W: f32 = 204.0;
                                     ui.set_width(W);
+                                    if menu_row_btn(ui, W, "paperclip", "Attach photo or file…", false) {
+                                        self.assistant_pick_attachments();
+                                    }
                                     if menu_row_btn(ui, W, "photo", "Capture & analyze viewport", false) {
                                         *send_prompt = Some("Take a screenshot of the current 3D viewport and describe what you see.".into());
                                     }
@@ -2491,13 +2560,27 @@ fn layout_ellipsized_single_line(
     best
 }
 
-fn render_user_bubble(ui: &mut egui::Ui, text: &str, max_w: f32) {
+fn render_user_bubble(ui: &mut egui::Ui, text: &str, attachment_labels: &[String], max_w: f32) {
     let bubble_max_w = (max_w * 0.84).max(120.0);
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
         .layout(text.to_string(), font.clone(), text_bright(), bubble_max_w);
-    let text_w = (galley.size().x.ceil() + 2.0).clamp(16.0, bubble_max_w);
+    let mut text_w = (galley.size().x.ceil() + 2.0).clamp(16.0, bubble_max_w);
+    if !attachment_labels.is_empty() {
+        let label_w: f32 = attachment_labels
+            .iter()
+            .map(|n| {
+                let g = ui.painter().layout_no_wrap(
+                    truncate_label(n, 24),
+                    FontId::proportional(11.0),
+                    text_muted(),
+                );
+                g.size().x + 26.0
+            })
+            .fold(0.0_f32, |a, b| a.max(b));
+        text_w = text_w.max(label_w).min(bubble_max_w);
+    }
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         Frame::new()
             .fill(user_bubble_bg())
@@ -2506,6 +2589,45 @@ fn render_user_bubble(ui: &mut egui::Ui, text: &str, max_w: f32) {
             .show(ui, |ui| {
                 ui.set_width(text_w);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    if !attachment_labels.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for name in attachment_labels {
+                                let ext = std::path::Path::new(name)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                let icon = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+                                    "photo"
+                                } else {
+                                    "file-text"
+                                };
+                                let g = ui.painter().layout_no_wrap(
+                                    truncate_label(name, 24),
+                                    FontId::proportional(11.0),
+                                    text_bright(),
+                                );
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new((g.size().x + 24.0).min(text_w), 20.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(20));
+                                ti::paint(
+                                    ui.painter(),
+                                    Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(11.0)),
+                                    icon,
+                                    theme::select(),
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(r.min.x + 19.0, r.center().y - g.size().y * 0.5),
+                                    g,
+                                    text_bright(),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                     ui.add(
                         egui::Label::new(RichText::new(text).font(font).color(text_bright())).wrap(),
                     );
@@ -3484,6 +3606,46 @@ fn icon_circle_btn(
     resp.on_hover_text(tooltip)
 }
 
+/// Multi-line wrapping option button for `"Assistant has a question"` cards so
+/// long choices wrap cleanly inside narrow desktop and mobile panels without clipping.
+fn question_option_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    bg: Color32,
+    fg: Color32,
+    max_w: f32,
+) -> egui::Response {
+    const PAD_X: f32 = 12.0;
+    const PAD_Y: f32 = 6.0;
+    let wrap_w = (max_w - PAD_X * 2.0).max(40.0);
+    let g = ui
+        .painter()
+        .layout(label.into(), FontId::proportional(12.0), fg, wrap_w);
+    let btn_w = (g.size().x + PAD_X * 2.0).min(max_w).max(60.0);
+    let btn_h = (g.size().y + PAD_Y * 2.0).max(26.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
+    let fill = if resp.hovered() {
+        if bg == Color32::TRANSPARENT {
+            pill_bg()
+        } else if bg == pill_bg() {
+            pill_hover()
+        } else {
+            bg.gamma_multiply(1.12)
+        }
+    } else {
+        bg
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(r, 10.0, fill);
+    }
+    ui.painter().galley(
+        Pos2::new(r.min.x + PAD_X, r.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+    resp
+}
+
 fn pill_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui::Response {
     let g = ui
         .painter()
@@ -3568,8 +3730,19 @@ fn model_picker_row(
     resp.clicked()
 }
 
-/// Converts raw Roblox/BYOK HTTP or JSON errors into a concise human-readable line.
+/// Converts raw Roblox/BYOK HTTP or JSON/HTML errors into a concise human-readable line.
 fn friendly_error_text(raw: &str) -> String {
+    if let Some(html_start) = find_html_error_start(raw) {
+        let prefix = raw[..html_start].trim().trim_end_matches(':').trim();
+        let summary = summarize_html_error(&raw[html_start..]);
+        let combined = match (prefix.is_empty(), summary.is_empty()) {
+            (false, false) => format!("{prefix}: {summary}"),
+            (false, true) => prefix.to_string(),
+            (true, false) => summary,
+            (true, true) => "Temporary server error — please retry.".to_string(),
+        };
+        return truncate_label(&combined, 220);
+    }
     if let Some(json_start) = raw.find('{') {
         let prefix = raw[..json_start].trim().trim_end_matches(':').trim();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[json_start..]) {
@@ -3599,6 +3772,50 @@ fn friendly_error_text(raw: &str) -> String {
         }
     }
     truncate_label(raw, 180)
+}
+
+fn find_html_error_start(raw: &str) -> Option<usize> {
+    let lower = raw.to_ascii_lowercase();
+    ["<!doctype html", "<html", "<body"]
+        .iter()
+        .filter_map(|needle| lower.find(needle))
+        .min()
+}
+
+fn summarize_html_error(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    for tag in ["h1", "title"] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        if let Some(start) = lower.find(&open) {
+            if let Some(gt) = lower[start..].find('>') {
+                let content_start = start + gt + 1;
+                if let Some(end_rel) = lower[content_start..].find(&close) {
+                    let raw = &html[content_start..content_start + end_rel];
+                    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !collapsed.is_empty() {
+                        return collapsed;
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(html.len().min(256));
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Full GitHub-Flavored Markdown renderer for assistant messages:
@@ -4529,6 +4746,8 @@ mod tests {
                 tool_calls: vec![],
                 model_name: None,
                 context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
                 thinking_expanded: false,
             },
             super::super::ChatMessage {
@@ -4541,6 +4760,8 @@ mod tests {
                 tool_calls: vec![mk_tool("t1"), mk_tool("t2")],
                 model_name: None,
                 context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
                 thinking_expanded: false,
             },
             super::super::ChatMessage {
@@ -4553,6 +4774,8 @@ mod tests {
                 tool_calls: vec![mk_tool("t3")],
                 model_name: None,
                 context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
                 thinking_expanded: false,
             },
             super::super::ChatMessage {
@@ -4565,6 +4788,8 @@ mod tests {
                 tool_calls: vec![],
                 model_name: None,
                 context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
                 thinking_expanded: false,
             },
         ];
@@ -4611,6 +4836,11 @@ mod tests {
         assert_eq!(
             friendly_error_text(gemini),
             "Gemini HTTP 503: This model is currently experiencing high demand."
+        );
+        let haproxy = "Roblox Assistant request failed (HTTP 400): <html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>";
+        assert_eq!(
+            friendly_error_text(haproxy),
+            "Roblox Assistant request failed (HTTP 400): 400 Bad request"
         );
     }
 
@@ -4689,7 +4919,7 @@ mod tests {
                     // Even if an ancestor has tall available height, neither right-aligned
                     // (user) nor left-aligned (assistant) action rows may expand vertically.
                     ui.set_min_height(416.0);
-                    render_user_bubble(ui, "Inspect the current place.", 320.0);
+                    render_user_bubble(ui, "Inspect the current place.", &[], 320.0);
                     let y0 = ui.cursor().min.y;
                     render_message_actions(ui, "u:t1:0", "Inspect the current place.", true);
                     let y1 = ui.cursor().min.y;
@@ -4806,6 +5036,8 @@ mod tests {
             ],
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         }];
         let steps = vec![

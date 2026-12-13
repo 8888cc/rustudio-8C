@@ -1803,6 +1803,15 @@ impl Editor {
     pub fn poll_file_dialogs(&mut self) {
         use crate::file_dialog::Purpose;
         #[cfg(target_arch = "wasm32")]
+        if self.dialogs.pending_multi_bytes_is(&Purpose::AssistantAttach) {
+            if let Some((_, files)) = self.dialogs.poll_multi_bytes() {
+                if !files.is_empty() {
+                    self.assistant_attach_bytes(files);
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         if self.dialogs.pending_multi_bytes_is(&Purpose::ImportLocalPlugins) {
             if let Some((_, files)) = self.dialogs.poll_multi_bytes() {
                 for (name, bytes) in files {
@@ -1845,6 +1854,9 @@ impl Editor {
                     Purpose::NativePlugin { plugin_id, tag } => {
                         self.native_plugin_handle_file_bytes(&plugin_id, &tag, name, bytes);
                     }
+                    Purpose::AssistantAttach => {
+                        self.assistant_attach_bytes(vec![(name, bytes)]);
+                    }
                     _ => {}
                 }
             }
@@ -1871,6 +1883,7 @@ impl Editor {
             if !paths.is_empty() {
                 match purpose {
                     Purpose::AssetManagerImport => self.asset_manager_import_files(paths),
+                    Purpose::AssistantAttach => self.assistant_attach_files(paths),
                     Purpose::ImportLocalPlugins => {
                         let mut imported: Vec<String> = Vec::new();
                         let mut last_err: Option<String> = None;
@@ -2062,6 +2075,7 @@ impl Editor {
             Purpose::TemplateAdd | Purpose::TemplateThumb(_) | Purpose::TemplateReplace(_) => self.start_template_file(&purpose, path),
             Purpose::GameSettingsIcon => self.game_settings_picked_image(true, path),
             Purpose::GameSettingsThumbnail => self.game_settings_picked_image(false, path),
+            Purpose::AssistantAttach => self.assistant_attach_files(vec![path]),
         }
     }
 
