@@ -3636,6 +3636,9 @@ impl Game {
             };
             let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
+                if !vm_active {
+                    self.gui.clear_hover();
+                }
                 let t = ctx.input(|i| i.time);
                 let mut gui_touches = Vec::with_capacity(real_touches.len());
                 let mut resolved = Vec::with_capacity(real_touches.len());
@@ -3767,6 +3770,7 @@ impl Game {
             took
         } else {
             if menu_open {
+                self.gui.clear_hover();
                 self.multi_touch.clear();
                 self.hotbar_touch_slot.clear();
                 self.pending_hotbar_touch_slots.clear();

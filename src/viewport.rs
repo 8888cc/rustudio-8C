@@ -4604,7 +4604,7 @@ impl Editor {
             && !in_game
             && !picking_ref
             && !customizing
-            && !touch_ui
+            && (!touch_ui || vm_active)
             && !plugin_owns_viewport
             && resp.hovered()
         {
