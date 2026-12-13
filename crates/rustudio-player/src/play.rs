@@ -10112,6 +10112,7 @@ mod client_start_order_tests {
     /// GamepadEnabled and Gamepad1 at once, PreferredInput still Touch.
     #[test]
     fn controller_connects_gamepad1_at_once() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         pad_log(&mut game);
         game.controller_on = true;
@@ -10124,6 +10125,7 @@ mod client_start_order_tests {
     /// the keyboard hears nothing (measured).
     #[test]
     fn first_mapped_key_prefers_gamepad() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         game.controller_on = true;
         ptick(&mut game, 3);
@@ -10152,6 +10154,7 @@ mod client_start_order_tests {
     /// Closing the panel gives the phone back its own input (measured).
     #[test]
     fn closing_restores_the_device() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         game.controller_on = true;
         ptick(&mut game, 3);
@@ -10257,6 +10260,7 @@ mod client_start_order_tests {
     /// With no device simulated (Current device): desktop flags plus a pad.
     #[test]
     fn controller_with_current_device() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(None);
         pad_log(&mut game);
         game.controller_on = true;
