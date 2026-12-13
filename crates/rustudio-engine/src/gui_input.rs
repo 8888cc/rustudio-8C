@@ -4258,6 +4258,20 @@ impl Gui {
                     .find_child(doc.dom.root_ref(), "CoreGui")
                     .is_some_and(|c| doc.is_ancestor(c, r))
         };
+        let in_play_gui_service = |r: Ref| {
+            if self.suppress_script_ime || in_hidden_core(r) {
+                return false;
+            }
+            let root = doc.dom.root_ref();
+            doc.find_child(root, "Players")
+                .is_some_and(|p| doc.is_ancestor(p, r))
+                || doc
+                    .find_child(root, "CoreGui")
+                    .is_some_and(|c| doc.is_ancestor(c, r))
+                || doc
+                    .find_child(root, "StarterGui")
+                    .is_some_and(|s| doc.is_ancestor(s, r))
+        };
         let owns_ref = |r: Ref| {
             self.focus == Some(r)
                 || self.layout.contains_key(&r)
@@ -4265,6 +4279,7 @@ impl Gui {
                     .layout_roots
                     .iter()
                     .any(|&root| root == r || doc.is_ancestor(root, r))
+                || in_play_gui_service(r)
         };
         let (focus_reqs, script_sels, clear_other_focus) = {
             let mut sh = super::share();
@@ -4559,8 +4574,15 @@ impl Gui {
         } else if editable {
             let touch_device = cfg!(any(target_os = "android", target_os = "ios"))
                 || rustudio_core::rustudio_settings::touch_device();
-            let suppress_ime = (touch_device && self.tb_script_focus && self.suppress_script_ime)
-                || !self.textbox_is_visible_on_screen(doc, ctx, f);
+            // Only Edit-mode / plugin GUIs (`suppress_script_ime == true`) suppress
+            // hidden/transparent hotkey-sink TextBoxes and programmatic CaptureFocus.
+            // In Play mode (`suppress_script_ime == false`), a Luau script calling
+            // `TextBox:CaptureFocus()` (e.g. Kohl's Admin command bar with a
+            // transparent overlay TextBox or opening tween) must always open the
+            // iOS/Android soft keyboard, matching real Roblox.
+            let suppress_ime = self.suppress_script_ime
+                && ((touch_device && self.tb_script_focus)
+                    || !self.textbox_is_visible_on_screen(doc, ctx, f));
             if suppress_ime {
                 self.clear_ime_focus();
             } else {

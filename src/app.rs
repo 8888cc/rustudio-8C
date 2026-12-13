@@ -5448,6 +5448,16 @@ impl eframe::App for RustudioApp {
                     crate::mcp::ui::MCP_NO_SCROLL_RECTS_KEY,
                 ))
             });
+            let sel_handle_rects = ctx.data(|d| {
+                let frame = d
+                    .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
+                    .unwrap_or(0);
+                if ctx.cumulative_frame_nr().saturating_sub(frame) <= 2 {
+                    d.get_temp::<Vec<egui::Rect>>(egui::Id::new("rustudio_touch_sel_handles"))
+                } else {
+                    None
+                }
+            });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
@@ -5470,6 +5480,9 @@ impl eframe::App for RustudioApp {
                     || assistant_input_rect.is_some_and(|r| r.contains(pos))
                     || anim_timeline_no_scroll.is_some_and(|r| r.contains(pos))
                     || mcp_no_scroll_rects
+                        .as_ref()
+                        .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
+                    || sel_handle_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
                     || (desktop_dock
