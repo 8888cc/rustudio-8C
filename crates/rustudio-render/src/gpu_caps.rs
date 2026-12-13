@@ -17,16 +17,37 @@ static GLOBAL_DISCRETE: AtomicBool = AtomicBool::new(false);
 /// without adding a field to `GpuCaps`.
 static RGBA16F_FORMAT_FLAGS_SET: AtomicBool = AtomicBool::new(false);
 static RGBA16F_FORMAT_FLAGS: AtomicU32 = AtomicU32::new(0);
+static RGBA16F_RENDERABLE: AtomicBool = AtomicBool::new(true);
 
 pub fn record_rgba16f_format_flags(flags: wgpu::TextureFormatFeatureFlags) {
     RGBA16F_FORMAT_FLAGS.store(flags.bits(), Ordering::Relaxed);
     RGBA16F_FORMAT_FLAGS_SET.store(true, Ordering::Relaxed);
 }
 
+pub fn record_rgba16f_format_features(features: wgpu::TextureFormatFeatures) {
+    RGBA16F_RENDERABLE.store(
+        features.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        Ordering::Relaxed,
+    );
+    record_rgba16f_format_flags(features.flags);
+}
+
 pub fn rgba16f_format_flags() -> Option<wgpu::TextureFormatFeatureFlags> {
     RGBA16F_FORMAT_FLAGS_SET
         .load(Ordering::Relaxed)
         .then(|| wgpu::TextureFormatFeatureFlags::from_bits_truncate(RGBA16F_FORMAT_FLAGS.load(Ordering::Relaxed)))
+}
+
+/// True when the active adapter supports both rendering to and linearly
+/// sampling `Rgba16Float` textures (some Android GLES3 GPUs lack
+/// `EXT_color_buffer_half_float` or `OES_texture_half_float_linear`).
+pub fn rgba16f_renderable_and_filterable() -> bool {
+    if !RGBA16F_FORMAT_FLAGS_SET.load(Ordering::Relaxed) {
+        return true;
+    }
+    let flags = wgpu::TextureFormatFeatureFlags::from_bits_truncate(RGBA16F_FORMAT_FLAGS.load(Ordering::Relaxed));
+    RGBA16F_RENDERABLE.load(Ordering::Relaxed)
+        && flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
 }
 
 /// True when `name` identifies an Imagination PowerVR mobile GPU (legacy
@@ -400,10 +421,8 @@ impl GpuCaps {
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING);
         caps.vram_bytes = adapter_vram_bytes(adapter);
-        record_rgba16f_format_flags(
-            adapter
-                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
-                .flags,
+        record_rgba16f_format_features(
+            adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float),
         );
         caps
     }
