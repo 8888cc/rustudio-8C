@@ -2508,11 +2508,13 @@ impl Editor {
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
+        let mut cam_rotating = false;
         if !driving && !over_selector && !over_ui_layer {
             let prefs = crate::studio_settings::camera_prefs();
             let look = self.game.update_look_grab(&ctx, &resp, delta);
             if let Some(d) = look {
                 self.game.cam.rotate(d.x, d.y, &prefs);
+                cam_rotating = true;
             }
             if resp.dragged_by(PointerButton::Middle) {
                 if delta != egui::Vec2::ZERO {
@@ -2545,6 +2547,7 @@ impl Editor {
                         });
                 if !starting_on_handle {
                     self.game.cam.orbit(delta.x, delta.y, &prefs);
+                    cam_rotating = true;
                 }
             }
         } else if self.game.look_grab.is_some() {
@@ -2715,14 +2718,15 @@ impl Editor {
                 self.game.cam.pitch.to_bits(),
             )
         });
-        let hover_handle = if self.drag.is_none() {
+        let hover_handle = if self.drag.is_none() && !cam_rotating {
             pointer.and_then(|p| self.handle_at(rect, &handles, p))
         } else {
             None
         };
         // (No hover outline while driving the live client game view, as in Studio,
-        // nor on touchscreens where fingers don't hover and dragging the camera
-        // would otherwise flash hover highlights over every part under the thumb.)
+        // while rotating/orbiting the camera, nor on touchscreens where fingers
+        // don't hover and dragging the camera would otherwise flash hover
+        // highlights over every part under the thumb.)
         let in_play = driving;
         let touch_ui = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
@@ -2731,6 +2735,7 @@ impl Editor {
             && self.tool == Tool::None
             && self.weld_place.is_none();
         self.hover = if hover_handle.is_none()
+            && !cam_rotating
             && self.drag.is_none()
             && self.part_drag.is_none()
             && self.marquee.is_none()
@@ -10283,5 +10288,118 @@ pub(crate) mod gizmo_tests {
         ed.game.scene.sync(&mut ed.game.doc);
         assert_ne!(ed.pick(rect, center, false), Some(model));
         assert_eq!(ed.pick_lock_target(rect, center, true), Some(part));
+    }
+
+    #[test]
+    fn camera_rotation_suppresses_part_hover_highlight() {
+        struct MobileUiGuard(Option<bool>);
+        impl Drop for MobileUiGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = MobileUiGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(false))));
+
+        let part_pos = Vec3::new(0.0, 2.0, 0.0);
+        let (mut app, part, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), part_pos);
+        let ed = &mut app.ed;
+        ed.clean_view = false;
+        ed.tool = Tool::Select;
+        ed.game.doc.selection.clear();
+        ed.game.cam.pos = Vec3::new(0.0, 2.0, 10.0);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        let center = ed.game.cam.project(rect, part_pos).expect("part on screen");
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.viewport_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Warm up layout and hover over the part.
+        run_frame(ed, vec![egui::Event::PointerMoved(center)]);
+        run_frame(ed, vec![egui::Event::PointerMoved(center)]);
+        assert_eq!(ed.hover, Some(part), "hovering part while idle should highlight it");
+
+        // Right-mouse-button drag to rotate camera: hover must be cleared.
+        run_frame(
+            ed,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let drag_pt = center + egui::vec2(12.0, 0.0);
+        run_frame(ed, vec![egui::Event::PointerMoved(drag_pt)]);
+        assert!(ed.game.look_grab.is_some(), "RMB drag must start look_grab");
+        assert_eq!(ed.hover, None, "parts must not have hover highlight while rotating camera with RMB");
+
+        // Release RMB and move back onto the part: hover returns.
+        run_frame(
+            ed,
+            vec![
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(center),
+            ],
+        );
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        run_frame(ed, vec![egui::Event::PointerMoved(center)]);
+        assert_eq!(ed.hover, Some(part), "hover should resume after releasing RMB");
+
+        // Alt + LMB drag to orbit camera: hover must also be cleared.
+        let alt_mod = egui::Modifiers { alt: true, ..Default::default() };
+        run_frame(
+            ed,
+            vec![
+                egui::Event::ModifiersChanged(alt_mod),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt_mod,
+                },
+            ],
+        );
+        run_frame(ed, vec![egui::Event::PointerMoved(drag_pt)]);
+        assert_eq!(ed.hover, None, "parts must not have hover highlight while orbiting camera with Alt+LMB");
+
+        // Release Alt + LMB.
+        run_frame(
+            ed,
+            vec![
+                egui::Event::PointerButton {
+                    pos: drag_pt,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ],
+        );
     }
 }

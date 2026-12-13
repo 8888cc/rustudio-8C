@@ -645,17 +645,21 @@ impl Game {
         // view (or, with no position known before, its whole position): no
         // look motion from that either.
         let first = self.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
-        let d = if grabbed && first {
+        // A mobile tap can move the compatibility pointer a frame before
+        // TouchStarted. Only the virtual/captured mouse supplies relative
+        // motion here. Never turn the distance between taps into mouse look.
+        let raw_only = touch && grabbed && behavior == 1;
+        let d = if !grabbed || first {
             Vec2::ZERO
-        } else if grabbed {
-            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+        } else if raw_only {
+            raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
         } else {
-            Vec2::ZERO
+            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
         };
         // With the virtual mouse enabled a finger also moves egui's
         // compatibility pointer. Sending MouseMovement after Touch would
         // flip LastInputType back to mouse on every drag sample.
-        let moved = resp.hovered() && pointer_delta != Vec2::ZERO
+        let moved = !raw_only && resp.hovered() && pointer_delta != Vec2::ZERO
             && (!touch || !vm_active || ctx.input(|i| {
                 !i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
                     || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseMoved(_)))
