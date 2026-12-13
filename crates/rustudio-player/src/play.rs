@@ -4157,7 +4157,61 @@ impl Game {
             rt.dispatch();
         });
     }
+}
 
+/// Growth-aware throttle for mobile emergency Luau burst GC.
+///
+/// Reacts quickly (`750 ms`) when a script actually bursts Luau memory upward
+/// (`+32 MiB` above the previous post-GC floor), but backs off to `20 s` when a
+/// game's live working set sits steadily above the threshold so we never stall
+/// the main thread with repeated stop-the-world GC passes every second.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+#[derive(Default)]
+struct BurstGcGate {
+    last_at: Option<std::time::Instant>,
+    post_gc_total: usize,
+}
+
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+impl BurstGcGate {
+    const SIDE_BYTES: usize = 220 << 20;
+    const TOTAL_BYTES: usize = 260 << 20;
+    const GROWTH_BYTES: usize = 32 << 20;
+    const FAST_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(750);
+    const STEADY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn should_collect(&mut self, now: std::time::Instant, lua_s: usize, lua_c: usize) -> bool {
+        let total = lua_s.saturating_add(lua_c);
+        let over_threshold =
+            lua_s >= Self::SIDE_BYTES || lua_c >= Self::SIDE_BYTES || total >= Self::TOTAL_BYTES;
+        if !over_threshold {
+            self.post_gc_total = 0;
+            return false;
+        }
+        let cooldown = match self.last_at {
+            None => return {
+                self.last_at = Some(now);
+                true
+            },
+            Some(_) if self.post_gc_total == 0 || total >= self.post_gc_total.saturating_add(Self::GROWTH_BYTES) => {
+                Self::FAST_COOLDOWN
+            }
+            Some(_) => Self::STEADY_COOLDOWN,
+        };
+        if self.last_at.is_none_or(|t| now.saturating_duration_since(t) >= cooldown) {
+            self.last_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn note_after_collect(&mut self, lua_s: usize, lua_c: usize) {
+        self.post_gc_total = lua_s.saturating_add(lua_c);
+    }
+}
+
+impl Game {
     /// Frees what each side's scripts can no longer reach (Runtime::collect),
     /// twice a second, and drops the freed instances from the replication
     /// pairs. Roblox's Lua GC does the same; without it every tracer, hole
@@ -4182,35 +4236,34 @@ impl Game {
             }
             self.swap_client(viewed_client);
         }
-        // On iOS, trigger an aggressive Luau GC + orphan sweep when a VM bursts
-        // past 220 MiB (e.g. a zone streaming script creating/destroying
-        // 40k-part zones during teleports) immediately rather than waiting for
-        // a delayed OS memory warning cooldown while Lua bloats past 500 MiB.
+        // On iOS/Android, trigger an aggressive Luau GC + orphan sweep when a VM
+        // bursts past 220/260 MiB (e.g. a zone streaming script creating/destroying
+        // 40k-part zones during teleports), but back off when live memory sits
+        // steadily above the threshold so we don't hitch every ~0.75 s.
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            static LAST_BURST_GC: std::sync::Mutex<Option<std::time::Instant>> =
-                std::sync::Mutex::new(None);
+            static BURST_GC: std::sync::Mutex<BurstGcGate> = std::sync::Mutex::new(BurstGcGate {
+                last_at: None,
+                post_gc_total: 0,
+            });
             let (lua_s, lua_c) = self
                 .play
                 .as_ref()
                 .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
-            const BURST_SIDE_BYTES: usize = 220 << 20;
-            const BURST_TOTAL_BYTES: usize = 260 << 20;
-            if lua_s >= BURST_SIDE_BYTES
-                || lua_c >= BURST_SIDE_BYTES
-                || lua_s.saturating_add(lua_c) >= BURST_TOTAL_BYTES
-            {
-                let due = LAST_BURST_GC.lock().ok().is_some_and(|mut slot| {
-                    let ok = slot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(750));
-                    if ok {
-                        *slot = Some(std::time::Instant::now());
-                    }
-                    ok
-                });
-                if due {
-                    self.trim_play_memory_server_front();
-                    rustudio_core::heap::trim();
+            let due = BURST_GC
+                .lock()
+                .ok()
+                .is_some_and(|mut gate| gate.should_collect(std::time::Instant::now(), lua_s, lua_c));
+            if due {
+                self.trim_play_memory_server_front();
+                let (after_s, after_c) = self
+                    .play
+                    .as_ref()
+                    .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
+                if let Ok(mut gate) = BURST_GC.lock() {
+                    gate.note_after_collect(after_s, after_c);
                 }
+                rustudio_core::heap::trim_async();
             }
         }
         let Some(s) = self.play.as_mut() else { return };
@@ -13198,6 +13251,26 @@ mod autoplay_sound_tests {
         // Verify the client document is still in front and its DOM didn't leak the 201 instances.
         assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
         assert_eq!(game.doc.dom.descendants().count(), before_dom);
+    }
+
+    #[test]
+    fn burst_gc_gate_backs_off_on_steady_live_heap_and_reacts_to_growth() {
+        let mut gate = super::BurstGcGate::default();
+        let t0 = std::time::Instant::now();
+        // Below threshold -> never triggers.
+        assert!(!gate.should_collect(t0, 100 << 20, 100 << 20));
+        // Crossing threshold triggers immediately.
+        assert!(gate.should_collect(t0, 230 << 20, 40 << 20));
+        // Suppose GC couldn't shrink live memory below 265 MiB.
+        gate.note_after_collect(225 << 20, 40 << 20);
+        // 1 s later with no growth -> backed off (must not hitch every 750 ms!).
+        assert!(!gate.should_collect(t0 + std::time::Duration::from_secs(1), 226 << 20, 40 << 20));
+        assert!(!gate.should_collect(t0 + std::time::Duration::from_secs(10), 230 << 20, 40 << 20));
+        // Growing by >= 32 MiB above post-GC floor reacts after 750 ms fast cooldown.
+        assert!(gate.should_collect(t0 + std::time::Duration::from_secs(11), 260 << 20, 40 << 20));
+        gate.note_after_collect(225 << 20, 40 << 20);
+        // After steady cooldown (20 s), a periodic safety pass is allowed again.
+        assert!(gate.should_collect(t0 + std::time::Duration::from_secs(32), 225 << 20, 40 << 20));
     }
 
     #[test]

@@ -5707,6 +5707,73 @@ impl FpsCounter {
     }
 }
 
+/// Cooldown & backoff gate for iOS low-memory trims.
+///
+/// Reacts within `2 s` when headroom is genuinely tight and drops further, but
+/// backs off (`2 s -> 6 s -> 15 s`) when consecutive trims fail to recover
+/// meaningful headroom (`< 24 MiB`), avoiding periodic stop-the-world hitches
+/// while sitting near steady-state Jetsam headroom.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Default)]
+struct IosTrimGate {
+    last_at: Option<std::time::Instant>,
+    last_avail_mb: Option<u64>,
+    ineffective_streak: u8,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+impl IosTrimGate {
+    fn should_trim(
+        &mut self,
+        now: std::time::Instant,
+        os_warning: bool,
+        low_headroom: bool,
+        avail_mb: Option<u64>,
+    ) -> bool {
+        if !os_warning && !low_headroom {
+            return false;
+        }
+        let tight = avail_mb.is_none_or(|avail| avail < 450);
+        // If headroom fell sharply since the last trim, reset backoff so we react promptly.
+        if let (Some(cur), Some(prev)) = (avail_mb, self.last_avail_mb) {
+            if cur.saturating_add(48) <= prev {
+                self.ineffective_streak = 0;
+            }
+        }
+        let cooldown = if os_warning && tight {
+            match self.ineffective_streak {
+                0 => std::time::Duration::from_secs(2),
+                1 => std::time::Duration::from_secs(6),
+                _ => std::time::Duration::from_secs(15),
+            }
+        } else if low_headroom {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(30)
+        };
+        let due = self
+            .last_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
+        if due {
+            self.last_at = Some(now);
+        }
+        due
+    }
+
+    fn note_after_trim(&mut self, before_avail_mb: Option<u64>, after_avail_mb: Option<u64>) {
+        if let (Some(before), Some(after)) = (before_avail_mb, after_avail_mb) {
+            if after >= before.saturating_add(24) {
+                self.ineffective_streak = 0;
+            } else {
+                self.ineffective_streak = self.ineffective_streak.saturating_add(1).min(4);
+            }
+            self.last_avail_mb = Some(after);
+        } else {
+            self.last_avail_mb = after_avail_mb;
+        }
+    }
+}
+
 impl RustudioApp {
     /// Resets frame timing and pacing state when the OS brings the app back
     /// to the foreground (e.g. after switching apps on iOS) to avoid a
@@ -5944,7 +6011,7 @@ impl RustudioApp {
                     rustudio_physics::physics::clear_caches();
                     rustudio_engine::gui::clear_measured_cache();
                     rustudio_engine::runtime::domains::media::clear_pcm_cache();
-                    rustudio_core::heap::trim();
+                    rustudio_core::heap::trim_async();
                     rustudio_core::android_telemetry::flush_now();
                 }
             }
@@ -5979,11 +6046,14 @@ impl RustudioApp {
                 }
             }
             // React to UIApplicationDidReceiveMemoryWarningNotification OR
-            // proactively trim when Jetsam headroom dips below 260 MiB. When
-            // headroom is still healthy (>= 450 MiB), throttle OS warning trims
-            // to once per 30s so repeated iOS warnings don't cause 70ms hitches
-            // every 5 seconds during steady-state gameplay.
-            static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            // proactively trim when Jetsam headroom dips below 260 MiB. Back off
+            // when consecutive trims don't recover meaningful headroom so steady
+            // tight headroom never causes periodic stop-the-world hitches.
+            static TRIM_GATE: std::sync::Mutex<IosTrimGate> = std::sync::Mutex::new(IosTrimGate {
+                last_at: None,
+                last_avail_mb: None,
+                ineffective_streak: 0,
+            });
             let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
             let os_warning = rustudio_core::platform::low_memory();
             let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
@@ -5992,19 +6062,8 @@ impl RustudioApp {
             }
             if os_warning || low_headroom {
                 let tight = avail_mb.is_none_or(|avail| avail < 450);
-                let cooldown = if os_warning && tight {
-                    std::time::Duration::from_secs(2)
-                } else if low_headroom {
-                    std::time::Duration::from_secs(12)
-                } else {
-                    std::time::Duration::from_secs(30)
-                };
-                let should_trim = LAST_TRIM.lock().ok().is_some_and(|mut slot| {
-                    let due = slot.is_none_or(|t| t.elapsed() >= cooldown);
-                    if due {
-                        *slot = Some(std::time::Instant::now());
-                    }
-                    due
+                let should_trim = TRIM_GATE.lock().ok().is_some_and(|mut gate| {
+                    gate.should_trim(std::time::Instant::now(), os_warning, low_headroom, avail_mb)
                 });
                 if should_trim {
                     let label = if os_warning {
@@ -6040,7 +6099,11 @@ impl RustudioApp {
                         },
                         tight,
                     );
-                    rustudio_core::heap::trim();
+                    rustudio_core::heap::trim_async();
+                    let after_avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
+                    if let Ok(mut gate) = TRIM_GATE.lock() {
+                        gate.note_after_trim(avail_mb, after_avail_mb);
+                    }
                     rustudio_core::platform::log_memory(&format!("{label} (after trim)"));
                     rustudio_core::android_telemetry::flush_now();
                 }
@@ -8933,6 +8996,25 @@ mod mobile_max_texture_side_tests {
             fps = c.record(t, 180.0, true);
         }
         assert!((fps - 5.0).abs() < 1.5, "expected ~5 fps during slow frames, got {fps}");
+    }
+
+    #[test]
+    fn ios_trim_gate_backs_off_when_tight_headroom_does_not_recover() {
+        use super::IosTrimGate;
+        use std::time::{Duration, Instant};
+        let mut gate = IosTrimGate::default();
+        let t0 = Instant::now();
+        // First tight warning fires immediately.
+        assert!(gate.should_trim(t0, true, false, Some(140)));
+        gate.note_after_trim(Some(140), Some(144));
+        // Streak 1 -> backs off to 6 s (does not fire at 2 s).
+        assert!(!gate.should_trim(t0 + Duration::from_secs(3), true, false, Some(144)));
+        assert!(gate.should_trim(t0 + Duration::from_secs(6), true, false, Some(144)));
+        gate.note_after_trim(Some(144), Some(145));
+        // Streak 2 -> backs off to 15 s.
+        assert!(!gate.should_trim(t0 + Duration::from_secs(12), true, false, Some(145)));
+        // Sharp drop (>= 48 MiB) resets backoff so it reacts at 2 s again.
+        assert!(gate.should_trim(t0 + Duration::from_secs(12), true, false, Some(90)));
     }
 }
 
