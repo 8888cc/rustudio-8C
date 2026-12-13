@@ -8001,6 +8001,36 @@ mod insert_gui_tests {
     }
 
     #[test]
+    fn inserted_block_and_wedge_parts_have_unit_height() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            super::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.insert_part(super::MeshKind::Block);
+        let block = ed.game.doc.selection[0];
+        assert_eq!(
+            ed.game.doc.prop(block, "Size"),
+            Some(rbx_dom_weak::types::Variant::Vector3(
+                rbx_dom_weak::types::Vector3::new(4.0, 1.0, 2.0)
+            ))
+        );
+        ed.insert_part(super::MeshKind::Wedge);
+        let wedge = ed.game.doc.selection[0];
+        assert_eq!(
+            ed.game.doc.prop(wedge, "Size"),
+            Some(rbx_dom_weak::types::Variant::Vector3(
+                rbx_dom_weak::types::Vector3::new(4.0, 1.0, 2.0)
+            ))
+        );
+    }
+
+    #[test]
     fn web_beforeunload_prompts_only_for_unsaved_open_place() {
         let ctx = egui::Context::default();
         let mut app = super::RustudioApp::new_in(
