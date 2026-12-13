@@ -2439,14 +2439,7 @@ fn render_plan_card(
                                 ui.set_width(body_w);
                                 ui.set_max_width(body_w);
                                 if !plan.summary.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&plan.summary)
-                                                .size(12.0)
-                                                .color(text_muted()),
-                                        )
-                                        .wrap(),
-                                    );
+                                    render_markdown_styled(ui, &plan.summary, 12.0, text_muted(), 1);
                                 }
                                 if !plan.items.is_empty() {
                                     if !plan.summary.is_empty() {
@@ -3002,9 +2995,7 @@ fn render_thinking_block(
                 let think_w = (row_w - 14.0).max(60.0);
                 ui.set_width(think_w);
                 ui.set_max_width(think_w);
-                ui.add(
-                    egui::Label::new(RichText::new(thinking).size(12.0).color(text_muted())).wrap(),
-                );
+                render_markdown_styled(ui, thinking, 12.0, text_muted(), 1);
             });
             let rail_x = inner.response.rect.min.x - 7.0;
             ui.painter().line_segment(
@@ -3823,6 +3814,16 @@ fn summarize_html_error(html: &str) -> String {
 /// bullet/numbered/task lists with hanging indents, blockquotes, horizontal
 /// rules, and inline bold/italic/bold-italic/strikethrough/code/links.
 fn render_markdown(ui: &mut egui::Ui, text: &str) {
+    render_markdown_styled(ui, text, 13.0, theme::text(), 0);
+}
+
+fn render_markdown_styled(
+    ui: &mut egui::Ui,
+    text: &str,
+    body_size: f32,
+    body_color: Color32,
+    depth: u8,
+) {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     let mut i = 0usize;
     let mut block_idx = 0usize;
@@ -3916,7 +3917,7 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
         }
 
         // 6. Blockquotes (> ...)
-        if trimmed.starts_with('>') {
+        if trimmed.starts_with('>') && depth < 4 {
             let mut quote_lines: Vec<&str> = Vec::new();
             while i < lines.len() {
                 let qt = lines[i].trim_start();
@@ -3927,7 +3928,7 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
                     break;
                 }
             }
-            render_blockquote(ui, &quote_lines);
+            render_blockquote(ui, &quote_lines, depth);
             block_idx += 1;
             continue;
         }
@@ -3941,20 +3942,20 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
 
         // 8. Bullet list item (- / * / +)
         if let Some((indent_lvl, rest)) = parse_bullet_item(line) {
-            render_bullet_item(ui, indent_lvl, rest);
+            render_bullet_item_styled(ui, indent_lvl, rest, body_size, body_color);
             i += 1;
             continue;
         }
 
         // 9. Ordered list item (1. / 2) )
         if let Some((indent_lvl, num_label, rest)) = parse_ordered_item(line) {
-            render_ordered_item(ui, indent_lvl, num_label, rest);
+            render_ordered_item_styled(ui, indent_lvl, num_label, rest, body_size, body_color);
             i += 1;
             continue;
         }
 
         // 10. Regular paragraph line
-        render_inline_markdown(ui, line);
+        render_inline_markdown_styled(ui, line, body_size, body_color);
         i += 1;
     }
 }
@@ -4316,20 +4317,17 @@ fn render_table_cell(
     });
 }
 
-fn render_blockquote(ui: &mut egui::Ui, quote_lines: &[&str]) {
+fn render_blockquote(ui: &mut egui::Ui, quote_lines: &[&str], depth: u8) {
     ui.add_space(4.0);
+    let max_w = (ui.available_width() - 14.0).max(60.0);
+    let joined = quote_lines.join("\n");
     ui.horizontal(|ui| {
         let start_y = ui.cursor().min.y;
         ui.add_space(11.0);
         let inner = ui.vertical(|ui| {
-            for &ql in quote_lines {
-                if ql.trim().is_empty() {
-                    ui.add_space(4.0);
-                } else {
-                    let job = build_inline_job(ql, 12.5, text_muted(), false);
-                    ui.add(egui::Label::new(job).wrap());
-                }
-            }
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
+            render_markdown_styled(ui, &joined, 12.5, text_muted(), depth + 1);
         });
         let rail_x = inner.response.rect.min.x - 8.0;
         ui.painter().line_segment(
@@ -4363,28 +4361,47 @@ fn render_task_item(ui: &mut egui::Ui, indent_lvl: usize, checked: bool, rest: &
     });
 }
 
-fn render_bullet_item(ui: &mut egui::Ui, indent_lvl: usize, rest: &str) {
+fn render_bullet_item_styled(
+    ui: &mut egui::Ui,
+    indent_lvl: usize,
+    rest: &str,
+    body_size: f32,
+    body_color: Color32,
+) {
     let indent = (indent_lvl.min(4) as f32) * 14.0;
     let bullet = if indent_lvl % 2 == 0 { "•" } else { "◦" };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(4.0 + indent);
-        ui.label(RichText::new(bullet).size(13.0).color(text_muted()));
-        render_inline_markdown(ui, rest);
+        ui.label(RichText::new(bullet).size(body_size).color(text_muted()));
+        render_inline_markdown_styled(ui, rest, body_size, body_color);
     });
 }
 
-fn render_ordered_item(ui: &mut egui::Ui, indent_lvl: usize, num_label: &str, rest: &str) {
+fn render_ordered_item_styled(
+    ui: &mut egui::Ui,
+    indent_lvl: usize,
+    num_label: &str,
+    rest: &str,
+    body_size: f32,
+    body_color: Color32,
+) {
     let indent = (indent_lvl.min(4) as f32) * 14.0;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(2.0 + indent);
-        ui.label(RichText::new(num_label).size(12.5).color(text_muted()));
-        render_inline_markdown(ui, rest);
+        ui.label(RichText::new(num_label).size((body_size - 0.5).max(11.0)).color(text_muted()));
+        render_inline_markdown_styled(ui, rest, body_size, body_color);
     });
 }
 
 fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str, block_idx: usize) {
+    let lang_key = lang
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_luau = matches!(lang_key.as_str(), "lua" | "luau");
     ui.add_space(5.0);
     Frame::new()
         .fill(code_bg())
@@ -4421,19 +4438,32 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str, block_idx: usize
                     egui::ScrollArea::horizontal()
                         .id_salt(("assistant_code", block_idx, code.len()))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(code)
-                                    .font(FontId::monospace(11.5))
-                                    .color(Color32::from_rgb(208, 216, 232)),
-                            );
+                            if is_luau {
+                                let mut job = crate::script_editor::highlight(
+                                    code,
+                                    None,
+                                    FontId::monospace(11.5),
+                                );
+                                job.wrap.max_width = f32::INFINITY;
+                                ui.add(egui::Label::new(job).extend());
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(code)
+                                            .font(FontId::monospace(11.5))
+                                            .color(Color32::from_rgb(208, 216, 232)),
+                                    )
+                                    .extend(),
+                                );
+                            }
                         });
                 });
         });
     ui.add_space(5.0);
 }
 
-fn render_inline_markdown(ui: &mut egui::Ui, line: &str) {
-    let job = build_inline_job(line, 13.0, theme::text(), false);
+fn render_inline_markdown_styled(ui: &mut egui::Ui, line: &str, size: f32, color: Color32) {
+    let job = build_inline_job(line, size, color, false);
     ui.add(egui::Label::new(job).wrap());
 }
 
@@ -5059,6 +5089,68 @@ mod tests {
             used_rect.width() <= panel_w + 1.0,
             "activity group overflowed panel width: {} > {panel_w}",
             used_rect.width()
+        );
+    }
+
+    #[test]
+    fn thinking_and_blockquote_render_embedded_lua_code_blocks() {
+        let ctx = egui::Context::default();
+        ti::install(&ctx);
+        let thinking = "OK here's my plan for the Insert script fix:\n\n```lua\ntask.wait(5)\nlocal players = game:GetService(\"Players\")\n```";
+        let quote = "> Example:\n> ```luau\n> local x = 1\n> ```";
+        let mut expanded = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let max_r = Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 500.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_r));
+            child.set_width(340.0);
+            render_thinking_block(&mut child, thinking, &mut expanded, false, false);
+            render_markdown(&mut child, quote);
+        });
+        out.textures_delta.clear();
+
+        let mut texts: Vec<String> = Vec::new();
+        let mut highlighted_lua_sections = 0usize;
+        fn collect(shapes: &[egui::epaint::ClippedShape], texts: &mut Vec<String>, hl: &mut usize) {
+            for s in shapes {
+                match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text().to_string();
+                        if txt.contains("local players") {
+                            *hl = (*hl).max(t.galley.job.sections.len());
+                        }
+                        texts.push(txt);
+                    }
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            if let egui::Shape::Text(t) = inner {
+                                let txt = t.galley.text().to_string();
+                                if txt.contains("local players") {
+                                    *hl = (*hl).max(t.galley.job.sections.len());
+                                }
+                                texts.push(txt);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect(&out.shapes, &mut texts, &mut highlighted_lua_sections);
+        assert!(
+            texts.iter().all(|t| !t.contains("```")),
+            "raw code fences should not appear in rendered thinking/blockquote text: {texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("local players")),
+            "embedded Lua code block body should render: {texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("local x = 1")),
+            "blockquote embedded Luau code block body should render: {texts:#?}"
+        );
+        assert!(
+            highlighted_lua_sections > 1,
+            "embedded Lua code block should be syntax-highlighted into multiple sections, got {highlighted_lua_sections}"
         );
     }
 }
