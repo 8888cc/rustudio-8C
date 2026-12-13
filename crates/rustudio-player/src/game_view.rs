@@ -650,7 +650,14 @@ impl Game {
         } else {
             Vec2::ZERO
         };
-        let moved = resp.hovered() && pointer_delta != Vec2::ZERO;
+        // With the virtual mouse enabled a finger also moves egui's
+        // compatibility pointer. Sending MouseMovement after Touch would
+        // flip LastInputType back to mouse on every drag sample.
+        let moved = resp.hovered() && pointer_delta != Vec2::ZERO
+            && (!touch || !vm_active || ctx.input(|i| {
+                !i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
+                    || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseMoved(_)))
+            }));
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p));
         let move_sunk = menu || self.gui.pointer_over_sink();
@@ -3432,7 +3439,10 @@ impl Game {
         self.gui.world_batches.clear();
         self.gui.begin_vram_frame();
         let playing = self.play.is_some();
-        self.gui.pointer_override = self.lock_center_held().then(|| rect.center());
+        // A locked virtual mouse may coexist with direct touch. Don't draw
+        // a second, centred cursor while PlayerMouse follows a finger.
+        let direct_touch = self.play.as_ref().is_some_and(|s| s.game.world_touch.is_some());
+        self.gui.pointer_override = (self.lock_center_held() && !direct_touch).then(|| rect.center());
         // A simulated device: its GUI is laid out in its own points over its
         // safe area and the shapes are moved into place on screen after.
         // On a real mobile device (iOS/Android) during Play, lay out GUIs over
@@ -3479,7 +3489,7 @@ impl Game {
                 .map(|p| p.to_path_buf());
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
-                self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse;
+                direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
             let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;

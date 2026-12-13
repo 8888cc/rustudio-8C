@@ -10217,6 +10217,7 @@ mod client_start_order_tests {
 
     #[test]
     fn multi_touch_jump_and_camera_dont_stick() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if rustudio_core::default_scripts::studio_dir().is_none() {
             return;
         }
@@ -10333,6 +10334,42 @@ mod client_start_order_tests {
         assert_eq!(j1, "true");
         assert_eq!(j2, "false");
         assert_ne!(cam_after1, cam_after2, "second drag must still rotate camera");
+
+        // The OS reports a compatibility mouse for the first finger only.
+        // A world drag with a second finger still drives PlayerMouse, even
+        // when the first finger moves over the jump button.
+        assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson"), None);
+        for _ in 0..45 {
+            run_frame(&mut game, vec![]);
+        }
+        let check_pointer = |game: &mut Game, at: egui::Pos2| {
+            let [x, y] = game.view_xy(at);
+            let observed = client_string(game, r#"
+                local m = game.Players.LocalPlayer:GetMouse()
+                _G.out = string.format("%.1f,%.1f", m.X, m.Y)
+            "#);
+            assert_eq!(observed, format!("{x:.1},{y:.1}"));
+        };
+        run_frame(&mut game, vec![
+            egui::Event::PointerMoved(jb_win),
+            mk_touch(4, egui::TouchPhase::Start, jb_win),
+            mk_touch(5, egui::TouchPhase::Start, cam_win1),
+        ]);
+        check_pointer(&mut game, cam_win1);
+        run_frame(&mut game, vec![mk_touch(5, egui::TouchPhase::Move, cam_win2)]);
+        check_pointer(&mut game, cam_win2);
+        let shifted = jb_win + egui::vec2(1.0, 0.0);
+        run_frame(&mut game, vec![
+            egui::Event::PointerMoved(shifted),
+            mk_touch(4, egui::TouchPhase::Move, shifted),
+        ]);
+        check_pointer(&mut game, cam_win2);
+        run_frame(&mut game, vec![
+            mk_touch(5, egui::TouchPhase::End, cam_win2),
+            mk_touch(4, egui::TouchPhase::End, shifted),
+        ]);
+        run_frame(&mut game, vec![]);
+        check_pointer(&mut game, cam_win2);
     }
 
     #[test]
