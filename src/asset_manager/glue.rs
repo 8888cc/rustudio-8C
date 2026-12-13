@@ -67,8 +67,13 @@ impl Editor {
             }
         }
 
-        // Scan the active document for In-Experience assets when revision changes.
-        if self.ui.panels_open.contains("Asset Manager") && self.asset_manager.persist.scope != Scope::Local {
+        // Scan the active document for In-Experience assets when revision changes
+        // (skip during Play so a live game changing `doc.revision` every frame
+        // doesn't trigger a full-DOM asset walk every second on the UI thread).
+        if !self.game.is_playing()
+            && self.ui.panels_open.contains("Asset Manager")
+            && self.asset_manager.persist.scope != Scope::Local
+        {
             self.asset_manager.scan_document(&self.game.doc);
         }
 
