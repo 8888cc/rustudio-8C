@@ -2392,11 +2392,13 @@ impl Editor {
             if modal_open && !immersive {
                 return false;
             }
+            if !rect.contains(p) {
+                return false;
+            }
             match ctx.layer_id_at(p) {
                 None => true,
                 Some(l) => {
                     l == vp_layer
-                        || l.order == egui::Order::Background
                         || ((l == joy_layer || l == alt_layer)
                             && !ed.mobile_ui.joystick_active
                             && ed.mobile_ui.altitude_touch.is_none()
