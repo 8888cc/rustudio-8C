@@ -10461,6 +10461,71 @@ mod client_start_order_tests {
     }
 
     #[test]
+    fn first_person_separated_taps_do_not_turn_the_camera() {
+        use egui::{Event, TouchPhase};
+        let _guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+            }
+        }
+        let _reset = Reset;
+        rustudio_engine::mouse_lock::set_virtual_mouse_active(true);
+        let mut game = Game::new(None);
+        game.force_native_touch = true;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(926., 428.));
+        game.viewport_rect = rect;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |g: &mut Game, events: Vec<Event>| {
+            let raw = egui::RawInput { focused: true, screen_rect: Some(rect), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                g.update_game_mouse(&ctx, &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = g.draw_view_gui(&ctx, &ui.painter_at(rect), rect, &resp, true);
+                g.finish_view_gui(&ctx, rect, 1. / 60.);
+                g.game_viewport(ui, rect, &resp, took);
+            }).textures_delta.clear();
+            g.play_tick(&ctx, 1. / 60., &mut (), true, false);
+        };
+        let a = egui::pos2(740., 110.);
+        let b = egui::pos2(490., 275.);
+        frame(&mut game, vec![Event::PointerMoved(a)]);
+        for _ in 0..20 { frame(&mut game, vec![]); }
+        assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson"), None);
+        for _ in 0..50 { frame(&mut game, vec![]); }
+        assert!(game.lock_center_held());
+        let look = |g: &mut Game| client_string(g, r#"
+            local v = workspace.CurrentCamera.CFrame.LookVector
+            _G.out = string.format("%.4f %.4f %.4f", v.X, v.Y, v.Z)
+        "#);
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        let button = |pressed, pos| Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let start = look(&mut game);
+        // The compatibility pointer can arrive one frame before TouchStarted.
+        for pos in [b, a] {
+            frame(&mut game, vec![Event::PointerMoved(pos), button(true, pos)]);
+            assert_eq!(look(&mut game), start);
+            frame(&mut game, vec![touch(TouchPhase::Start, pos)]);
+            frame(&mut game, vec![touch(TouchPhase::End, pos), button(false, pos)]);
+            assert_eq!(look(&mut game), start);
+        }
+        frame(&mut game, vec![touch(TouchPhase::Start, a)]);
+        frame(&mut game, vec![touch(TouchPhase::Move, a - egui::vec2(35., 0.))]);
+        frame(&mut game, vec![]);
+        assert_ne!(look(&mut game), start, "a real drag must still turn the camera");
+    }
+
+    #[test]
     fn native_touch_pointerdown_before_touchstart_rotates_camera() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if rustudio_core::default_scripts::studio_dir().is_none() {

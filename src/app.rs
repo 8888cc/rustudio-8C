@@ -3439,6 +3439,11 @@ impl Editor {
             return false;
         }
         // Test controls work even while typing in a script.
+        // While playing, unbind all Ctrl/Cmd shortcuts so game controls (e.g.
+        // Ctrl+WASD, Ctrl+S, Ctrl+C/V/D) don't trigger Studio actions or spam
+        // playtest warnings.
+        let suppress_ctrl = self.game.is_playing();
+        let uses_ctrl = |ks: &egui::KeyboardShortcut| ks.modifiers.command || ks.modifiers.ctrl;
         let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
         let mut fired_global: Option<&'static str> = None;
         ctx.input_mut(|i| {
@@ -3447,6 +3452,9 @@ impl Editor {
             }
             for &(ks, action) in &global_bindings {
                 if action == "exit_viewport_fullscreen" {
+                    continue;
+                }
+                if suppress_ctrl && uses_ctrl(&ks) {
                     continue;
                 }
                 if i.consume_shortcut(&ks) {
@@ -3509,6 +3517,7 @@ impl Editor {
             let is_editor = crate::shortcuts::lookup_builtin(action).is_some_and(|a| a.editor_action);
             let enabled = if is_editor {
                 !(action == "delete" && block_delete)
+                    && (action != "save" || self.action_state(action).0)
             } else {
                 self.action_state(action).0
             };
@@ -3550,6 +3559,9 @@ impl Editor {
                     if !enabled {
                         continue;
                     }
+                    if suppress_ctrl && uses_ctrl(&ks) {
+                        continue;
+                    }
                     // Don't pop up menus or toggle overlays (e.g. Alt+S / Alt+W /
                     // Alt+A / Alt+D) while actively dragging a part/gizmo or flying
                     // with RMB/MMB; keep Ctrl+D duplicate working mid-drag.
@@ -3583,22 +3595,24 @@ impl Editor {
             }
             // egui turns default Ctrl+C/X/V into clipboard events.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
-            for ev in &i.events {
-                match ev {
-                    egui::Event::Copy if os_copy => triggered_editor.push("copy"),
-                    egui::Event::Cut if os_cut => triggered_editor.push("cut"),
-                    // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
-                    // raw_input_hook injects an empty Paste when the OS clipboard
-                    // holds only custom binary MIME data); Shift means Paste Into.
-                    egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
-                        if !triggered_editor.contains(&"paste_into") {
-                            triggered_editor.push("paste_into");
+            if !suppress_ctrl {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Copy if os_copy => triggered_editor.push("copy"),
+                        egui::Event::Cut if os_cut => triggered_editor.push("cut"),
+                        // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
+                        // raw_input_hook injects an empty Paste when the OS clipboard
+                        // holds only custom binary MIME data); Shift means Paste Into.
+                        egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
+                            if !triggered_editor.contains(&"paste_into") {
+                                triggered_editor.push("paste_into");
+                            }
                         }
+                        egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
+                            triggered_editor.push("paste");
+                        }
+                        _ => {}
                     }
-                    egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
-                        triggered_editor.push("paste");
-                    }
-                    _ => {}
                 }
             }
         });
@@ -3631,6 +3645,9 @@ impl Editor {
                         return;
                     }
                     for (ks, cmd_id) in &addon_bindings {
+                        if suppress_ctrl && uses_ctrl(ks) {
+                            continue;
+                        }
                         if i.consume_shortcut(ks) {
                             triggered_addon.push(cmd_id.clone());
                         }
@@ -7829,6 +7846,145 @@ mod insert_gui_tests {
             "server script must still exist in the saved place file"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ctrl_shortcuts_unbound_during_playtest() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            super::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        let ws = ed
+            .game
+            .doc
+            .find_child(ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let part = ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part").with_name("PlayCtrlPart"),
+        );
+        ed.game.doc.selection = vec![part];
+
+        ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        assert!(ed.game.is_playing(), "playtest should be running");
+        let logs_before = ed.game.log.len();
+        let children_before = ed.game.doc.dom.get_by_ref(ws).unwrap().children().len();
+
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let run_events = |ed: &mut super::Editor, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            let mut raw = egui::RawInput::default();
+            raw.events = std::iter::once(egui::Event::ModifiersChanged(modifiers))
+                .chain(events)
+                .collect();
+            ctx.begin_pass(raw);
+            let _ = ed.shortcuts(&ctx);
+            ctx.end_pass().textures_delta.clear();
+        };
+
+        // Ctrl+S must not fire save or spam the playtest warning.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        assert_eq!(
+            ed.game.log.len(),
+            logs_before,
+            "Ctrl+S during play must not emit playtest save warning"
+        );
+
+        // Ctrl+D must not duplicate the selection.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        assert_eq!(
+            ed.game.doc.dom.get_by_ref(ws).unwrap().children().len(),
+            children_before,
+            "Ctrl+D during play must not duplicate parts"
+        );
+
+        // Ctrl+Shift+K (global command palette alt shortcut) must not open it.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl | egui::Modifiers::SHIFT,
+            }],
+            ctrl | egui::Modifiers::SHIFT,
+        );
+        assert!(
+            !ed.ui.command_palette.open,
+            "Ctrl+Shift+K during play must not open Command Palette"
+        );
+
+        // OS Copy event (Ctrl+C) must not copy selection during play.
+        ed.clipboard = None;
+        run_events(ed, vec![egui::Event::Copy], ctrl);
+        assert!(
+            ed.clipboard.is_none(),
+            "Ctrl+C during play must not copy selection"
+        );
+
+        // Non-Ctrl global shortcut (F1) still opens Command Palette while playing.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::F1,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            ed.ui.command_palette.open,
+            "F1 (non-Ctrl) must still work during playtest"
+        );
+        ed.ui.command_palette.open = false;
+
+        // After stopping playtest, Ctrl+Shift+K works again.
+        ed.stop_play();
+        assert!(!ed.game.is_playing());
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl | egui::Modifiers::SHIFT,
+            }],
+            ctrl | egui::Modifiers::SHIFT,
+        );
+        assert!(
+            ed.ui.command_palette.open,
+            "Ctrl+Shift+K should work again after playtest stops"
+        );
     }
 
     #[test]
