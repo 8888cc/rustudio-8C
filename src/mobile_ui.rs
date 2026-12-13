@@ -2535,7 +2535,7 @@ impl Editor {
                 .collect()
         };
         let ui_covers_point = |ed: &Editor, pos: Pos2| -> bool {
-            if modal_open_now || ed.mobile_ui.context_popover.is_some() {
+            if modal_open_now || ed.mobile_ui.context_popover.is_some() || !rect.contains(pos) {
                 return true;
             }
             if drawer_sheet_rect.is_some_and(|r| r.contains(pos)) {
@@ -2553,7 +2553,6 @@ impl Editor {
                 l != joy_layer_id
                     && l != alt_layer_id
                     && viewport_layer_id != Some(l)
-                    && l.order != egui::Order::Background
             })
         };
         let up_covered = !customizing && ui_covers_point(self, up_r.center());

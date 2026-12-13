@@ -360,8 +360,12 @@ impl Game {
                 i.pointer.press_origin(),
             )
         });
-        let origin_on_overlay = press_origin
-            .is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+        let origin_on_overlay = press_origin.is_some_and(|p| {
+            !resp.rect.contains(p)
+                || ctx
+                    .layer_id_at(p)
+                    .is_some_and(|l| l != resp.layer_id && l.order != egui::Order::Background)
+        });
         let raw_delta = raw_mouse_delta(ctx);
         // When the virtual cursor locks RMB position over the viewport and emits only
         // Event::MouseMoved(delta), egui would otherwise wait for `max_click_duration`
@@ -3621,15 +3625,14 @@ impl Game {
         // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
         if playing && !menu_open && !rustudio_core::profiler::pixel_inspect::armed() {
             let vp_layer = resp.layer_id;
-            let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
+            let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
+                || egui::Popup::is_any_open(ctx)
+                || ctx.data(|d| {
+                    d.get_temp::<bool>(egui::Id::new("rustudio_modal_open"))
+                        .unwrap_or(false)
+                });
             let is_game_layer = |pos: Pos2| -> bool {
-                if modal_open {
-                    return false;
-                }
-                match ctx.layer_id_at(pos) {
-                    None => true,
-                    Some(l) => l == vp_layer || l.order == egui::Order::Background,
-                }
+                touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
             };
             let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
@@ -6893,6 +6896,25 @@ mod sky_turn_tests {
     }
 }
 
+/// Whether a `TouchPhase::Start` at `pos` targets the active Play viewport
+/// rather than a sibling docked panel (Explorer, Properties, Output, Ribbon in
+/// Desktop UI), an overlying window/popup, or a modal dialog.
+pub(crate) fn touch_targets_game_viewport(
+    rect: Rect,
+    vp_layer: egui::LayerId,
+    modal_open: bool,
+    top_layer_at_pos: Option<egui::LayerId>,
+    pos: Pos2,
+) -> bool {
+    if modal_open || !rect.contains(pos) {
+        return false;
+    }
+    match top_layer_at_pos {
+        None => true,
+        Some(l) => l == vp_layer,
+    }
+}
+
 /// Collapse multiple `TouchPhase::Move` samples for the same finger within a
 /// single UI frame (e.g. 120Hz iOS touch digitizer vs 44-60 FPS frames) into a
 /// single `Move` at the finger's latest position, preserving `Start`/`End`/`Cancel`
@@ -6999,5 +7021,26 @@ mod decal_tests {
         // Below the cap (e.g. 1.5x display) or uncapped desktop: unchanged.
         assert!((capped_render_ppp(1.2, 1.5, cap) - 1.2).abs() < 1e-6);
         assert!((capped_render_ppp(2.4, 3.0, None) - 2.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn desktop_ui_panels_never_clickthrough_to_play_touch_camera() {
+        let vp_rect = Rect::from_min_max(egui::pos2(0.0, 80.0), egui::pos2(700.0, 600.0));
+        let vp_layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("central_panel"));
+        let explorer_pos = egui::pos2(820.0, 260.0); // Explorer docked beside viewport on same Order::Background layer
+        let ribbon_pos = egui::pos2(200.0, 30.0); // Top ribbon panel
+        let in_vp_pos = egui::pos2(300.0, 300.0);
+        let floating_win = egui::LayerId::new(egui::Order::Middle, egui::Id::new("floating_explorer"));
+        let sibling_bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("side_panel"));
+
+        // Docked Explorer & Ribbon outside viewport rect must be rejected even on same layer.
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(vp_layer), explorer_pos));
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), ribbon_pos));
+        // Touch inside viewport on viewport layer is accepted.
+        assert!(touch_targets_game_viewport(vp_rect, vp_layer, false, Some(vp_layer), in_vp_pos));
+        // Floating window, popup, or modal over viewport is rejected.
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(floating_win), in_vp_pos));
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), in_vp_pos));
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, true, Some(vp_layer), in_vp_pos));
     }
 }
