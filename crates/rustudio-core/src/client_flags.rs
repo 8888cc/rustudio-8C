@@ -10,7 +10,8 @@
 //! `DFString`, `FLog` / `DFLog`, and `<name>_PlaceFilter` entries
 //! "value;placeId;placeId…" that apply only in the listed places.
 //!
-//! Fetched only when Roblox's CoreScripts are on, kept in
+//! Web Play uses the CoreScripts' own defaults. On native platforms, the
+//! flags are fetched only when Roblox's CoreScripts are on, kept in
 //! `<data>/rustudio/client-flags/PCDesktopClient.json` and fetched again
 //! once it is older than [`MAX_AGE`]; offline, the kept copy is used, and
 //! with none the CoreScripts' own defaults stand. Rollout flags (per-mille
@@ -24,9 +25,12 @@
 //! fetched values.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use crate::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::time::SystemTime;
 
 pub const URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/PCDesktopClient";
 /// How old the kept copy may get before Play fetches it again (Roblox's
@@ -121,11 +125,13 @@ impl Flags {
         self.raw(Kind::Str, name, place_id).map(str::to_string)
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn merge(&mut self, other: Flags) {
         self.0.extend(other.0);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(PartialEq, Eq)]
 struct FileStamp {
     path: PathBuf,
@@ -133,6 +139,7 @@ struct FileStamp {
     len: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some(FileStamp {
@@ -144,13 +151,18 @@ fn stamp(path: &Path) -> Option<FileStamp> {
 
 /// Cache the merged flags so a repeated Play only checks the two files' metadata.
 /// A change to either file rebuilds the snapshot, including removal of overrides.
+#[derive(Default)]
 struct Loaded {
+    #[cfg(not(target_arch = "wasm32"))]
     source: Option<FileStamp>,
+    #[cfg(not(target_arch = "wasm32"))]
     overrides: Option<FileStamp>,
+    #[cfg(not(target_arch = "wasm32"))]
     overridden: Option<usize>,
     flags: Arc<Flags>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Loaded {
     fn new(mut flags: Flags, source: Option<FileStamp>, override_path: &Path) -> Self {
         let overrides = stamp(override_path);
@@ -170,18 +182,29 @@ pub fn current() -> Option<Arc<Flags>> {
     Some(CURRENT.read().ok()?.as_ref()?.flags.clone())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cache_file() -> PathBuf {
     crate::paths::data().join("rustudio/client-flags/PCDesktopClient.json")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn override_file() -> PathBuf {
     crate::paths::config().join("rustudio/client-flags-override.json")
+}
+
+/// Browsers have no on-disk flag cache to age or refresh. Publish an empty
+/// snapshot so lookups fall back to the defaults supplied by CoreScripts.
+#[cfg(target_arch = "wasm32")]
+pub fn load() -> String {
+    CURRENT.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Loaded::default);
+    "Roblox client flags: 0 (CoreScripts defaults)".into()
 }
 
 /// Loads the flags for a Play with Roblox's CoreScripts without blocking the
 /// calling thread on network I/O: uses the kept copy immediately (even if
 /// stale) and refreshes in the background when missing or older than [`MAX_AGE`];
 /// then merges the override file. Returns a line for Output.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load() -> String {
     let file = cache_file();
     let (message, refresh) = {
@@ -194,6 +217,7 @@ pub fn load() -> String {
     message
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_from(slot: &mut Option<Loaded>, file: &Path, overrides: &Path, now: SystemTime) -> (String, bool) {
     let source = stamp(file);
     let hit = source.is_some() && slot.as_ref().is_some_and(|c| {
@@ -225,9 +249,6 @@ fn load_from(slot: &mut Option<Loaded>, file: &Path, overrides: &Path, now: Syst
     let n = loaded.flags.len();
     (format!("Roblox client flags: {n} ({note})"), age.is_none_or(|a| a >= MAX_AGE))
 }
-
-#[cfg(target_arch = "wasm32")]
-fn spawn_background_refresh(_file: PathBuf) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_background_refresh(file: PathBuf) {
@@ -298,6 +319,16 @@ mod tests {
         "FIntNotANumber": "x"
     }}"#;
 
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn web_play_uses_core_script_defaults_without_a_disk_cache() {
+        for _ in 0..2 {
+            assert!(load().contains("CoreScripts defaults"));
+            assert!(current().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn repeated_play_reuses_flags_but_checks_age_and_both_files() {
         let dir = std::env::temp_dir().join(format!("rs-flags-{}", rbx_dom_weak::types::Ref::new()));

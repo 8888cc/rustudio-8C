@@ -152,6 +152,9 @@ pub struct GameState {
     pub input: PlayInput,
     // Viewport-side capture, retained between frames (not sent to the worker).
     world_mouse: WorldMouseButtons,
+    /// Last unprocessed finger position in GUI points, retained between
+    /// samples so the compatibility pointer can't pull it back to a button.
+    pub(crate) world_touch: Option<egui::Pos2>,
     pub(crate) last_pointer: Option<Pointer>,
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
@@ -3728,10 +3731,52 @@ impl Game {
             return false;
         };
         let ctx = ui.ctx().clone();
-        // (LockCenter: the game's mouse is the middle of the view, wherever
-        // the held system cursor is.)
+        let touch_mode = self.touch_mode();
+        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !touch_mode || vm_active;
+        let native_touch = touch_mode
+            && (self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active));
+        let vm_buttons = if native_touch && vm_active {
+            rustudio_engine::mouse_lock::virtual_mouse_frame_buttons()
+        } else {
+            Vec::new()
+        };
+        // The compatibility pointer follows only the first finger, which may
+        // belong to Jump. Keep the last world touch through idle frames and
+        // rebuild its ray from the current camera. Real mouse input takes
+        // control back, including LockCenter on a hybrid device.
+        let touch_pos = self.play.as_mut().and_then(|s| {
+            let last = &mut s.game.world_touch;
+            if !touch_mode || s.game.menu_open || !vm_buttons.is_empty() {
+                *last = None;
+            } else if native_touch {
+                use crate::touch::TouchEvent as T;
+                for (event, processed) in self.multi_touch_frame_events.iter().rev() {
+                    if *processed {
+                        continue;
+                    }
+                    if let T::Began { pos, .. } | T::Moved { pos, .. } | T::Ended { pos, .. } = event {
+                        *last = Some(*pos);
+                        break;
+                    }
+                }
+            }
+            if last.is_some() && (vm_active || !native_touch) && ctx.input(|i| {
+                i.raw.events.iter().any(|e| match e {
+                    egui::Event::MouseMoved(_) => true,
+                    egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } => !native_touch,
+                    _ => false,
+                })
+            }) {
+                *last = None;
+            }
+            *last
+        });
         let threaded = self.play_thread.is_some();
-        let pointer = rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos()).map(|p| {
+        let pos = touch_pos.map(|p| self.gui_pos_to_window(p)).or_else(|| {
+            rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos())
+        });
+        let pointer = pos.map(|p| {
             let ray = self.cam.ray(rect, p);
             Pointer {
                 origin: ray.origin,
@@ -3754,11 +3799,6 @@ impl Game {
         let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
-        let touch_mode = self.touch_mode();
-        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
-        let allow_mouse = !touch_mode || vm_active;
-        let native_touch = touch_mode
-            && (self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active));
         let mut clicked_btns = [false; 3];
         if !native_touch {
             if let Some(p) = pointer.filter(|_| !over_gui) {
@@ -3837,7 +3877,6 @@ impl Game {
             // Simultaneous direct touch (e.g. thumbstick) + unified virtual mouse:
             // route only genuine virtual-mouse button transitions so the finger's
             // synthetic pointer events never double-fire.
-            let vm_buttons = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
             let focused = ctx.input(|i| i.focused);
             let mut vm_ray_click_reqs: Vec<(egui::Pos2, u8)> = Vec::new();
             if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
@@ -5687,6 +5726,8 @@ mod world_mouse_tests {
             };
             ctx.run_ui(raw, |ui| {
                 let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let delta = ui.input(|i| i.pointer.delta());
+                game.update_game_mouse(ui.ctx(), &resp, delta, &[]);
                 let painter = ui.painter_at(rect);
                 let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
                 game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
@@ -5890,6 +5931,34 @@ end)
             lmb_begins, 2,
             "expected both solo virtual-mouse LMB and simultaneous-touch virtual-mouse LMB (got {entries:?})"
         );
+
+        // The virtual mouse can stay enabled while a finger moves the camera.
+        // Its compatibility pointer must not emit a second MouseMovement
+        // after Touch or reset PlayerMouse to the centre on the next frame.
+        game.play.as_mut().unwrap().mouse_behavior = 1;
+        let finger = egui::pos2(610.0, 172.0);
+        run_frame(&mut game, vec![
+            egui::Event::PointerMoved(finger),
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(101),
+                phase: egui::TouchPhase::Start,
+                pos: finger,
+                force: None,
+            },
+        ]);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local u = game:GetService("UserInputService")
+            assert(u:GetLastInputType() == Enum.UserInputType.Touch, tostring(u:GetLastInputType()))
+        "#), None);
+        game.play.as_mut().unwrap().mouse_behavior = 1;
+        run_frame(&mut game, vec![]);
+        assert!(game.game_grab.is_some());
+        assert_eq!(game.play.as_ref().unwrap().game.last_pointer.unwrap().xy, [finger.x, finger.y]);
+        assert!(game.gui.pointer_override.is_none());
+        game.play.as_mut().unwrap().mouse_behavior = 1;
+        run_frame(&mut game, vec![egui::Event::MouseMoved(egui::Vec2::X)]);
+        assert_eq!(game.play.as_ref().unwrap().game.last_pointer.unwrap().xy, [400., 250.]);
 
         game.stop_play(&mut ());
     }

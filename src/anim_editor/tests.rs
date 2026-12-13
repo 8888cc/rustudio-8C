@@ -3886,3 +3886,214 @@ fn clip_key_shortcut_can_start_a_track_and_ignores_repeats() {
         .get_track("Root", &hand)
         .is_none());
 }
+
+#[test]
+fn r6_weighted_root_pose_does_not_rotate_rig_off_axis() {
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("R6 Curved Sword"));
+    doc.insert(
+        model,
+        InstanceBuilder::new("Humanoid")
+            .with_name("Humanoid")
+            .with_property("RigType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
+    );
+
+    let hrp_base = Xform {
+        pos: Vec3::new(0.0, 12.0, 0.0),
+        rot: Mat3::IDENTITY,
+    };
+    let hrp = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("HumanoidRootPart")
+            .with_property("Anchored", Variant::Bool(true))
+            .with_property("CFrame", Variant::CFrame(hrp_base.to_cframe())),
+    );
+    let torso = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("Torso")
+            .with_property("CFrame", Variant::CFrame(hrp_base.to_cframe())),
+    );
+    let rarm = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("Right Arm")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(1.5, 12.0, 0.0),
+                        rot: Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+            ),
+    );
+    let handle = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("HandleCurved")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(1.2, 11.2, 0.0),
+                        rot: Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+            ),
+    );
+    doc.set_prop_live(model, rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(hrp));
+
+    // Standard R6 RootJoint C0/C1 orientation: (-X, +Z, +Y) maps joint Z -> world +Y.
+    let r6_root_rot = Mat3::from_cols(Vec3::NEG_X, Vec3::Z, Vec3::Y);
+    let root_c = Xform {
+        pos: Vec3::ZERO,
+        rot: r6_root_rot,
+    };
+    doc.insert(
+        hrp,
+        InstanceBuilder::new("Motor6D")
+            .with_name("RootJoint")
+            .with_property("Part0", Variant::Ref(hrp))
+            .with_property("Part1", Variant::Ref(torso))
+            .with_property("C0", Variant::CFrame(root_c.to_cframe()))
+            .with_property("C1", Variant::CFrame(root_c.to_cframe())),
+    );
+
+    let r6_right_rot = Mat3::from_cols(Vec3::NEG_Z, Vec3::Y, Vec3::X);
+    doc.insert(
+        torso,
+        InstanceBuilder::new("Motor6D")
+            .with_name("Right Shoulder")
+            .with_property("Part0", Variant::Ref(torso))
+            .with_property("Part1", Variant::Ref(rarm))
+            .with_property(
+                "C0",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(1.0, 0.5, 0.0),
+                        rot: r6_right_rot,
+                    }
+                    .to_cframe(),
+                ),
+            )
+            .with_property(
+                "C1",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(-0.5, 0.5, 0.0),
+                        rot: r6_right_rot,
+                    }
+                    .to_cframe(),
+                ),
+            ),
+    );
+    doc.insert(
+        rarm,
+        InstanceBuilder::new("Motor6D")
+            .with_name("HandleCurved")
+            .with_property("Part0", Variant::Ref(rarm))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property(
+                "C0",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(-0.3, -0.8, 0.0),
+                        rot: Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+            )
+            .with_property("C1", Variant::CFrame(ID_XF.to_cframe())),
+    );
+
+    // KeyframeSequence with a Blender/Moon-style weighted 90° X root Pose on HumanoidRootPart,
+    // plus horizontal forward Torso motion (-Y in RootJoint space -> -Z in world space) and
+    // Y-axis yaw (+Z rotation in RootJoint space -> +Y rotation in world space).
+    let root_pose_cf = Xform {
+        pos: Vec3::new(0.0, -3.0, 3.0),
+        rot: Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2),
+    };
+    let torso_pose_cf = Xform {
+        pos: Vec3::new(0.0, -5.0, 0.0),
+        rot: Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2),
+    };
+    let kfs = doc.insert(
+        ws,
+        InstanceBuilder::new("KeyframeSequence")
+            .with_name("ExecCurveSword")
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("Keyframe")
+                    .with_property("Time", Variant::Float32(0.0))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("HumanoidRootPart")
+                            .with_property("Weight", Variant::Float32(1.0))
+                            .with_property("CFrame", Variant::CFrame(root_pose_cf.to_cframe()))
+                            .with_child(
+                                InstanceBuilder::new("Pose")
+                                    .with_name("Torso")
+                                    .with_property("Weight", Variant::Float32(1.0))
+                                    .with_property("CFrame", Variant::CFrame(torso_pose_cf.to_cframe()))
+                                    .with_child(
+                                        InstanceBuilder::new("Pose")
+                                            .with_name("Right Arm")
+                                            .with_property("Weight", Variant::Float32(1.0))
+                                            .with_property("CFrame", Variant::CFrame(ID_XF.to_cframe()))
+                                            .with_child(
+                                                InstanceBuilder::new("Pose")
+                                                    .with_name("HandleCurved")
+                                                    .with_property("Weight", Variant::Float32(1.0))
+                                                    .with_property("CFrame", Variant::CFrame(ID_XF.to_cframe())),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            ),
+    );
+
+    let rig_cache = rig::build_rig_cache(&doc, model);
+    let data = serialization::from_keyframe_sequence(&doc, kfs, 30)
+        .expect("from_keyframe_sequence should succeed");
+
+    rig::step_rig_animation(&mut doc, &rig_cache, &data, 0);
+
+    // HumanoidRootPart stays fixed at base_root (upright, not pitched 90° onto its back).
+    let hrp_xf = doc::xform_of(&doc, hrp).unwrap();
+    approx_xform(hrp_xf, hrp_base, 1e-4);
+
+    // Torso moves horizontally to (0, 12, -5) and stays upright (up = +Y), turned 90° around Y.
+    let torso_xf = doc::xform_of(&doc, torso).unwrap();
+    assert!(
+        (torso_xf.pos - Vec3::new(0.0, 12.0, -5.0)).length() < 1e-3,
+        "Torso should move horizontally across ground, got {:?}",
+        torso_xf.pos
+    );
+    assert!(
+        (torso_xf.rot.y_axis - Vec3::Y).length() < 1e-3,
+        "Torso must remain upright (+Y), got {:?}",
+        torso_xf.rot.y_axis
+    );
+
+    // HandleCurved follows upright Right Arm / Torso without 90° X tilt.
+    let handle_xf = doc::xform_of(&doc, handle).unwrap();
+    assert!(
+        (handle_xf.rot.y_axis - Vec3::Y).length() < 1e-3,
+        "HandleCurved must stay aligned with upright rig, got {:?}",
+        handle_xf.rot.y_axis
+    );
+
+    // BeeAnimate's read-only world sampler (onion skin, motion paths, props) must match too.
+    let mut state = EditorState::default();
+    state.rig_cache = rig_cache;
+    state.animation_data = Some(data);
+    let sampled = crate::bee_animate::extras::sample_rig_world_at(&state, &doc, 0);
+    approx_xform(sampled["HumanoidRootPart"], hrp_base, 1e-4);
+    approx_xform(sampled["Torso"], torso_xf, 1e-4);
+    approx_xform(sampled["HandleCurved"], handle_xf, 1e-4);
+}

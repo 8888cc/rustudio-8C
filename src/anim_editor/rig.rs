@@ -1349,24 +1349,13 @@ pub fn step_rig_animation(doc: &mut Document, rig: &RigCache, data: &AnimationDa
     };
     let root_tracks = data.instances.get("Root").map(|inst| &inst.tracks);
 
-    // Optional root motion on root_part.
-    let base_root = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
-    let root_world = if let (Some(root_name), Some(tracks)) = (&rig.root_part_name, root_tracks) {
-        if let Some(root_track) = tracks.get(root_name) {
-            if let Some(mut delta) =
-                evaluate_track_value(root_track, tick).and_then(|v| v.as_cframe())
-            {
-                delta.pos *= scale;
-                cf_mul(&base_root, &delta)
-            } else {
-                base_root
-            }
-        } else {
-            base_root
-        }
-    } else {
-        base_root
-    };
+    // Match Roblox Studio's Animator / AnimationClipEditor: the rig's root
+    // BasePart (e.g. HumanoidRootPart) has no parent joint and stays anchored
+    // at its base CFrame; only joints (Motor6D, AnimationConstraint, Bone) are
+    // posed. Exporters (Blender, Moon Animator, Eclipse) often emit a root
+    // Pose with Weight = 1 and a non-identity CFrame (e.g. 90° X Z-up-to-Y-up),
+    // which Studio ignores when stepping the rig.
+    let root_world = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
 
     // Evaluate and write joint / bone transforms.
     let mut evaluated_transforms: HashMap<String, Xform> = HashMap::new();
