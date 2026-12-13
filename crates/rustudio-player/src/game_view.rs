@@ -452,11 +452,12 @@ impl Game {
     /// during a right-drag orbit, LockCenter for shift-lock and first person),
     /// as Roblox does, and comes back where it was.
     /// True while either the legacy fallback menu or Roblox CoreScripts' menu
-    /// (`GuiService:SetMenuIsOpen` / inspect menu) is open.
+    /// (`GuiService:SetMenuIsOpen` / inspect menu / kick ErrorPrompt) is open.
     pub fn any_menu_open(&self) -> bool {
-        self.show_core_gui
-            && (self.play.as_ref().is_some_and(|s| s.game.menu_open)
-                || rustudio_engine::gui::share().core_menu_open)
+        self.play.as_ref().is_some_and(|s| s.game.kicked.is_some())
+            || (self.show_core_gui
+                && (self.play.as_ref().is_some_and(|s| s.game.menu_open)
+                    || rustudio_engine::gui::share().core_menu_open))
     }
 
     pub fn update_game_mouse(
@@ -474,10 +475,10 @@ impl Game {
                 ctx.send_viewport_cmd(V::Fullscreen(on));
             }
         }
-        let Some((behavior, icon, menu)) = self
+        let Some((behavior, icon, menu, kicked)) = self
             .play
             .as_ref()
-            .map(|s| (s.mouse_behavior, s.mouse_icon, s.game.menu_open))
+            .map(|s| (s.mouse_behavior, s.mouse_icon, s.game.menu_open, s.game.kicked.is_some()))
         else {
             return;
         };
@@ -485,11 +486,12 @@ impl Game {
         // ForceShow icon override): no grab, the arrow shows, no mouse-look.
         // MouseBehavior itself keeps the game's value and applies again on
         // Resume.
-        // An editor dialog (egui Modal: "Discard unsaved changes?", …) frees
+        // An editor dialog (egui Modal: "Discard unsaved changes?", …) or
+        // ErrorPrompt (Player:Kick, MouseIconOverrideService ForceShow) frees
         // it the same way, so its buttons can be clicked during first person
         // or shift lock; the game's grab comes back when the dialog closes.
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
-        let menu = (self.show_core_gui && menu) || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
+        let menu = (self.show_core_gui && menu) || core_menu || kicked || ctx.memory(|m| m.top_modal_layer()).is_some();
         let (behavior, icon) = if menu { (0, true) } else { (behavior, icon) };
         // The engine's right-mouse pan: a right press over the game view
         // that no GUI took holds the mouse (its motion reported as Delta)
@@ -5019,6 +5021,10 @@ impl Game {
             &self.lighting.sky_irr,
             &self.lighting.indoor_irr,
         );
+        // Blur the viewport behind the disconnect modal while kicked.
+        if self.play.as_ref().is_some_and(|s| s.game.kicked.is_some()) {
+            fl.postfx.blur_size = fl.postfx.blur_size.max(20.0);
+        }
         if let Some(profile) = quality {
             fl.globals.perf[0] = profile.detail();
             fl.globals.perf[3] = 1.0;
