@@ -3432,6 +3432,32 @@ impl Gui {
         results
     }
 
+    /// Clears all lingering mouse hover state (firing `MouseLeave`, `InputEnded`,
+    /// and `GuiStateChanged` for each previously hovered object). Called when the
+    /// virtual mouse is minimized/disabled or the game menu opens so touch-only
+    /// frames don't leave leaderboard rows or buttons stuck in a hovered state.
+    pub fn clear_hover(&mut self) {
+        self.last_over_sink = false;
+        if self.hovered.is_empty() {
+            return;
+        }
+        let prev: Vec<Ref> = self.hovered.drain().collect();
+        for r in prev {
+            self.events.push(GuiEvent::Fire(
+                r,
+                "MouseLeave",
+                vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+            ));
+            self.events.push(GuiEvent::Fire(
+                r,
+                "InputEnded",
+                vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
+            ));
+            self.events.push(GuiEvent::GuiStateChanged(r));
+        }
+        super::share().hovered.clear();
+    }
+
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
         let from = self.events.len();
         let took = self.input_pointer(ctx, resp, rect);
@@ -8620,5 +8646,23 @@ mod image_waiter_tests {
             !began_targets.contains(&thumb_frame),
             "Active-only Frame above button must not steal InputBegan: {began_targets:?}"
         );
+    }
+
+    #[test]
+    fn clear_hover_fires_mouse_leave_and_input_ended() {
+        let mut gui = Gui::default();
+        let row = Ref::new();
+        gui.hovered.insert(row);
+        gui.last_over_sink = true;
+        super::share().hovered.insert(row);
+
+        gui.clear_hover();
+
+        assert!(gui.hovered.is_empty());
+        assert!(!gui.last_over_sink);
+        assert!(super::share().hovered.is_empty());
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == row)));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputEnded", _) if *r == row)));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::GuiStateChanged(r) if *r == row)));
     }
 }

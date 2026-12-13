@@ -12485,6 +12485,9 @@ impl Editor {
                                         let mut vc_on = rustudio_core::rustudio_settings::virtual_mouse_enabled();
                                         if menu_toggle(ui, inner_w, "Virtual Mouse", &mut vc_on, t_vcursor) {
                                             rustudio_core::rustudio_settings::set_virtual_mouse_enabled(vc_on);
+                                            if vc_on {
+                                                self.virtual_mouse.expand();
+                                            }
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut vk_on = self.mobile_ui.virtual_keyboard.enabled;
@@ -12937,6 +12940,9 @@ impl Editor {
                                         let mut vc_disp = rustudio_core::rustudio_settings::virtual_mouse_enabled();
                                         if menu_toggle(ui, inner_w, "Virtual Mouse", &mut vc_disp, t_vcursor) {
                                             rustudio_core::rustudio_settings::set_virtual_mouse_enabled(vc_disp);
+                                            if vc_disp {
+                                                self.virtual_mouse.expand();
+                                            }
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut vk_disp = self.mobile_ui.virtual_keyboard.enabled;
