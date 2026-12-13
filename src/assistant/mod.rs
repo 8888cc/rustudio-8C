@@ -1229,6 +1229,9 @@ impl Editor {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn assistant_attach_files(&mut self, _paths: Vec<std::path::PathBuf>) {}
+
     pub fn assistant_attach_bytes(&mut self, files: Vec<(String, Vec<u8>)>) {
         for (name, bytes) in files {
             if self.assistant.pending_attachments.len() >= MAX_ASSISTANT_ATTACHMENTS {
