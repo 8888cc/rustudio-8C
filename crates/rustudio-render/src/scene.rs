@@ -2733,7 +2733,7 @@ fn part_draw_with_ctx(
                 let Some(h) = doc.dom.get_by_ref(humanoid) else { return 1.0 };
                 h.children().iter().copied().find(|c| {
                     doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name)
-                }).and_then(|v| f32_ref(doc.prop(v, "Value")))
+                }).and_then(|v| f32_ref(doc.prop(v, "Value").as_ref()))
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(1.0)
             };
