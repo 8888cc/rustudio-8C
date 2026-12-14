@@ -5596,6 +5596,21 @@ impl eframe::App for RustudioApp {
             _ => false,
         });
         let vk_text_focus = focused_now || (vk_enabled && was_text_focused && pressed_on_vk);
+
+        // A floating-keyboard tap is an input to the previously focused text
+        // editor, not a request to move the editor's caret. Capture and restore
+        // the focused widget before egui processes this frame's pointer events;
+        // keeping the same TextEdit focused also keeps its cursor/selection
+        // range alive for semantic Copy/Paste and injected key events.
+        let vk_text_widget = if vk_enabled && was_text_focused && pressed_on_vk {
+            ctx.memory(|memory| memory.focused())
+        } else {
+            None
+        };
+        if let Some(widget_id) = vk_text_widget {
+            ctx.memory_mut(|memory| memory.request_focus(widget_id));
+        }
+
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::new("rustudio_virtual_keyboard_active"), vk_enabled);
             data.insert_temp(egui::Id::new("rustudio_virtual_keyboard_text_focus"), vk_text_focus);
