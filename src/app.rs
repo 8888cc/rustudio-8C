@@ -5595,13 +5595,27 @@ impl eframe::App for RustudioApp {
             egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => vk_rect.contains(*pos),
             _ => false,
         });
+
+        // Android emits both a Touch event (used by the keyboard's own hit
+        // testing) and synthesized PointerButton events for the same tap.
+        // Let the virtual keyboard consume Touch, but do not send the matching
+        // pointer click through egui: otherwise the underlying TextEdit sees
+        // the tap first and drops focus/selection before the virtual key runs.
+        // Filter press AND release so the pointer state remains balanced.
+        if vk_enabled && was_text_focused && pressed_on_vk {
+            raw.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::PointerButton { pos, .. } if vk_rect.contains(*pos)
+                )
+            });
+        }
+
         let vk_text_focus = focused_now || (vk_enabled && was_text_focused && pressed_on_vk);
 
-        // A floating-keyboard tap is an input to the previously focused text
-        // editor, not a request to move the editor's caret. Capture and restore
-        // the focused widget before egui processes this frame's pointer events;
-        // keeping the same TextEdit focused also keeps its cursor/selection
-        // range alive for semantic Copy/Paste and injected key events.
+        // Preserve the original editor focus as a second line of defence.
+        // The keyboard's Touch events remain intact and are handled by its
+        // custom touch hit-testing later in the frame.
         let vk_text_widget = if vk_enabled && was_text_focused && pressed_on_vk {
             ctx.memory(|memory| memory.focused())
         } else {
