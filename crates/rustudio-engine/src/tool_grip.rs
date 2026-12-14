@@ -42,17 +42,39 @@ fn grip_c0(d: &Document, hand: Ref, r15: bool) -> CFrame {
     c0.to_cframe()
 }
 
-fn grip_c1(d: &Document, tool: Ref) -> CFrame {
+/// Resolve the grip pose from Tool.Grip and its legacy component properties.
+/// Roblox's Grip CFrame uses Right, Up and Back (-Forward) as its rotation axes.
+pub fn grip_c1_of(d: &Document, tool: Ref, changed: Option<&str>) -> CFrame {
+    let vector = |name: &str, fallback: Vec3| match d.prop(tool, name) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => fallback,
+    };
+    let use_components = match changed {
+        Some("Grip") => false,
+        Some("GripPos" | "GripForward" | "GripRight" | "GripUp") => true,
+        _ => {
+            // The component properties have defaults even when a place stores
+            // only Tool.Grip. Prefer the CFrame unless a legacy component was
+            // actually authored away from its default.
+            vector("GripPos", Vec3::ZERO) != Vec3::ZERO
+                || vector("GripForward", -Vec3::Z) != -Vec3::Z
+                || vector("GripRight", Vec3::X) != Vec3::X
+                || vector("GripUp", Vec3::Y) != Vec3::Y
+        }
+    };
+    if use_components {
+        let right = vector("GripRight", Vec3::X).normalize_or_zero();
+        let up = vector("GripUp", Vec3::Y).normalize_or_zero();
+        let forward = vector("GripForward", -Vec3::Z).normalize_or_zero();
+        let rot = Mat3::from_cols(right, up, -forward);
+        let rot = if rot.determinant().abs() > 1e-5 { rot } else { Mat3::IDENTITY };
+        return Xform { pos: vector("GripPos", Vec3::ZERO), rot }.to_cframe();
+    }
     match d.prop(tool, "Grip") {
         Some(Variant::CFrame(cf)) => cf,
-        _ => Xform {
-            pos: Vec3::ZERO,
-            rot: Mat3::IDENTITY,
-        }
-        .to_cframe(),
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe(),
     }
 }
-
 /// The Tools a parent change puts in a character's grip. A Tool must be
 /// under a Model with a Humanoid and a right hand (RightHand for R15 or
 /// Right Arm for R6). Studio welds the BasePart named Handle with RightGrip
@@ -103,7 +125,7 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
                 hand,
                 handle,
                 c0: grip_c0(d, hand, r15),
-                c1: grip_c1(d, t),
+                c1: grip_c1_of(d, t, None),
                 turn_off_collide,
             })
         })
