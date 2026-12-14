@@ -5602,7 +5602,7 @@ impl eframe::App for RustudioApp {
         // pointer click through egui: otherwise the underlying TextEdit sees
         // the tap first and drops focus/selection before the virtual key runs.
         // Filter press AND release so the pointer state remains balanced.
-        if vk_enabled && was_text_focused && pressed_on_vk {
+        if vk_enabled && was_text_focused {
             raw.events.retain(|event| {
                 !matches!(
                     event,
