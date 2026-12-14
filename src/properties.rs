@@ -3923,6 +3923,79 @@ impl Editor {
         }
     }
 
+    /// Reapply an R15 rig's body transforms when one of its Humanoid scale
+    /// NumberValues is edited in the Properties panel. These values are
+    /// ordinary child instances, so changing NumberValue.Value does not pass
+    /// through HumanoidDescription::ApplyDescription.
+    fn apply_r15_scale_value_edit(&mut self, targets: &[Ref], property: &str) {
+        if property != "Value" {
+            return;
+        }
+
+        let mut models = HashSet::new();
+        for &target in targets {
+            if self.game.doc.class_of(target).as_deref() != Some("NumberValue") {
+                continue;
+            }
+            let scale_name = match self.game.doc.dom.get_by_ref(target).map(|i| i.name.as_str()) {
+                Some("BodyHeightScale" | "BodyWidthScale" | "BodyDepthScale"
+                    | "HeadScale" | "BodyTypeScale" | "BodyProportionScale") => true,
+                _ => false,
+            };
+            if !scale_name {
+                continue;
+            }
+            let Some(humanoid) = self.game.doc.dom.get_by_ref(target).map(|i| i.parent()) else {
+                continue;
+            };
+            if self.game.doc.class_of(humanoid).as_deref() != Some("Humanoid") {
+                continue;
+            }
+            if !matches!(self.game.doc.prop(humanoid, "RigType"), Some(Variant::Enum(e)) if e.to_u32() == 1) {
+                continue;
+            }
+            if let Some(model) = self.game.doc.dom.get_by_ref(humanoid).map(|i| i.parent()) {
+                if self.game.doc.class_of(model).as_deref() == Some("Model") {
+                    models.insert(model);
+                }
+            }
+        }
+
+        for model in models {
+            let Some(humanoid) = self.game.doc.dom.get_by_ref(model).and_then(|m| {
+                m.children().iter().copied().find(|&child| {
+                    self.game.doc.class_of(child).as_deref() == Some("Humanoid")
+                })
+            }) else {
+                continue;
+            };
+            let children = self.game.doc.dom.get_by_ref(humanoid)
+                .map(|h| h.children().to_vec())
+                .unwrap_or_default();
+            let read_scale = |name: &str, default: f32| -> f32 {
+                let Some(value_ref) = children.iter().copied().find(|&r| {
+                    self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.name == name)
+                }) else {
+                    return default;
+                };
+                match self.game.doc.prop(value_ref, "Value") {
+                    Some(Variant::Float32(v)) => v,
+                    Some(Variant::Float64(v)) => v as f32,
+                    _ => default,
+                }
+            };
+            let scales = rustudio_engine::rig::Scales {
+                height: read_scale("BodyHeightScale", 1.0),
+                width: read_scale("BodyWidthScale", 1.0),
+                depth: read_scale("BodyDepthScale", 1.0),
+                head: read_scale("HeadScale", 1.0),
+                body_type: read_scale("BodyTypeScale", 0.3),
+                proportion: read_scale("BodyProportionScale", 1.0),
+            };
+            rustudio_engine::rig::apply_r15_scales(&mut self.game.doc.dom, model, &scales);
+        }
+    }
+
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
         if edits.is_empty() { return }
         // Record the actual pre-edit view for undo, including an unsaved camera.
@@ -4149,6 +4222,7 @@ impl Editor {
                         })
                         .collect();
                     self.set_props_with_joint_pose(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
+                    self.apply_r15_scale_value_edit(&targets, &name);
                 }
                 Edit::SubProp(name, sub) => {
                     // A per-component edit (X / Y / Z under the row) of an
