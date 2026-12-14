@@ -371,7 +371,13 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
     }) == Some(ctx.cumulative_frame_nr());
     let o_ime = ctx.output(|o| o.ime.is_some());
     let te_foc = ctx.text_edit_focused();
-    let wants_ime = !focused_is_readonly_select && !script_ime_suppressed && (o_ime || te_foc);
+    let virtual_keyboard_active = ctx.data(|d| {
+        d.get_temp::<bool>(eframe::egui::Id::new("rustudio_virtual_keyboard_active"))
+    }).unwrap_or(false);
+    let wants_ime = !virtual_keyboard_active
+        && !focused_is_readonly_select
+        && !script_ime_suppressed
+        && (o_ime || te_foc);
     // Poll IME inset height so external dismissals (e.g. Android back/chevron
     // on Start Page or floating windows) always latch `inputBlurred`.
     let ime_h = rustudio_core::android_ffi::ime_height_dp();

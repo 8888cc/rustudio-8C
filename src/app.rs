@@ -5581,14 +5581,41 @@ impl eframe::App for RustudioApp {
         if let Some(u) = self.ed.harness.ui_shots.as_mut() {
             u.inject(raw);
         }
-        let vk_text_focus = ctx.egui_wants_keyboard_input()
+        let vk_enabled = self.ed.mobile_ui.virtual_keyboard.enabled;
+        let was_text_focused = ctx.data(|data| {
+            data.get_temp::<bool>(egui::Id::new("rustudio_virtual_keyboard_text_focus"))
+        }).unwrap_or(false);
+        let focused_now = ctx.egui_wants_keyboard_input()
             || self.ed.plugin_ui.has_text_focus()
             || self.ed.gui_gizmo.is_editing_text()
             || (self.ed.game.play_game_input() && self.ed.game.gui.focus.is_some());
-        self.ed
-            .mobile_ui
-            .virtual_keyboard
-            .inject_into_raw_input(raw, vk_text_focus);
+        let vk_rect = self.ed.mobile_ui.virtual_keyboard.panel_rect;
+        let pressed_on_vk = raw.events.iter().any(|event| match event {
+            egui::Event::PointerButton { pos, pressed: true, .. } => vk_rect.contains(*pos),
+            egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => vk_rect.contains(*pos),
+            _ => false,
+        });
+        let vk_text_focus = focused_now || (vk_enabled && was_text_focused && pressed_on_vk);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("rustudio_virtual_keyboard_active"), vk_enabled);
+            data.insert_temp(egui::Id::new("rustudio_virtual_keyboard_text_focus"), vk_text_focus);
+        });
+        if vk_enabled && vk_text_focus && !was_text_focused {
+            self.ed.mobile_ui.virtual_keyboard.set_expanded(true);
+        }
+        #[cfg(target_os = "android")]
+        let vk_clipboard_text = if vk_enabled {
+            rustudio_core::android_ffi::clipboard_get()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "android"))]
+        let vk_clipboard_text: Option<String> = None;
+        self.ed.mobile_ui.virtual_keyboard.inject_into_raw_input_with_clipboard(
+            raw,
+            vk_text_focus,
+            vk_clipboard_text,
+        );
         // Drain queued virtual mouse operations (touchpad + Android hardware
         // pointer capture) into `raw.events` on the exact same frame.
         if self.ed.game.look_grab.is_none() && !self.ed.game.game_cursor_hidden

@@ -2191,6 +2191,29 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
                 doc::Mark::Prop(r, name) => {
                     let ns = name.as_str();
+                    // Editing a Humanoid scale NumberValue changes every body
+                    // part in its character model, not just the NumberValue.
+                    if ns == "Value"
+                        && doc.class_of(r).is_some_and(|c| doc::is_a(&c, "NumberValue"))
+                        && doc.dom.get_by_ref(r).is_some_and(|v| matches!(
+                            v.name.as_str(),
+                            "BodyHeightScale" | "BodyWidthScale" | "BodyDepthScale" | "HeadScale"
+                        ))
+                    {
+                        if let Some(humanoid) = doc.dom.get_by_ref(r).map(|v| v.parent())
+                            .filter(|p| doc.class_of(*p).is_some_and(|c| c == "Humanoid"))
+                        {
+                            if let Some(model) = doc.dom.get_by_ref(humanoid).map(|h| h.parent()) {
+                                if let Some(m) = doc.dom.get_by_ref(model) {
+                                    for child in m.children() {
+                                        if doc.class_of(*child).is_some_and(|c| self.is_part_class(c)) {
+                                            full.insert(*child);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if matches!(ns, "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
@@ -2261,6 +2284,21 @@ fn affects_parent_draw(class: &str) -> bool {
                     }
                 }
                 doc::Mark::Tree(r) => {
+                    // Adding/removing/renaming a Humanoid scale value is also
+                    // a full character-body refresh.
+                    if let Some(parent) = doc.dom.get_by_ref(r).map(|i| i.parent())
+                        .filter(|p| doc.class_of(*p).is_some_and(|c| c == "Humanoid"))
+                    {
+                        if let Some(model) = doc.dom.get_by_ref(parent).map(|h| h.parent()) {
+                            if let Some(m) = doc.dom.get_by_ref(model) {
+                                for child in m.children() {
+                                    if doc.class_of(*child).is_some_and(|c| self.is_part_class(c)) {
+                                        full.insert(*child);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for d in doc.subtree(r) {
                         if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
                             rig = self.rig_relevant(doc, d, &mut rigged);
@@ -2676,12 +2714,47 @@ fn part_draw_with_ctx(
         locked: rbx_dom_weak::ustr("Locked"),
     });
     let r = inst.referent();
-    let xf = xform_of(doc, r)?;
+    let mut xf = xform_of(doc, r)?;
     let props = &inst.properties;
-    let size = match props.get(&k.size) {
+    let mut size = match props.get(&k.size) {
         Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
         _ => Vec3::new(4.0, 1.0, 2.0),
     };
+    // R15 Humanoid scale NumberValues are live editor properties. Apply them
+    // to body-part transforms and dimensions without mutating authored CFrames.
+    if let Some(model) = doc.dom.get_by_ref(inst.parent()).filter(|m| {
+        m.children().iter().any(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "Humanoid"))
+    }) {
+        let humanoid = model.children().iter().copied().find(|c| {
+            doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "Humanoid")
+        });
+        if let Some(humanoid) = humanoid {
+            let scale_value = |name: &str| -> f32 {
+                let Some(h) = doc.dom.get_by_ref(humanoid) else { return 1.0 };
+                h.children().iter().copied().find(|c| {
+                    doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name)
+                }).and_then(|v| f32_ref(doc.prop(v, "Value")))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+            };
+            let width = scale_value("BodyWidthScale");
+            let height = scale_value("BodyHeightScale");
+            let depth = scale_value("BodyDepthScale");
+            let head = scale_value("HeadScale");
+            let root = model.children().iter().copied().find(|c| {
+                doc.dom.get_by_ref(*c).is_some_and(|i| i.name == "HumanoidRootPart")
+            }).and_then(|root| xform_of(doc, root));
+            if let Some(root) = root {
+                let factor = if inst.name == "Head" {
+                    Vec3::splat(head)
+                } else {
+                    Vec3::new(width, height, depth)
+                };
+                xf.pos = root.pos + (xf.pos - root.pos) * Vec3::new(width, height, depth);
+                size *= factor;
+            }
+        }
+    }
     let mut rgb = color_of_ref(props.get(&k.color))
         .or_else(|| color_of_ref(props.get(&k.brick_color)))
         .unwrap_or(mech::NEW_PART_COLOR);

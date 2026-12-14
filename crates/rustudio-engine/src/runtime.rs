@@ -5509,8 +5509,12 @@ fn set_parent_opts(
                 Vec::new()
             }
         };
-        let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws) } else { Vec::new() };
-        let ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
+        // Studio also builds the Tool's RightGrip weld in Edit mode. Keeping
+        // this Play-only made a Tool parented into a rig appear unequipped in
+        // the editor, so GripPos/Grip orientation could not be adjusted live.
+        // The same hierarchy path removes the weld when the Tool leaves the rig.
+        let gripped = crate::tool_grip::gripped_tools(w.d(), r, enters_ws);
+        let ungripped = crate::tool_grip::ungripped_welds(w.d(), r, old);
         (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds)
     };
     if enters_protected {
@@ -6247,8 +6251,11 @@ fn store_prop_in_world(
         // while a Tool is equipped updates its live RightGrip Weld's C1 so
         // physics, client_joints, and remote clients see the new grip pose
         // (Pizza eating, Bloxy Cola drinking, Sword lunge, Magic Carpet).
-        let right_grip = if name == "Grip" && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+        let right_grip = if matches!(name, "Grip" | "GripPos" | "GripForward" | "GripRight" | "GripUp")
+            && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool"))
+        {
             crate::tool_grip::right_grip_of(w.d(), r)
+                .map(|weld| (weld, crate::tool_grip::grip_c1_of(w.d(), r, Some(name))))
         } else {
             None
         };
@@ -6305,8 +6312,8 @@ fn store_prop_in_world(
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
-            if let Some(rg) = right_grip {
-                store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
+            if let Some((rg, c1)) = right_grip {
+                store_prop_in_world(lua, w, rg, ustr("C1"), Variant::CFrame(c1), pose_joints)?;
             } else {
                 drop(w);
             }
@@ -6324,8 +6331,8 @@ fn store_prop_in_world(
         if mark_locked {
             mark_ud_protected(lua, &[r]);
         }
-        if let Some(rg) = right_grip {
-            store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), pose_joints)?;
+        if let Some((rg, c1)) = right_grip {
+            store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), Variant::CFrame(c1), pose_joints)?;
         }
         let pname = if value_changed {
             variant_to_lua(lua, &v, None)?
