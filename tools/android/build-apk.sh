@@ -79,9 +79,6 @@ if [ ! -f "$ANDROID_JAR" ]; then
 fi
 
 HOST_TAG="linux-x86_64"
-if [ "$(uname -s)" = "Darwin" ]; then
-    HOST_TAG="darwin-x86_64"
-fi
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 API_LEVEL=28
 
