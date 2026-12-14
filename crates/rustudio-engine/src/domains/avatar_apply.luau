@@ -143,6 +143,11 @@ end
 
 -- The part's factor for scale values `sv` (relative to its unscaled asset).
 local function part_factor(part, sv)
+	-- HumanoidRootPart is not resized with the body, but its RootRigAttachment
+	-- must follow Height/Width/Depth so the torso and limbs stay seated on it.
+	if part.Name == "HumanoidRootPart" then
+		return Vector3.new(sv.w, sv.h, sv.d)
+	end
 	local kind = KIND[part.Name]
 	if kind == nil then
 		return Vector3.one
@@ -228,11 +233,15 @@ local function apply_scales(char, h, d, fresh)
 	end
 	local new = values_of(h)
 	for _, p in char:GetChildren() do
-		if p:IsA("BasePart") and KIND[p.Name] then
-			-- A part just swapped in is at its asset's own size.
+		local is_root = p.Name == "HumanoidRootPart"
+		if p:IsA("BasePart") and (KIND[p.Name] or is_root) then
+			-- A part just swapped in is at its asset's own size. The root keeps
+			-- its physical Size; only its attachment offsets follow body scales.
 			local f_old = fresh[p] and Vector3.one or part_factor(p, old)
 			local f_new = part_factor(p, new)
-			p.Size = original(p, "OriginalSize", p.Size, f_old) * f_new
+			if not is_root then
+				p.Size = original(p, "OriginalSize", p.Size, f_old) * f_new
+			end
 			for _, a in p:GetChildren() do
 				if a:IsA("Attachment") then
 					a.Position = original(a, "OriginalPosition", a.Position, f_old) * f_new
