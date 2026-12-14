@@ -4829,7 +4829,12 @@ impl Editor {
         insets: [f32; 4],
         portrait: bool,
     ) {
-        if !self.mobile_ui.virtual_keyboard.enabled || self.mobile_ui.customize_mode {
+        if self.mobile_ui.customize_mode {
+            self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
+            return;
+        }
+        self.mobile_ui.virtual_keyboard.show_toggle_button(ctx, screen, insets);
+        if !self.mobile_ui.virtual_keyboard.enabled {
             self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
             return;
         }
@@ -4841,10 +4846,6 @@ impl Editor {
 
     /// Renders the optional floating Virtual Keyboard in Desktop/Tablet Studio.
     pub fn desktop_virtual_keyboard_ui(&mut self, ctx: &egui::Context) {
-        if !self.mobile_ui.virtual_keyboard.enabled {
-            self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
-            return;
-        }
         let screen = ctx.content_rect();
         let portrait = screen.height() > screen.width();
         let insets = if rustudio_core::rustudio_settings::touch_device() {
@@ -4852,6 +4853,11 @@ impl Editor {
         } else {
             [0.0; 4]
         };
+        self.mobile_ui.virtual_keyboard.show_toggle_button(ctx, screen, insets);
+        if !self.mobile_ui.virtual_keyboard.enabled {
+            self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
+            return;
+        }
         self.mobile_ui
             .virtual_keyboard
             .show_ui(ctx, screen, insets, portrait, 0.0, false);
