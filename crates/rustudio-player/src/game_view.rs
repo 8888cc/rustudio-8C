@@ -3029,7 +3029,7 @@ impl Game {
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let mut params = vec![[0.0f32; 4]; rustudio_render::render::TERRAIN_PALETTE * 4];
         let mut waiting = false;
-        for m in 0..23u8 {
+        for m in 0..rustudio_core::terrain::MATERIAL_SLOTS as u8 {
             let Some(t) = rustudio_core::terrain_mat::material(m, use2022) else {
                 continue;
             };
