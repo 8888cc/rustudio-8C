@@ -667,7 +667,7 @@ impl Default for VirtualKeyboardState {
             bar_pos: opt_pos(cfg.bar_pos),
             bar_scale: opt_scale(cfg.bar_scale),
             panel_pos: opt_pos(cfg.panel_pos),
-            panel_scale: opt_scale(cfg.panel_scale),
+            panel_scale: cfg.panel_scale.map(|v| v.clamp(VIRTUAL_KEY_MIN_SCALE, VIRTUAL_KEY_MAX_SCALE)).unwrap_or(0.84),
             panel_rect: Rect::NOTHING,
             frame_has_virtual_keys: false,
             pin_edit_ctrl: false,
@@ -1057,6 +1057,17 @@ impl VirtualKeyboardState {
     /// Injects queued Virtual Keyboard key events and active modifiers into
     /// `raw` at the start of the frame (`raw_input_hook`).
     pub fn inject_into_raw_input(&mut self, raw: &mut egui::RawInput, text_focus_active: bool) {
+        self.inject_into_raw_input_with_clipboard(raw, text_focus_active, None);
+    }
+
+    /// Variant used by Android to route virtual Ctrl+C / Ctrl+V through the
+    /// focused egui text widget and the device clipboard.
+    pub fn inject_into_raw_input_with_clipboard(
+        &mut self,
+        raw: &mut egui::RawInput,
+        text_focus_active: bool,
+        clipboard_text: Option<String>,
+    ) {
         if self.clear_oneshot_next_frame {
             self.clear_oneshot_next_frame = false;
             self.clear_oneshot_modifiers();
@@ -1100,6 +1111,28 @@ impl VirtualKeyboardState {
         }
 
         for ev in drained {
+            // Route clipboard chords through egui's semantic clipboard events.
+            // The editor listens for Copy/Paste to duplicate Roblox instances;
+            // TextEdit consumes the same events when a text widget owns focus.
+            // Restricting these events to text focus made object copy/paste fail.
+            let clipboard_chord = ev.pressed
+                && (ev.modifiers.ctrl || ev.modifiers.command)
+                && !ev.modifiers.alt;
+            if clipboard_chord && ev.spec.id == "C" {
+                raw.events.push(egui::Event::Copy);
+                continue;
+            }
+            if clipboard_chord && ev.spec.id == "V" {
+                let text = if text_focus_active {
+                    clipboard_text.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                // Empty Paste is intentional: it tells the editor to paste its
+                // internal Roblox-instance clipboard when no text widget is focused.
+                raw.events.push(egui::Event::Paste(text));
+                continue;
+            }
             raw.events.push(egui::Event::Key {
                 key: ev.spec.key,
                 physical_key: Some(ev.spec.key),
@@ -1127,6 +1160,54 @@ impl VirtualKeyboardState {
 
     fn pinned_is_down(&self, pinned: PinnedKeySpec) -> bool {
         self.keys_down.contains(&pinned)
+    }
+
+    /// Small always-available launcher. Keeping this outside the keyboard
+    /// panel lets users hide the whole keyboard without losing the way back.
+    pub fn show_toggle_button(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4]) {
+        let size = 42.0;
+        let x = (screen.max.x - insets[2].max(8.0) - size - 12.0).max(screen.min.x + 8.0);
+        let y = (screen.min.y + insets[1].max(8.0) + 76.0).min(screen.max.y - size - 8.0);
+        let pos = Pos2::new(x, y);
+        let enabled = self.enabled;
+        let area = egui::Area::new(egui::Id::new("rustudio_virtual_keyboard_launcher"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+                let p = ui.painter();
+                let accent = theme::accent().to_array();
+                let fill = if enabled {
+                    Color32::from_rgba_unmultiplied(accent[0], accent[1], accent[2], 224)
+                } else {
+                    glass_surface(218)
+                };
+                p.circle_filled(rect.center(), size * 0.5, fill);
+                p.circle_stroke(
+                    rect.center(),
+                    size * 0.5,
+                    Stroke::new(1.2, if enabled { Color32::WHITE } else { glass_ink(105) }),
+                );
+                p.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "⌨",
+                    egui::FontId::proportional(21.0),
+                    if enabled { Color32::WHITE } else { glass_text(235) },
+                );
+                if response.hovered() || response.is_pointer_button_down_on() {
+                    p.circle_stroke(rect.center(), size * 0.5 - 2.0, Stroke::new(1.0, Color32::from_white_alpha(90)));
+                }
+                response.clicked()
+            });
+        if area.inner {
+            self.set_enabled(!self.enabled);
+            if !self.enabled {
+                self.set_expanded(false);
+            }
+            android_bridge::haptic(HapticKind::Click);
+        }
     }
 
     /// Renders the floating Virtual Keyboard overlay (either collapsed
