@@ -1088,9 +1088,6 @@ pub fn apply_r15_scales(dom: &mut rbx_dom_weak::WeakDom, m: Ref, s: &Scales) {
             Vec3::ONE
         };
         let axes = if head { Vec3::splat(s.head) } else { body_axes };
-        if factor * axes == Vec3::ONE {
-            continue;
-        }
         let before = dom_child(dom, p, "OriginalSize")
             .and_then(|o| v3_of(dom, o, "Value"))
             .or_else(|| v3_of(dom, p, "Size"))
