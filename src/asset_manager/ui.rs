@@ -132,6 +132,7 @@ impl AssetManager {
                     for p in &mut self.places.places {
                         p.is_start_place = p.id == root;
                     }
+                    self.bump_data_gen();
                 }
             }
             self.ensure_places(u, false);
@@ -156,7 +157,7 @@ impl AssetManager {
         let total_rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(total_rect, 0.0, theme::panel());
 
-        let visible = self.visible_entries();
+        let visible = self.visible_entries_arc();
 
         // Top toolbar (mezzanine).
         let toolbar_h = 34.0;
@@ -1002,14 +1003,18 @@ impl AssetManager {
             Scope::Local => return,
             Scope::Experience => {
                 if visible.is_empty() && self.query.is_empty() && self.active_filter_count() == 0 {
-                    draw_empty_state(
-                        &mut child,
-                        "box",
-                        "No Assets Referenced in Place",
-                        "Meshes, images, sounds, animations, and packages used by instances in this place will appear here automatically.",
-                        Some(("Import Assets", Action::OpenImportDialog)),
-                        &mut self.actions,
-                    );
+                    if self.is_experience_scanning() {
+                        draw_loading_state(&mut child, "Scanning assets in place...");
+                    } else {
+                        draw_empty_state(
+                            &mut child,
+                            "box",
+                            "No Assets Referenced in Place",
+                            "Meshes, images, sounds, animations, and packages used by instances in this place will appear here automatically.",
+                            Some(("Import Assets", Action::OpenImportDialog)),
+                            &mut self.actions,
+                        );
+                    }
                     return;
                 }
             }
@@ -1083,7 +1088,7 @@ impl AssetManager {
         // Background context menu (Add New Place / New Folder / Import / Refresh).
         let bg_resp = child.interact(rect, child.id().with("am_bg_ctx"), Sense::click());
         if bg_resp.clicked() {
-            self.selected.clear();
+            self.clear_selected();
             self.anchor = None;
         }
         bg_resp.context_menu(|ui| {
@@ -1131,11 +1136,7 @@ impl AssetManager {
         // Quick action strip in "In Experience" so Desktop, Web, and Mobile users
         // can launch animation re-uploading without needing a right-click menu.
         if matches!(self.persist.scope, Scope::Experience) {
-            let anim_count = self
-                .experience_assets
-                .iter()
-                .filter(|a| a.kind == AssetKind::Animation)
-                .count();
+            let anim_count = self.experience_anim_count;
             egui::Frame::new()
                 .fill(theme::panel_dark())
                 .inner_margin(egui::Margin::symmetric(8, 5))
@@ -1205,19 +1206,8 @@ impl AssetManager {
             let cols = (((avail_w + gap) / (tile_w + gap)).floor() as usize).max(1);
             let actual_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).min(tile_w + 24.0);
 
-            enum GridItem<'a> {
-                Folder(&'a Folder),
-                Asset(&'a AssetEntry),
-            }
-            let mut items: Vec<GridItem<'_>> = Vec::with_capacity(subfolders.len() + visible.len());
-            for f in subfolders {
-                items.push(GridItem::Folder(f));
-            }
-            for a in visible {
-                items.push(GridItem::Asset(a));
-            }
-
-            let rows = items.len().div_ceil(cols);
+            let total_items = subfolders.len() + visible.len();
+            let rows = total_items.div_ceil(cols);
             let row_h = tile_h + gap;
             let first = (((viewport.min.y - pad) / row_h).floor().max(0.0) as usize).min(rows);
             let last = ((((viewport.max.y - pad) / row_h).ceil().max(0.0) as usize) + 1).min(rows).max(first);
@@ -1228,10 +1218,12 @@ impl AssetManager {
                     ui.spacing_mut().item_spacing.x = gap;
                     for col in 0..cols {
                         let idx = row * cols + col;
-                        let Some(item) = items.get(idx) else { break };
-                        match item {
-                            GridItem::Folder(f) => self.draw_folder_card(ui, f, Vec2::new(actual_w, tile_h)),
-                            GridItem::Asset(a) => self.draw_asset_card(ui, a, visible, Vec2::new(actual_w, tile_h), universe_id),
+                        if idx < subfolders.len() {
+                            self.draw_folder_card(ui, &subfolders[idx], Vec2::new(actual_w, tile_h));
+                        } else if let Some(a) = visible.get(idx - subfolders.len()) {
+                            self.draw_asset_card(ui, a, visible, Vec2::new(actual_w, tile_h), universe_id);
+                        } else {
+                            break;
                         }
                     }
                 });
@@ -1308,7 +1300,7 @@ impl AssetManager {
     }
 
     fn draw_asset_card(&mut self, ui: &mut egui::Ui, entry: &AssetEntry, visible: &[AssetEntry], size: Vec2, universe_id: Option<u64>) {
-        let selected = self.selected.contains(&entry.id);
+        let selected = self.is_selected(entry.id);
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
         let (r, resp) = ui.allocate_exact_size(
             size,
@@ -1424,6 +1416,7 @@ impl AssetManager {
             if ui.input(|i| i.modifiers.alt) {
                 egui::DragAndDrop::set_payload(ui.ctx(), FolderAssetDrag(entry.id));
             } else {
+                self.actions.push(Action::RegisterDragAsset(entry.clone()));
                 egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(entry.id));
             }
         }
@@ -1549,7 +1542,7 @@ impl AssetManager {
             ui.add_space(first as f32 * row_h);
             row_idx += first;
             for entry in &visible[first..last] {
-                let selected = self.selected.contains(&entry.id);
+                let selected = self.is_selected(entry.id);
                 let (r, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), row_h),
                     if mobile { Sense::click() } else { Sense::click_and_drag() },
@@ -1618,6 +1611,7 @@ impl AssetManager {
                     }
                 }
                 if resp.drag_started() && entry.kind != AssetKind::Place {
+                    self.actions.push(Action::RegisterDragAsset(entry.clone()));
                     egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(entry.id));
                 }
                 self.attach_asset_context_menu(&resp, entry, universe_id);
@@ -1675,7 +1669,17 @@ impl AssetManager {
             return;
         }
         let sel_id = self.selected.last().copied();
-        let entry = sel_id.and_then(|id| visible.iter().find(|a| a.id == id).cloned().or_else(|| self.find_entry(id)));
+        let owned_fallback;
+        let entry: Option<&AssetEntry> = match sel_id {
+            Some(id) => match visible.iter().find(|a| a.id == id) {
+                Some(found) => Some(found),
+                None => {
+                    owned_fallback = self.find_entry(id);
+                    owned_fallback.as_ref()
+                }
+            },
+            None => None,
+        };
 
         let Some(entry) = entry else {
             child.add_space(24.0);
@@ -1780,7 +1784,7 @@ impl AssetManager {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Usages in Place ({})", entry.usages.len())).font(medium(11.5)));
                     if ui.link(RichText::new("Select all").size(11.0).color(LINK)).clicked() {
-                        self.actions.push(Action::SelectInstances(entry.usages.clone()));
+                        self.actions.push(Action::SelectInstances(entry.usages.as_ref().clone()));
                     }
                 });
                 for &r in entry.usages.iter().take(20) {
@@ -1849,26 +1853,21 @@ impl AssetManager {
                 let b = visible.iter().position(|e| e.id == id);
                 if let (Some(i0), Some(i1)) = (a, b) {
                     let (lo, hi) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
-                    self.selected = visible[lo..=hi].iter().map(|e| e.id).collect();
+                    self.set_selected(visible[lo..=hi].iter().map(|e| e.id).collect());
                     return;
                 }
             }
         }
         if mods.ctrl || mods.command {
-            if let Some(pos) = self.selected.iter().position(|x| *x == id) {
-                self.selected.remove(pos);
-            } else {
-                self.selected.push(id);
-            }
+            self.toggle_selected(id);
             self.anchor = Some(id);
         } else {
-            self.selected = vec![id];
+            self.set_selected(vec![id]);
             self.anchor = Some(id);
         }
     }
 
     fn attach_asset_context_menu(&mut self, resp: &egui::Response, entry: &AssetEntry, universe_id: Option<u64>) {
-        let entry = entry.clone();
         resp.context_menu(|ui| {
             if entry.kind == AssetKind::Place {
                 if ui.button("Open Place").clicked() {
@@ -1924,13 +1923,13 @@ impl AssetManager {
             }
             ui.separator();
             if ui.button("View Details").clicked() {
-                self.selected = vec![entry.id];
+                self.set_selected(vec![entry.id]);
                 self.persist.details_open = true;
                 self.mark_dirty();
                 ui.close();
             }
             if !entry.usages.is_empty() && ui.button(format!("Select Usages ({})", entry.usages.len())).clicked() {
-                self.actions.push(Action::SelectInstances(entry.usages.clone()));
+                self.actions.push(Action::SelectInstances(entry.usages.as_ref().clone()));
                 ui.close();
             }
             if let Some(root) = self.persist.scope.folder_root() {
@@ -2315,7 +2314,7 @@ impl AssetManager {
                     self.ensure_places(u, true);
                 }
             }
-            Scope::Local => self.local.stamp = None,
+            Scope::Local => self.local.invalidate(),
             Scope::Experience => {
                 self.experience_rev = u64::MAX;
             }

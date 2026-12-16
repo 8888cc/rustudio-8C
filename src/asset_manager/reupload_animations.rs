@@ -11,8 +11,9 @@
 //!
 //! Works across Desktop, Web (`wasm32`), and Mobile UIs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use rustc_hash::FxHashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -28,7 +29,7 @@ use rustudio_core::doc::{self, Document};
 use rustudio_engine::theme;
 
 use crate::app::Editor;
-use super::AssetKind;
+use super::{contains_ascii_ci, id_contains_str, AssetKind};
 
 #[cfg(not(target_arch = "wasm32"))]
 const REUPLOAD_CONCURRENCY: usize = 3;
@@ -371,31 +372,8 @@ fn infer_script_key_name(source: &str, match_start: usize) -> Option<String> {
     }
 }
 
-/// Collects all refs inside `scope` (deduplicated, preserving tree order).
-fn collect_scope_refs(doc: &Document, scope: &ScanScope) -> Vec<Ref> {
-    let roots: Vec<Ref> = match scope {
-        ScanScope::WholePlace => vec![doc.dom.root_ref()],
-        ScanScope::Selection { roots, .. } => doc.top_level(roots),
-    };
-    let mut visited = HashSet::new();
-    let mut out = Vec::new();
-    let mut stack: Vec<Ref> = roots.into_iter().rev().collect();
-    while let Some(r) = stack.pop() {
-        if !visited.insert(r) {
-            continue;
-        }
-        let Some(inst) = doc.dom.get_by_ref(r) else {
-            continue;
-        };
-        out.push(r);
-        for &child in inst.children().iter().rev() {
-            stack.push(child);
-        }
-    }
-    out
-}
-
-/// Scans `doc` within `scope` for deduplicated animation asset IDs.
+/// Scans `doc` within `scope` for deduplicated animation asset IDs using a
+/// streaming DFS stack (no intermediate 500k-ref `Vec`/`HashSet` allocations).
 pub(crate) fn scan_animations(
     doc: &Document,
     scope: &ScanScope,
@@ -408,64 +386,97 @@ pub(crate) fn scan_animations(
         script_counts: HashMap<Ref, (String, usize)>,
     }
 
-    let mut map: BTreeMap<u64, Acc> = BTreeMap::new();
-    for r in collect_scope_refs(doc, scope) {
+    let mut stack: Vec<Ref> = match scope {
+        ScanScope::WholePlace => {
+            let root_ref = doc.dom.root_ref();
+            doc.dom
+                .get_by_ref(root_ref)
+                .map(|root| {
+                    root.children()
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|&c| {
+                            doc.dom.get_by_ref(c).is_some_and(|i| {
+                                !doc::UNSAVED_SERVICES.contains(&i.class.as_str())
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        ScanScope::Selection { roots, .. } => doc.top_level(roots).into_iter().rev().collect(),
+    };
+
+    let anim_id_key = ustr("AnimationId");
+    let source_key = ustr("Source");
+    let mut map: FxHashMap<u64, Acc> = FxHashMap::default();
+    let record_prop = |map: &mut FxHashMap<u64, Acc>, doc: &Document, inst: &rbx_dom_weak::Instance, r: Ref, prop: Ustr, val: &Variant| {
+        let raw_str = match val {
+            Variant::Content(c) => c.as_uri(),
+            Variant::ContentId(c) => Some(c.as_str()),
+            Variant::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let Some(raw) = raw_str else { return };
+        let Some(id) = parse_anim_prop_id(raw) else {
+            return;
+        };
+        let entry = map.entry(id).or_insert_with(|| Acc {
+            best_name: None,
+            fallback_name: None,
+            instance_refs: Vec::new(),
+            script_counts: HashMap::new(),
+        });
+        let trimmed = inst.name.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Animation") {
+            entry.best_name.get_or_insert_with(|| trimmed.to_string());
+        } else if !trimmed.is_empty() {
+            // If the Animation itself is just named "Animation", use parent's name if helpful.
+            let parent_name = doc
+                .dom
+                .get_by_ref(inst.parent())
+                .map(|p| p.name.trim())
+                .filter(|n| !n.is_empty() && !matches!(*n, "Workspace" | "ReplicatedStorage" | "ServerStorage" | "StarterPlayer" | "DataModel"));
+            if let Some(pn) = parent_name {
+                entry
+                    .fallback_name
+                    .get_or_insert_with(|| format!("{pn} · {trimmed}"));
+            } else {
+                entry.fallback_name.get_or_insert_with(|| trimmed.to_string());
+            }
+        }
+        entry.instance_refs.push(AnimPropRef {
+            inst: r,
+            prop,
+            original: raw.to_string(),
+        });
+    };
+
+    while let Some(r) = stack.pop() {
         let Some(inst) = doc.dom.get_by_ref(r) else {
             continue;
         };
+        for &child in inst.children().iter().rev() {
+            stack.push(child);
+        }
         let class = inst.class.as_str();
 
-        // 1. Animation instances and AnimationId properties.
-        for (prop, val) in &inst.properties {
-            let pname = prop.as_str();
-            let is_anim_prop = pname == "AnimationId" || (class == "Animation" && pname.ends_with("Id"));
-            if !is_anim_prop {
-                continue;
-            }
-            let raw_str = match val {
-                Variant::Content(c) => c.as_uri(),
-                Variant::ContentId(c) => Some(c.as_str()),
-                Variant::String(s) => Some(s.as_str()),
-                _ => None,
-            };
-            let Some(raw) = raw_str else { continue };
-            let Some(id) = parse_anim_prop_id(raw) else {
-                continue;
-            };
-            let entry = map.entry(id).or_insert_with(|| Acc {
-                best_name: None,
-                fallback_name: None,
-                instance_refs: Vec::new(),
-                script_counts: HashMap::new(),
-            });
-            let trimmed = inst.name.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Animation") {
-                entry.best_name.get_or_insert_with(|| trimmed.to_string());
-            } else if !trimmed.is_empty() {
-                // If the Animation itself is just named "Animation", use parent's name if helpful.
-                let parent_name = doc
-                    .dom
-                    .get_by_ref(inst.parent())
-                    .map(|p| p.name.trim())
-                    .filter(|n| !n.is_empty() && !matches!(*n, "Workspace" | "ReplicatedStorage" | "ServerStorage" | "StarterPlayer" | "DataModel"));
-                if let Some(pn) = parent_name {
-                    entry
-                        .fallback_name
-                        .get_or_insert_with(|| format!("{pn} · {trimmed}"));
-                } else {
-                    entry.fallback_name.get_or_insert_with(|| trimmed.to_string());
+        // 1. Animation instances and AnimationId properties (direct O(1) lookup for non-Animation).
+        if class == "Animation" {
+            for (prop, val) in &inst.properties {
+                let pname = prop.as_str();
+                if pname == "AnimationId" || pname.ends_with("Id") {
+                    record_prop(&mut map, doc, inst, r, *prop, val);
                 }
             }
-            entry.instance_refs.push(AnimPropRef {
-                inst: r,
-                prop: *prop,
-                original: raw.to_string(),
-            });
+        } else if let Some(val) = inst.properties.get(&anim_id_key) {
+            record_prop(&mut map, doc, inst, r, anim_id_key, val);
         }
 
         // 2. Optional Luau script source scan.
         if include_scripts && doc::is_a(class, "LuaSourceContainer") {
-            let Some(Variant::String(source)) = inst.properties.get(&ustr("Source")) else {
+            let Some(Variant::String(source)) = inst.properties.get(&source_key) else {
                 continue;
             };
             for (pos, _plen, id, _total) in find_script_asset_uris(source) {
@@ -2227,22 +2238,18 @@ fn draw_animations_tab(
     }
 
     let q = modal.query.trim().to_ascii_lowercase();
-    let mut shown = 0usize;
-    for cand in &mut modal.candidates {
-        if !q.is_empty()
-            && !cand.name.to_ascii_lowercase().contains(&q)
-            && !cand.id.to_string().contains(&q)
-        {
-            continue;
-        }
-        shown += 1;
-        let reused = known
-            .get(&(modal.stamp.account, modal.group_id, cand.id))
-            .copied();
-        draw_animation_card(ui, cand, reused, locked, touch_sized);
-        ui.add_space(6.0);
-    }
-    if shown == 0 {
+    let filtered: Vec<usize> = modal
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, cand)| {
+            q.is_empty()
+                || contains_ascii_ci(&cand.name, &q)
+                || id_contains_str(cand.id, &q)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if filtered.is_empty() {
         card_frame(ui, |ui| {
             ui.label(
                 RichText::new(format!("No animations match \"{}\".", modal.query.trim()))
@@ -2250,6 +2257,36 @@ fn draw_animations_tab(
                     .color(theme::text_dim()),
             );
         });
+        return;
+    }
+
+    // Virtualize candidate cards against the outer scroll viewport so thousands
+    // of script/place animations never pay per-frame widget layout off-screen.
+    let card_h = if touch_sized { 56.0 } else { 50.0 };
+    let gap = 6.0;
+    let stride = card_h + gap;
+    let list_top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let total = filtered.len();
+    let first = (((clip.min.y - list_top) / stride).floor().max(0.0) as usize).min(total);
+    let last = ((((clip.max.y - list_top) / stride).ceil().max(0.0) as usize) + 1)
+        .min(total)
+        .max(first);
+
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if first > 0 {
+        ui.add_space(first as f32 * stride);
+    }
+    for &idx in &filtered[first..last] {
+        let cand = &mut modal.candidates[idx];
+        let reused = known
+            .get(&(modal.stamp.account, modal.group_id, cand.id))
+            .copied();
+        draw_animation_card(ui, cand, reused, locked, touch_sized, card_h);
+        ui.add_space(gap);
+    }
+    if last < total {
+        ui.add_space((total - last) as f32 * stride);
     }
 }
 
@@ -2259,18 +2296,23 @@ fn draw_animation_card(
     reused: Option<u64>,
     locked: bool,
     touch_sized: bool,
+    card_h: f32,
 ) {
     let border = if cand.selected {
         Color32::from_rgba_unmultiplied(STUDIO_BLUE.r(), STUDIO_BLUE.g(), STUDIO_BLUE.b(), 110)
     } else {
         theme::divider()
     };
-    let resp = egui::Frame::NONE
-        .fill(theme::panel_dark())
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, if touch_sized { 10 } else { 8 }))
-        .show(ui, |ui| {
+    let (card_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h), Sense::hover());
+    let resp = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            egui::Frame::NONE
+                .fill(theme::panel_dark())
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, if touch_sized { 10 } else { 8 }))
+                .show(ui, |ui| {
+                    ui.set_min_height((card_h - if touch_sized { 20.0 } else { 16.0 }).max(24.0));
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 // Custom Studio checkbox.
@@ -2340,6 +2382,7 @@ fn draw_animation_card(
                     });
                 });
             });
+        });
         })
         .response;
 

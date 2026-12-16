@@ -1,14 +1,21 @@
 //! Local files and explicit ID fallbacks. Never feed them to the inventory,
 //! delivery or permission APIs. Only a confirmed selection enters the pool.
-use super::{natural_cmp, Action, AssetKind, AssetManager, Scope, SortBy, SortDir, ViewMode};
+use super::{
+    contains_ascii_ci, natural_cmp, Action, AssetKind, AssetManager, Scope, SortBy, SortDir,
+    ViewMode,
+};
 use crate::app::{Editor, Tab};
 use egui::{Color32, Rect, Vec2};
+use rbx_dom_weak::types::Variant;
 use rustudio_account::{cloud::UploadedAsset, CloudApi, Endpoints};
 use rustudio_core::{
-    doc::Document,
+    doc::{Document, Mark},
     local_assets::{self, Kind, LocalAsset, NativeMesh, PreparedMesh, Upload},
     mesh,
+    time::{Duration, Instant},
 };
+
+const LOCAL_RESCAN: Duration = Duration::from_secs(1);
 use rustudio_engine::theme;
 use std::{
     collections::{HashMap, HashSet},
@@ -36,6 +43,7 @@ pub(super) struct Stamp {
     document: u64,
     revision: u64,
     folder: Option<PathBuf>,
+    journal: u64,
 }
 
 impl Stamp {
@@ -44,16 +52,76 @@ impl Stamp {
             && self.revision == doc.place_revision
             && self.folder.as_deref() == doc.path.as_deref().and_then(|p| p.parent())
     }
+
+    fn same_doc_and_folder(&self, doc: &Document) -> bool {
+        self.document == doc.id
+            && self.folder.as_deref() == doc.path.as_deref().and_then(|p| p.parent())
+    }
+}
+
+fn local_marks_need_rescan(doc: &Document, since_journal: u64) -> bool {
+    let Some(marks) = doc.marks_since(since_journal) else {
+        return true;
+    };
+    for &mark in marks {
+        match mark {
+            Mark::Tree(_) => return true,
+            Mark::Prop(r, prop) => {
+                let pname = prop.as_str();
+                if matches!(pname, "Size" | "size" | "Source") {
+                    return true;
+                }
+                let val = doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&prop));
+                match val {
+                    None | Some(Variant::Content(_) | Variant::ContentId(_) | Variant::String(_)) => {
+                        return true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalScanDone {
+    gen: u64,
+    stamp: Stamp,
+    rows: Vec<LocalAsset>,
+    warnings: Vec<local_assets::PublishWarning>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalVisibleKey {
+    rows_gen: u64,
+    query: String,
+    filters: Vec<&'static str>,
+    sort_by: SortBy,
+    sort_dir: SortDir,
+}
+
+#[derive(Default)]
+struct LocalVisibleCache {
+    key: Option<LocalVisibleKey>,
+    indices: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(super) struct Local {
     pub(super) stamp: Option<Stamp>,
     pub(super) rows: Vec<LocalAsset>,
+    rows_gen: u64,
     pub(super) warnings: Vec<local_assets::PublishWarning>,
     pub(super) filters: Vec<&'static str>,
     pub(super) sort_by: SortBy,
     pub(super) sort_dir: SortDir,
+    visible_cache: LocalVisibleCache,
+    last_scanned: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_gen: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_rx: Option<Receiver<LocalScanDone>>,
     focused: Option<usize>,
     selected: HashSet<usize>,
     anchor: Option<usize>,
@@ -674,26 +742,171 @@ impl Local {
         self.selected.clear();
     }
 
-    pub(super) fn refresh(&mut self, doc: &Document, playing: bool) {
-        self.playing = playing;
-        if playing || self.stamp.as_ref().is_some_and(|s| s.matches(doc)) {
-            return;
-        }
-        let folder = doc.path.as_deref().and_then(|p| p.parent());
-        let snap = doc.save_snapshot_async();
-        self.rows = local_assets::scan_in(&snap, folder);
-        self.warnings = local_assets::publish_warnings(&snap);
-        self.stamp = Some(Stamp {
-            document: doc.id,
-            revision: doc.place_revision,
-            folder: folder.map(PathBuf::from),
-        });
+    fn apply_scan_results(
+        &mut self,
+        stamp: Stamp,
+        rows: Vec<LocalAsset>,
+        warnings: Vec<local_assets::PublishWarning>,
+    ) {
+        self.rows = rows;
+        self.rows_gen = self.rows_gen.wrapping_add(1);
+        self.warnings = warnings;
+        self.stamp = Some(stamp);
+        self.last_scanned = Some(Instant::now());
         self.selected.clear();
         self.focused = None;
         self.anchor = None;
         let keys: HashSet<_> = self.rows.iter().map(LocalAsset::key).collect();
         self.thumbnails.retain(|k, _| keys.contains(k.as_str()));
         self.errors.retain(|k, _| keys.contains(k.as_str()));
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.stamp = None;
+        self.last_scanned = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scan_rx = None;
+            self.scan_gen = self.scan_gen.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn is_scanning(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scan_rx.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(rx) = self.scan_rx.take() else {
+                return false;
+            };
+            match rx.try_recv() {
+                Ok(done) => {
+                    if done.gen == self.scan_gen {
+                        self.apply_scan_results(done.stamp, done.rows, done.warnings);
+                        return true;
+                    }
+                    false
+                }
+                Err(TryRecvError::Empty) => {
+                    self.scan_rx = Some(rx);
+                    false
+                }
+                Err(TryRecvError::Disconnected) => false,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn refresh(&mut self, doc: &Document, playing: bool) {
+        self.playing = playing;
+        if playing {
+            return;
+        }
+        if let Some(stamp) = self.stamp.as_mut() {
+            if stamp.matches(doc) {
+                return;
+            }
+            if stamp.same_doc_and_folder(doc) && !local_marks_need_rescan(doc, stamp.journal) {
+                stamp.revision = doc.place_revision;
+                stamp.journal = doc.journal_end();
+                return;
+            }
+        }
+        let folder = doc.path.as_deref().and_then(|p| p.parent());
+        let snap = doc.save_snapshot_async();
+        let rows = local_assets::scan_in(&snap, folder);
+        let warnings = local_assets::publish_warnings(&snap);
+        let stamp = Stamp {
+            document: doc.id,
+            revision: doc.place_revision,
+            folder: folder.map(PathBuf::from),
+            journal: doc.journal_end(),
+        };
+        self.apply_scan_results(stamp, rows, warnings);
+    }
+
+    /// Non-blocking refresh for UI frames: journal-filtered, debounced, and
+    /// offloaded to a background worker on native platforms.
+    pub(super) fn refresh_async(&mut self, doc: &Document, playing: bool, ctx: &egui::Context) {
+        self.playing = playing;
+        self.poll();
+        if playing {
+            return;
+        }
+        if let Some(stamp) = self.stamp.as_mut() {
+            if stamp.matches(doc) {
+                return;
+            }
+            if stamp.same_doc_and_folder(doc) && !local_marks_need_rescan(doc, stamp.journal) {
+                stamp.revision = doc.place_revision;
+                stamp.journal = doc.journal_end();
+                return;
+            }
+            if stamp.same_doc_and_folder(doc)
+                && self.last_scanned.is_some_and(|t| t.elapsed() < LOCAL_RESCAN)
+            {
+                return;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.scan_rx.is_some() {
+                return;
+            }
+            let folder = doc.path.as_deref().and_then(|p| p.parent()).map(PathBuf::from);
+            if self.stamp.as_ref().is_some_and(|s| !s.same_doc_and_folder(doc)) {
+                self.rows.clear();
+                self.warnings.clear();
+                self.rows_gen = self.rows_gen.wrapping_add(1);
+                self.selected.clear();
+                self.focused = None;
+                self.anchor = None;
+            }
+            let snap = doc.save_snapshot_async();
+            let stamp = Stamp {
+                document: doc.id,
+                revision: doc.place_revision,
+                folder: folder.clone(),
+                journal: doc.journal_end(),
+            };
+            self.scan_gen = self.scan_gen.wrapping_add(1);
+            let gen = self.scan_gen;
+            let (tx, rx) = channel();
+            self.scan_rx = Some(rx);
+            let repaint_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("local-asset-scan".into())
+                .spawn(move || {
+                    let rows = local_assets::scan_in(&snap, folder.as_deref());
+                    let warnings = local_assets::publish_warnings(&snap);
+                    drop(snap);
+                    let _ = tx.send(LocalScanDone {
+                        gen,
+                        stamp,
+                        rows,
+                        warnings,
+                    });
+                    repaint_ctx.request_repaint();
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            self.refresh(doc, playing);
+        }
     }
 
     pub(super) fn status(&self, count: usize, signed_in: bool) -> String {
@@ -741,6 +954,16 @@ impl Local {
     }
 
     fn visible(&mut self, query: &str) -> Vec<usize> {
+        let hit = self.visible_cache.key.as_ref().is_some_and(|k| {
+            k.rows_gen == self.rows_gen
+                && k.query == query
+                && k.filters == self.filters
+                && k.sort_by == self.sort_by
+                && k.sort_dir == self.sort_dir
+        });
+        if hit {
+            return self.visible_cache.indices.clone();
+        }
         let mut visible: Vec<_> = self
             .rows
             .iter()
@@ -748,9 +971,9 @@ impl Local {
             .filter(|(_, r)| {
                 (self.filters.is_empty() || self.filters.contains(&label(r)))
                     && (query.is_empty()
-                        || r.name.to_lowercase().contains(query)
-                        || label(r).to_lowercase().contains(query)
-                        || r.source.to_lowercase().contains(query))
+                        || contains_ascii_ci(&r.name, query)
+                        || contains_ascii_ci(label(r), query)
+                        || contains_ascii_ci(&r.source, query))
             })
             .map(|(i, _)| i)
             .collect();
@@ -773,6 +996,14 @@ impl Local {
                 ord
             }
         });
+        self.visible_cache.key = Some(LocalVisibleKey {
+            rows_gen: self.rows_gen,
+            query: query.to_string(),
+            filters: self.filters.clone(),
+            sort_by: self.sort_by,
+            sort_dir: self.sort_dir,
+        });
+        self.visible_cache.indices = visible.clone();
         visible
     }
 
@@ -1127,7 +1358,7 @@ impl Editor {
                 })
                 .collect();
             let count = local_assets::apply_resolved(&mut self.game.doc, &resolved);
-            manager.local.stamp = None;
+            manager.local.invalidate();
             let active_note = if active > 0 {
                 format!(" {active} active upload(s) may still finish on Roblox and will be remembered for reuse.")
             } else {
@@ -1161,7 +1392,7 @@ impl Editor {
                 resolved.iter().filter(|r| r.asset.current()).count(),
             );
             if failed > 0 || disconnected {
-                manager.local.stamp = None;
+                manager.local.invalidate();
             }
             self.info(format!("Updated {count} local references. {failed} assets remain unresolved. Review Asset Permissions before publishing."));
             return;
@@ -1371,10 +1602,17 @@ impl AssetManager {
             if ui.button("Select Usages").clicked() {
                 self.actions.push(Action::SelectInstances(row.usages.clone()));
             }
-            for &id in &row.usages {
+            const MAX_DETAIL_USAGES: usize = 20;
+            for &id in row.usages.iter().take(MAX_DETAIL_USAGES) {
                 if ui.link((dctx.instance_name)(id)).clicked() {
                     self.actions.push(Action::SelectInstances(vec![id]));
                 }
+            }
+            if row.usages.len() > MAX_DETAIL_USAGES {
+                ui.weak(format!(
+                    "… and {} more (click Select Usages to select all)",
+                    row.usages.len() - MAX_DETAIL_USAGES
+                ));
             }
         });
     }
@@ -1429,6 +1667,15 @@ impl AssetManager {
                     }
                 });
             ui.add_space(4.);
+        }
+        if local.rows.is_empty() && local.is_scanning() {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.3).max(16.));
+                ui.spinner();
+                ui.add_space(6.);
+                ui.weak("Scanning local assets…");
+            });
+            return;
         }
         if local.rows.is_empty() && rect.height() < 155. {
             ui.label("No local assets in this place.");
