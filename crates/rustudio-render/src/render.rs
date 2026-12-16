@@ -13,6 +13,7 @@ pub mod vf;
 mod static_cells;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use rustudio_core::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -5237,7 +5238,7 @@ impl ViewportPipelines {
     /// WebGL2 / single-context / wasm32 backends compile only pipelines that
     /// are actually drawn.
     fn warm_all(&self, device: &wgpu::Device) {
-        if cfg!(any(target_os = "android", target_os = "ios")) {
+        if cfg!(any(target_os = "android", target_os = "ios")) || crate::gpu_health::oom_seen() {
             return;
         }
         let _ = self.opaque(device);
@@ -5250,6 +5251,9 @@ impl ViewportPipelines {
         for t in 0..2 {
             let _ = self.depth_prepass(device, t);
         }
+        if crate::gpu_health::oom_seen() {
+            return;
+        }
         let _ = self.transparent(device);
         let _ = self.transparent_culled(device);
         let _ = self.glass(device);
@@ -5257,6 +5261,9 @@ impl ViewportPipelines {
         let _ = self.layered_glass(device, false);
         let _ = self.layered_glass(device, true);
         let _ = self.glass_resolve(device);
+        if crate::gpu_health::oom_seen() {
+            return;
+        }
         let _ = self.decal_depth(device);
         let _ = self.decal_depth_culled(device);
         for c in 0..2 {
@@ -5265,17 +5272,26 @@ impl ViewportPipelines {
             let _ = self.decal_low(device, c);
             let _ = self.linear_decal_color(device, c);
         }
+        if crate::gpu_health::oom_seen() {
+            return;
+        }
         let _ = self.water_pipeline(device);
         let _ = self.terrain(device);
         let _ = self.terrain_low(device);
         let _ = self.grass(device);
         let _ = self.grass_low(device);
+        if crate::gpu_health::oom_seen() {
+            return;
+        }
         let _ = self.ssao_down(device);
         let _ = self.ssao_main(device);
         let _ = self.ssao_blur_x(device);
         let _ = self.ssao_blur_y(device);
         let _ = self.ssao_apply(device);
         let _ = self.ssao_apply_msaa(device);
+        if crate::gpu_health::oom_seen() {
+            return;
+        }
         let _ = self.linear_opaque(device);
         let _ = self.linear_opaque_two_sided(device);
         let _ = self.linear_cutout(device);
@@ -5505,7 +5521,7 @@ pub struct Renderer {
     /// level 16, as a weak GPU's levels are) and the probe/ViewportFrame
     /// passes use `probe_samples` (4x when sampled MSAA is supported, 1x on
     /// OpenGL); a set is some thirty pipelines through the driver's compiler.
-    pipelines: [Option<ViewportPipelines>; 3],
+    pipelines: [Option<Arc<ViewportPipelines>>; 3],
     /// Lazily-built `@group(3)` pixel-probe variant of `pipelines` (zero cost when unused).
     probe_pipelines: [Option<ViewportPipelines>; 3],
     /// Pixel Path Inspector capture/readback state (`pixel_probe.rs`).
@@ -5518,7 +5534,7 @@ pub struct Renderer {
     /// draw with it: Automatic on a weak GPU, Low): the frame that first
     /// needs one takes it instead of compiling it itself (seconds on Mesa
     /// ANV the first time a build's shaders are seen).
-    pipelines_pending: [Option<std::sync::mpsc::Receiver<ViewportPipelines>>; 3],
+    pipelines_pending: [Option<std::sync::mpsc::Receiver<Arc<ViewportPipelines>>>; 3],
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -6860,13 +6876,14 @@ impl Renderer {
             && start != 1
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
         {
-            // Prebuild the startup sample count first, then the lower sample
-            // counts (1x for low-quality / unfocused client viewports, 2x for
-            // mid-quality viewports) serially on a single worker thread so
-            // switching sample counts during Play never stalls the UI thread
-            // with 500+ ms of synchronous shader compilation.
-            let mut plan: Vec<(u32, std::sync::mpsc::Sender<ViewportPipelines>)> = Vec::with_capacity(3);
-            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<ViewportPipelines>)> = Vec::with_capacity(3);
+            // Hand the base `Arc<ViewportPipelines>` sets to Main immediately
+            // after `ViewportPipelines::new` (fast shader-module + layout init)
+            // so frame 1 never blocks on 40+ lazy pipeline compiles, then
+            // asynchronously warm the lazy `OnceLock` pipelines after a brief
+            // grace period so egui's font atlas and initial viewport targets
+            // allocate cleanly without driver-lock or VRAM contention.
+            let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(3);
+            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(3);
             let mut sample_list = vec![start, 1];
             if start == SAMPLES && !r.reduced {
                 sample_list.push(2);
@@ -6892,12 +6909,13 @@ impl Renderer {
                 .name("rustudio-pipelines".into())
                 .stack_size(crate::SHADER_STACK_SIZE)
                 .spawn(move || {
+                    let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
                     for (idx, (samples, tx)) in plan.into_iter().enumerate() {
                         if idx > 0 && crate::gpu_health::oom_seen() {
                             break;
                         }
                         let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                        let made = ViewportPipelines::new(
+                        let made = Arc::new(ViewportPipelines::new(
                             &device,
                             &queue,
                             &g,
@@ -6911,11 +6929,19 @@ impl Renderer {
                             storage_lights,
                             full_mat,
                             None,
-                        );
-                        if !crate::gpu_health::oom_seen() {
-                            made.warm_all(&device);
+                        ));
+                        let _ = tx.send(Arc::clone(&made));
+                        to_warm.push(made);
+                    }
+                    // Let Main finish frame 1 (egui font atlas + viewport targets)
+                    // before warming unused lazy variants in the background.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    for made in to_warm {
+                        if crate::gpu_health::oom_seen() {
+                            break;
                         }
-                        let _ = tx.send(made);
+                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                        made.warm_all(&device);
                     }
                 });
             if spawned.is_ok() {
@@ -8896,7 +8922,7 @@ impl Renderer {
     }
 
     fn pipelines(&self, samples: u32) -> &ViewportPipelines {
-        self.pipelines[sample_slot(samples)].as_ref().expect("viewport pipelines made by ensure_pipelines")
+        self.pipelines[sample_slot(samples)].as_deref().expect("viewport pipelines made by ensure_pipelines")
     }
 
     /// The viewport's passes for `samples` a pixel, built on first use.
@@ -8924,10 +8950,10 @@ impl Renderer {
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
                 }
-                self.pipelines[slot] = Some(made);
+                self.pipelines[slot] = Some(Arc::new(made));
             }
         }
-        self.pipelines[slot].as_ref().expect("just made")
+        self.pipelines[slot].as_deref().expect("just made")
     }
 
     /// Lazily builds the `@group(3)` pixel-probe variant of `ViewportPipelines`
@@ -10719,7 +10745,7 @@ impl Renderer {
         // Upgrade water from flat fallback normals once background Studio assets
         // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
         if let (Some(vp), Some(tgt)) = (
-            self.pipelines[sample_slot(samples)].as_mut(),
+            self.pipelines[sample_slot(samples)].as_mut().and_then(Arc::get_mut),
             self.target.as_mut(),
         ) {
             if vp.water.try_reload_normals(device, queue) {
@@ -10846,7 +10872,7 @@ impl Renderer {
         }
 
         let target = self.target.as_ref()?;
-        let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
         let viewport = if probe_active {
             self.probe_pipelines[sample_slot(samples)]
                 .as_ref()
@@ -10855,7 +10881,7 @@ impl Renderer {
             normal_viewport
         };
         // (the probe's faces draw with the probe_samples set: below)
-        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
+        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_deref();
         let cloud_slot = sample_slot(samples);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport"),
