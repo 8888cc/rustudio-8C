@@ -8682,6 +8682,11 @@ impl Game {
         // next async physics job does not force `publish_local_peers` to join
         // it synchronously right after launch.
         if realtime {
+            // `before_async_physics` (e.g. `publish_local_peers`) expects the
+            // shown DataModel in front and leaves it there; pair with
+            // `server_front()` below so a no-op callback never double-swaps
+            // `self.doc` and `other_doc` when `showing == Side::Client`.
+            self.shown_front();
             before_async_physics(self, host);
             if self.play.is_none() {
                 return true;
