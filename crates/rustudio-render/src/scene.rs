@@ -4601,11 +4601,11 @@ mod tests {
         assert!(lo <= -11.0 && hi >= 6.0);
         assert_eq!(scene.bvh_rebuild_count(), 0, "world_y_bounds must not trigger BVH build");
 
-        // Adding a higher part expands hi_y in O(1) without touching BVH.
-        let p_high = make(&mut doc, 50.0);
+        // Adding a higher part (above Baseplate's bounding sphere top ~352) expands hi_y in O(1) without touching BVH.
+        let p_high = make(&mut doc, 500.0);
         scene.sync(&mut doc);
         let (lo2, hi2) = scene.world_y_bounds().expect("expanded bounds");
-        assert!(lo2 <= -11.0 && hi2 >= 51.0);
+        assert!(lo2 <= -11.0 && hi2 >= 501.0);
         assert_eq!(scene.bvh_rebuild_count(), 0);
 
         // Removing the highest part shrinks hi_y back down without touching BVH.
@@ -4613,7 +4613,7 @@ mod tests {
         doc.mark_tree(p_high);
         scene.sync(&mut doc);
         let (lo3, hi3) = scene.world_y_bounds().expect("shrunk bounds");
-        assert!(lo3 <= -11.0 && hi3 < 15.0, "expected hi3 < 15, got {hi3}");
+        assert!(lo3 <= -11.0 && hi3 < 400.0, "expected hi3 < 400, got {hi3}");
         assert_eq!(scene.bvh_rebuild_count(), 0);
         let _ = (p_low, p_mid);
     }
