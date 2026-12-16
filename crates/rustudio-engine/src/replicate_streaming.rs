@@ -1811,6 +1811,116 @@ impl Streaming {
         }));
     }
 
+    /// Incremental selection fast path for steady-state movement when no parts
+    /// exited `self.selected` and tree/mode/persistence topology did not change.
+    /// Avoids the two full-tree O(N) passes of `select()` by updating only the
+    /// newly entered parts, their ancestor chains, and any newly activated
+    /// model/container subtrees.
+    fn select_entering_only(&mut self, idx: &StreamingIndex) {
+        let improved = idx.model_streaming_behavior == 2;
+        let spatial = &idx.spatial;
+        self.departures.clear();
+        let mut chain: Vec<usize> = Vec::new();
+        let mut propagate: Vec<usize> = Vec::new();
+
+        // Keep priority up-to-date for still-pending arrivals whose distance moved.
+        for &i in &self.pending_arrivals {
+            if let Some(node) = idx.nodes.get(i) {
+                if node.part {
+                    if let Some(&dist) = self.selected.get(&node.id) {
+                        self.priority[i] = dist;
+                    }
+                }
+            }
+        }
+
+        for (&r, &dist) in &self.selected {
+            if self.selection_scratch.contains_key(&r) {
+                continue;
+            }
+            let Some(&leaf) = idx.indices.get(&r) else { continue };
+            chain.clear();
+            let mut cur = Some(leaf);
+            while let Some(u) = cur {
+                if dist < self.priority[u] {
+                    self.priority[u] = dist;
+                }
+                chain.push(u);
+                cur = idx.nodes[u].parent;
+            }
+            for &u in chain.iter().rev() {
+                let node = &idx.nodes[u];
+                if node.id.is_none() {
+                    continue;
+                }
+                let (parent, all) = node
+                    .parent
+                    .map_or((true, false), |p| (self.visible[p], self.whole[p]));
+                let atomic = matches!(node.mode, Some(1..=3));
+                let pers = self.select_persistent[u];
+                let own = node.id == self.character
+                    || (self.joined && node.mode == Some(2))
+                    || (node.mode == Some(3) && pers);
+                let hit = self.priority[u].is_finite();
+                let gated =
+                    node.part || (spatial[u] && (atomic || (improved && node.mode.is_some())));
+                let new_inc = parent && (all || !gated || hit || pers);
+                let new_whole = new_inc && (all || own || (atomic && (hit || pers)));
+                let was_inc = self.visible[u];
+                let was_whole = self.whole[u];
+                if new_inc && !was_inc {
+                    self.visible[u] = true;
+                    self.pending_arrivals.insert(u);
+                }
+                if new_whole && !was_whole {
+                    self.whole[u] = true;
+                }
+                if (new_inc && !was_inc) || (new_whole && !was_whole) {
+                    let mut ch = node.first_child;
+                    while let Some(k) = ch {
+                        propagate.push(k);
+                        ch = idx.nodes[k].next_sibling;
+                    }
+                }
+            }
+            while let Some(u) = propagate.pop() {
+                let node = &idx.nodes[u];
+                if node.id.is_none() {
+                    continue;
+                }
+                let (parent, all) = node
+                    .parent
+                    .map_or((true, false), |p| (self.visible[p], self.whole[p]));
+                let atomic = matches!(node.mode, Some(1..=3));
+                let pers = self.select_persistent[u];
+                let own = node.id == self.character
+                    || (self.joined && node.mode == Some(2))
+                    || (node.mode == Some(3) && pers);
+                let hit = self.priority[u].is_finite();
+                let gated =
+                    node.part || (spatial[u] && (atomic || (improved && node.mode.is_some())));
+                let new_inc = parent && (all || !gated || hit || pers);
+                let new_whole = new_inc && (all || own || (atomic && (hit || pers)));
+                let was_inc = self.visible[u];
+                let was_whole = self.whole[u];
+                if (new_inc && !was_inc) || (new_whole && !was_whole) {
+                    if new_inc && !was_inc {
+                        self.visible[u] = true;
+                        self.pending_arrivals.insert(u);
+                    }
+                    if new_whole && !was_whole {
+                        self.whole[u] = true;
+                    }
+                    let mut ch = node.first_child;
+                    while let Some(k) = ch {
+                        propagate.push(k);
+                        ch = idx.nodes[k].next_sibling;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn set_guest_pressure(&mut self, low: bool) {
         self.guest_low_memory = low;
         // A warning and its recovery can arrive in the same receive batch.
@@ -2051,19 +2161,27 @@ impl Streaming {
                 self.outside_until.remove(&r);
             }
         }
-        let dirty = rebuilt
-            || selection_changed
-            || changed_character
-            || joining
-            || entering
-            || next.len() != self.selected.len();
+        let structural_dirty = rebuilt || selection_changed || changed_character || joining;
+        let any_exited = self.selected.keys().any(|r| !next.contains_key(r));
+        let dirty = structural_dirty || entering || any_exited || next.len() != self.selected.len();
         self.selection_scratch = std::mem::replace(&mut self.selected, next);
         if dirty {
-            #[cfg(test)]
-            {
-                self.full_select_count += 1;
+            let can_incremental = !structural_dirty
+                && !any_exited
+                && previous.is_empty()
+                && self.visible.len() == idx.nodes.len()
+                && self.whole.len() == idx.nodes.len()
+                && self.priority.len() == idx.nodes.len()
+                && self.select_persistent.len() == idx.nodes.len();
+            if can_incremental {
+                self.select_entering_only(&idx);
+            } else {
+                #[cfg(test)]
+                {
+                    self.full_select_count += 1;
+                }
+                self.select(&idx, previous);
             }
-            self.select(&idx, previous);
         }
         let terrain = idx.terrain.clone();
         drop(idx);
@@ -2267,6 +2385,9 @@ impl Streaming {
                     self.pending_arrivals.insert(i);
                     added = true;
                 }
+            }
+            if idx.model_streaming_behavior == 2 {
+                self.selection_dirty = true;
             }
             if let Some(root) = atomic_root {
                 self.whole[root] = true;
@@ -3061,5 +3182,84 @@ mod tests {
             base_full,
             peer.full_select_count
         );
+    }
+
+    #[test]
+    fn incremental_select_entering_only_matches_full_select_across_modes() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let ws_props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        ws_props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+        ws_props.insert(ustr("StreamingTargetRadius"), Variant::Int32(256));
+        ws_props.insert(ustr("ModelStreamingBehavior"), Variant::Enum(Enum::from_u32(2)));
+        let part_at = |x: f32| {
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                Variant::CFrame(CFrame::new(
+                    Vector3::new(x, 0.0, 0.0),
+                    CFrame::identity().orientation,
+                )),
+            )
+        };
+        // Default loose part, Atomic model with distant sibling part, and Improved non-atomic model.
+        let near_part = doc.dom.insert(ws, part_at(0.0));
+        let atomic_model = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Model").with_property("ModelStreamingMode", Variant::Enum(Enum::from_u32(1))),
+        );
+        let atomic_near = doc.dom.insert(atomic_model, part_at(512.0));
+        let atomic_far = doc.dom.insert(atomic_model, part_at(2048.0));
+        let atomic_folder = doc.dom.insert(atomic_model, InstanceBuilder::new("Folder"));
+        let atomic_val = doc.dom.insert(atomic_folder, InstanceBuilder::new("StringValue"));
+
+        let improved_model = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Model").with_property("ModelStreamingMode", Variant::Enum(Enum::from_u32(0))),
+        );
+        let improved_part = doc.dom.insert(improved_model, part_at(512.0));
+        let improved_script_val = doc.dom.insert(improved_model, InstanceBuilder::new("IntValue"));
+
+        let shared = StreamingIndex::shared(&doc);
+        let mut peer = Streaming::with_index(Arc::clone(&shared), &doc);
+        peer.player = Ref::new();
+        peer.memory_check_at = f64::INFINITY;
+        let mapped: rustudio_core::RefMap = [(ws, ws)].into_iter().collect();
+
+        // Initial join + target phase at origin (only near_part visible).
+        peer.spawn_focus = Some(Vec3::ZERO);
+        peer.step(&doc, 1.0, Vec::new(), &mapped, None, None);
+        peer.step(&doc, 1.2, Vec::new(), &mapped, None, None);
+        assert!(peer.allowed(near_part));
+        assert!(!peer.allowed(atomic_model));
+        assert!(!peer.allowed(atomic_far));
+        assert!(!peer.allowed(improved_model));
+        let base_full = peer.full_select_count;
+
+        // Move to x=512 after INTERVAL: default StreamOutBehavior retains old parts so
+        // `select_entering_only` runs incrementally without incrementing `full_select_count`.
+        peer.spawn_focus = Some(Vec3::new(512.0, 0.0, 0.0));
+        peer.step(&doc, 1.5, Vec::new(), &mapped, None, None);
+        assert_eq!(
+            peer.full_select_count, base_full,
+            "entering-only movement sweep should take incremental path"
+        );
+
+        // Snapshot incremental state and compare against a fresh full `select()`.
+        let inc_visible = peer.visible.clone();
+        let inc_whole = peer.whole.clone();
+        assert!(peer.allowed(atomic_model));
+        assert!(peer.allowed(atomic_near));
+        assert!(peer.allowed(atomic_far), "atomic model must include distant sibling part");
+        assert!(peer.allowed(atomic_val), "atomic model must include nested non-part children");
+        assert!(peer.allowed(improved_model));
+        assert!(peer.allowed(improved_part));
+        assert!(peer.allowed(improved_script_val), "improved model must include non-part children");
+
+        {
+            let idx = shared.lock().unwrap();
+            peer.select(&idx, Vec::new());
+        }
+        assert_eq!(inc_visible, peer.visible, "incremental visible bitmap must match full select()");
+        assert_eq!(inc_whole, peer.whole, "incremental whole bitmap must match full select()");
     }
 }

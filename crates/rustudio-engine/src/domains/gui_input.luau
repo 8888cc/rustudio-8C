@@ -3809,7 +3809,33 @@ end
 -- rows flashed in their class defaults for one frame otherwise).
 function M.restyle(dt)
     if not tracking then start_tracking() end
-    if not G.is_client() then rule_state.catch_up() end
+    if not G.is_client() then
+        rule_state.catch_up()
+        if not styles_dirty
+            and next(tracked.StyleLink) == nil
+            and next(tracked.StyleQuery) == nil
+            and next(SQ.lastp) == nil
+            and next(styled) == nil
+            and next(pseudo_kids) == nil
+            and next(style_tweens) == nil
+        then
+            local _, style_rev = G.style_state()
+            if style_rev ~= last_style_rev then
+                local _, _, _, sr_all, sr_list = G.style_watch_changed()
+                if sr_all then
+                    rule_state.selectors_dirty = true
+                elseif sr_list then
+                    for _, r in sr_list do rule_state.selector_dirty[r] = true end
+                end
+                flush_sel_err()
+                G.style_props_discard()
+                last_style_rev = style_rev
+            else
+                flush_sel_err()
+            end
+            return
+        end
+    end
     -- (an edit frame's style signals go out after the pass too, its
     -- StyledPropertiesChanged before IsActive's: REE style_edit_points
     -- "both ... S,SG,Q"; runtime.rs edit_frame flushes them)

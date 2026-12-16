@@ -1033,6 +1033,9 @@ pub struct Gui {
     editable_gens: HashMap<String, u64>,
     /// Font file → egui family name, once added to egui.
     fonts: HashMap<String, String>,
+    /// Font files currently parsing GSUB ligatures on a background worker thread
+    /// so mid-Play font additions never stall the UI thread.
+    fonts_preparing: HashMap<String, std::sync::mpsc::Receiver<(Arc<Vec<u8>>, Option<HashMap<String, char>>)>>,
     /// Last `FONT_RESET_GEN` observed by `self.fonts` (cleared when `set_fonts` wipes dynamic families).
     fonts_reset_gen: u64,
     fonts_failed: HashSet<String>,
@@ -3497,6 +3500,61 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     leaked
 }
 
+/// Non-blocking fallback font lookup for realtime Play/UI frames: returns
+/// `Some` once the fallback font files are cached in memory, otherwise kicks
+/// off a one-shot background thread to read them off disk and returns `None`
+/// so `Gui::family` renders with the default face until ready instead of
+/// stalling the main thread on disk I/O. Deterministic / test / wasm builds
+/// load synchronously.
+fn fallback_fonts_ready() -> Option<&'static [&'static [u8]]> {
+    #[cfg(any(target_arch = "wasm32", test))]
+    {
+        return Some(fallback_fonts());
+    }
+    #[cfg(not(any(target_arch = "wasm32", test)))]
+    {
+        if rustudio_core::sim_clock::on() {
+            return Some(fallback_fonts());
+        }
+        static LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static READY: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+        let vfs_gen = rustudio_core::studio_vfs::generation();
+        let studio_ready = rustudio_core::default_scripts::studio_dir().is_some();
+        if let Ok(guard) = READY.lock() {
+            if let Some((g, sr, fonts)) = *guard {
+                if g == vfs_gen && sr == studio_ready {
+                    // Refresh fast if background CJK just landed (no disk I/O).
+                    if crate::fallback::loaded_cjk()
+                        .is_some_and(|cjk| !fonts.iter().any(|f| std::ptr::eq(*f, cjk)))
+                    {
+                        drop(guard);
+                        let updated = fallback_fonts();
+                        if let Ok(mut g2) = READY.lock() {
+                            *g2 = Some((vfs_gen, studio_ready, updated));
+                        }
+                        return Some(updated);
+                    }
+                    return Some(fonts);
+                }
+            }
+        }
+        if !LOADING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = std::thread::Builder::new()
+                .name("rustudio-fonts".into())
+                .spawn(move || {
+                    let g = rustudio_core::studio_vfs::generation();
+                    let sr = rustudio_core::default_scripts::studio_dir().is_some();
+                    let fonts = fallback_fonts();
+                    if let Ok(mut guard) = READY.lock() {
+                        *guard = Some((g, sr, fonts));
+                    }
+                    LOADING.store(false, std::sync::atomic::Ordering::Release);
+                });
+        }
+        None
+    }
+}
+
 /// Shared `FontData` for a fallback font with Roblox Studio's per-face
 /// line-height normalization enabled.
 pub(crate) fn fallback_font_data(bytes: &'static [u8]) -> egui::FontData {
@@ -3600,6 +3658,7 @@ impl Gui {
         let reset_gen = FONT_RESET_GEN.load(std::sync::atomic::Ordering::Acquire);
         if self.fonts_reset_gen != reset_gen {
             self.fonts.clear();
+            self.fonts_preparing.clear();
             self.fonts_reset_gen = reset_gen;
         }
         if let Some(name) = self.fonts.get(&path) {
@@ -3614,22 +3673,86 @@ impl Gui {
         if self.fonts_failed.contains(&path) {
             return FontFamily::Proportional;
         }
-        let bytes = match store.content(&path, None) {
-            Fetch::Ready(b) => b,
-            Fetch::Pending => {
-                self.no_cache = Some("font loading");
-                self.face_pending = true;
-                return FontFamily::Proportional;
-            }
-            Fetch::Unavailable(_) => {
-                // (the next lookup takes the nearest face that is here)
-                self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
-                self.fonts_failed.insert(path);
-                return FontFamily::Proportional;
-            }
+        let Some(fallbacks) = fallback_fonts_ready() else {
+            self.no_cache = Some("fallback fonts loading");
+            self.face_pending = true;
+            return FontFamily::Proportional;
         };
         let name = format!("rbx:{path}");
-        register_font_ligatures(&name, &bytes);
+        let (bytes, parsed_ligs) = {
+            let async_parse = !cfg!(any(target_arch = "wasm32", test)) && !rustudio_core::sim_clock::on();
+            if async_parse {
+                if let Some(rx) = self.fonts_preparing.get(&path) {
+                    match rx.try_recv() {
+                        Ok(done) => {
+                            self.fonts_preparing.remove(&path);
+                            done
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            self.no_cache = Some("font parsing");
+                            self.face_pending = true;
+                            return FontFamily::Proportional;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            self.fonts_preparing.remove(&path);
+                            return FontFamily::Proportional;
+                        }
+                    }
+                } else {
+                    let bytes = match store.content(&path, None) {
+                        Fetch::Ready(b) => b,
+                        Fetch::Pending => {
+                            self.no_cache = Some("font loading");
+                            self.face_pending = true;
+                            return FontFamily::Proportional;
+                        }
+                        Fetch::Unavailable(_) => {
+                            // (the next lookup takes the nearest face that is here)
+                            self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
+                            self.fonts_failed.insert(path);
+                            return FontFamily::Proportional;
+                        }
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let spawn_bytes = bytes.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("rustudio-font-prep".into())
+                        .spawn(move || {
+                            let ligs = parse_ttf_ligatures(&spawn_bytes);
+                            let _ = tx.send((spawn_bytes, ligs));
+                        });
+                    if spawned.is_ok() {
+                        self.fonts_preparing.insert(path, rx);
+                        self.no_cache = Some("font parsing");
+                        self.face_pending = true;
+                        return FontFamily::Proportional;
+                    }
+                    let ligs = parse_ttf_ligatures(&bytes);
+                    (bytes, ligs)
+                }
+            } else {
+                let bytes = match store.content(&path, None) {
+                    Fetch::Ready(b) => b,
+                    Fetch::Pending => {
+                        self.no_cache = Some("font loading");
+                        self.face_pending = true;
+                        return FontFamily::Proportional;
+                    }
+                    Fetch::Unavailable(_) => {
+                        // (the next lookup takes the nearest face that is here)
+                        self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
+                        self.fonts_failed.insert(path);
+                        return FontFamily::Proportional;
+                    }
+                };
+                let ligs = parse_ttf_ligatures(&bytes);
+                (bytes, ligs)
+            }
+        };
+        if let Some(ligs) = parsed_ligs {
+            let mut guard = FONT_LIGATURES.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_or_insert_with(HashMap::new).insert(name.clone(), ligs);
+        }
         register_face_bytes(&name, &bytes);
         let family = FontFamily::Name(name.clone().into());
         ctx.add_font(egui::epaint::text::FontInsert::new(
@@ -3644,7 +3767,7 @@ impl Gui {
         // come from the shared fallback fonts after it, as Roblox's text falls
         // back. Sharing the fallback FontFace keys across families avoids
         // re-parsing large fonts (e.g. 16 MB NotoSansCJKjp, 1.3 MB Twemoji) per family.
-        for (i, bytes) in fallback_fonts().iter().enumerate() {
+        for (i, bytes) in fallbacks.iter().enumerate() {
             ctx.add_font(egui::epaint::text::FontInsert::new(
                 &format!("rbx:fallback{i}"),
                 fallback_font_data(bytes),

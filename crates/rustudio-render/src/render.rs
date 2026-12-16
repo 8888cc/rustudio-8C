@@ -5254,6 +5254,8 @@ impl ViewportPipelines {
         let _ = self.transparent_culled(device);
         let _ = self.glass(device);
         let _ = self.glass_culled(device);
+        let _ = self.layered_glass(device, false);
+        let _ = self.layered_glass(device, true);
         let _ = self.glass_resolve(device);
         let _ = self.decal_depth(device);
         let _ = self.decal_depth_culled(device);
@@ -6846,9 +6848,6 @@ impl Renderer {
             cull_scratch: CullScratch::default(),
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
-        let one_sample_likely = rustudio_core::rustudio_settings::weak_gpu()
-            || rustudio_core::rustudio_settings::performance_value("quality") == "automatic"
-            || rustudio_core::rustudio_settings::performance_value("detail") == "low";
         // On a backend that already starts at one sample (OpenGL) the prebuilt
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
@@ -6856,41 +6855,72 @@ impl Renderer {
         let start = startup_samples(&r.caps);
         if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
             && !crate::gpu_caps::single_context_backend(device)
+            && !r.tight
+            && !crate::gpu_health::oom_seen()
             && start != 1
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
         {
-            // The set the first frame draws with, made while the window,
-            // the place and the first frame's draw lists are (0.7 s with
-            // a primed pipeline cache, seconds without, that frame waited
-            // for: measured); and the one-sample set for a session that
-            // will draw with it (Automatic on a weak GPU, Low).
-            let sets: &[u32] = if one_sample_likely { &[start, 1] } else { &[start] };
-            for &samples in sets {
-                let (device, queue) = (device.clone(), queue.clone());
-                let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
-                    r.globals_layout.clone(),
-                    r.tex_layout.clone(),
-                    r.glass_layout.clone(),
-                    r.terrain_layout.clone(),
-                    r.reduced,
-                    r.tight,
-                    r.caps.depth_bias_clamp(),
-                    r.caps.storage_buffers(),
-                    full_mat_params(&r.caps),
-                );
+            // Prebuild the startup sample count first, then the lower sample
+            // counts (1x for low-quality / unfocused client viewports, 2x for
+            // mid-quality viewports) serially on a single worker thread so
+            // switching sample counts during Play never stalls the UI thread
+            // with 500+ ms of synchronous shader compilation.
+            let mut plan: Vec<(u32, std::sync::mpsc::Sender<ViewportPipelines>)> = Vec::with_capacity(3);
+            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<ViewportPipelines>)> = Vec::with_capacity(3);
+            let mut sample_list = vec![start, 1];
+            if start == SAMPLES && !r.reduced {
+                sample_list.push(2);
+            }
+            for samples in sample_list {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let spawned = std::thread::Builder::new()
-                    .name("rustudio-pipelines".into())
-                    .stack_size(crate::SHADER_STACK_SIZE)
-                    .spawn(move || {
-                    let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                    let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                    let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
-                    made.warm_all(&device);
-                    let _ = tx.send(made);
+                plan.push((samples, tx));
+                receivers.push((sample_slot(samples), rx));
+            }
+            let (device, queue) = (device.clone(), queue.clone());
+            let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
+                r.globals_layout.clone(),
+                r.tex_layout.clone(),
+                r.glass_layout.clone(),
+                r.terrain_layout.clone(),
+                r.reduced,
+                r.tight,
+                r.caps.depth_bias_clamp(),
+                r.caps.storage_buffers(),
+                full_mat_params(&r.caps),
+            );
+            let spawned = std::thread::Builder::new()
+                .name("rustudio-pipelines".into())
+                .stack_size(crate::SHADER_STACK_SIZE)
+                .spawn(move || {
+                    for (idx, (samples, tx)) in plan.into_iter().enumerate() {
+                        if idx > 0 && crate::gpu_health::oom_seen() {
+                            break;
+                        }
+                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                        let made = ViewportPipelines::new(
+                            &device,
+                            &queue,
+                            &g,
+                            &t,
+                            &gl,
+                            &tr,
+                            samples,
+                            reduced,
+                            tight,
+                            clamp,
+                            storage_lights,
+                            full_mat,
+                            None,
+                        );
+                        if !crate::gpu_health::oom_seen() {
+                            made.warm_all(&device);
+                        }
+                        let _ = tx.send(made);
+                    }
                 });
-                if spawned.is_ok() {
-                    r.pipelines_pending[sample_slot(samples)] = Some(rx);
+            if spawned.is_ok() {
+                for (slot, rx) in receivers {
+                    r.pipelines_pending[slot] = Some(rx);
                 }
             }
         }
@@ -12566,6 +12596,7 @@ impl Renderer {
         // SSAO runs on opaque geometry ONLY (before water, glass, transparents,
         // waterfalls, beams, and particles) so behind-surface opaque depth never
         // bleeds dark AO onto foreground transparents.
+        let r_ssao_scope = rustudio_core::bench::scope("r_ssao_encode");
         if run_ao {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -12643,7 +12674,9 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
+        drop(r_ssao_scope);
         if split {
+            let r_split_scope = rustudio_core::bench::scope("r_water_glass_encode");
             // A separate immutable snapshot prevents sampling an active depth attachment.
             if resolve_glass && !(same_depth && target.depth_history.glass) {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -12765,7 +12798,9 @@ impl Renderer {
                     attachment.texture().size(),
                 );
             }
+            drop(r_split_scope);
             {
+                let _r_st_scope = rustudio_core::bench::scope("r_see_through_encode");
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 if let Some(bg) = probe_bg.as_ref() {
@@ -12816,6 +12851,7 @@ impl Renderer {
         // GPU starts drawing sun shadows, opaque geometry, and SSAO in parallel
         // with the main thread's GUI/FX/post preparation (~1.0–1.5 ms earlier
         // GPU finish at 144 Hz). Mobile/GL/inline keep coalesced `finish`.
+        let _r_sub_scope = rustudio_core::bench::scope("r_scene_submit");
         let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
         crate::gpu_timing::end_scene_encoder(&mut encoder);
         static HOLD_SUBMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -831,13 +831,18 @@ impl Editor {
         if !playing {
             self.file_sync_write_back();
         }
-        // Only what the project maps (a project folder also holds tools,
-        // builds, captures… that change all the time).
-        let changed = self.file_sync.att.as_mut().and_then(|a| a.st.poll_disk()).and_then(|mut c| {
-            let a = self.file_sync.att.as_ref()?;
-            c.retain(|p| a.st.writable(p));
-            (!c.is_empty()).then_some(c)
-        });
+        // Pause filesystem polling while Play is active: OS watcher events stay
+        // buffered in `a.st.events` and are drained as soon as Play stops,
+        // avoiding per-frame disk I/O on the UI thread during Play.
+        let changed = if playing {
+            None
+        } else {
+            self.file_sync.att.as_mut().and_then(|a| a.st.poll_disk()).and_then(|mut c| {
+                let a = self.file_sync.att.as_ref()?;
+                c.retain(|p| a.st.writable(p));
+                (!c.is_empty()).then_some(c)
+            })
+        };
         if let Some(changed) = changed {
             let a = self.file_sync.att.as_ref().unwrap();
             let scope = if changed.contains(&a.st.file) { Scope::All } else { Scope::Paths(changed.clone()) };

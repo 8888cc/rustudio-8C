@@ -1067,6 +1067,9 @@ pub struct Scene {
     scratch_moved: rustc_hash::FxHashSet<Ref>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
+    /// Newly arriving parts whose draw extraction was deferred to stay within
+    /// the per-frame `ss_part_draw` budget; drained on the next `sync`.
+    deferred_full: Vec<Ref>,
     /// Last `Document::visual_pose_revision` synced into `parts` / `changes`.
     visual_pose_rev: u64,
 }
@@ -1211,7 +1214,7 @@ impl Scene {
         };
         match marks {
             doc::Marks::All => self.rebuild(doc),
-            doc::Marks::Some(m) if m.is_empty() => {}
+            doc::Marks::Some(m) if m.is_empty() && self.deferred_full.is_empty() => {}
             doc::Marks::Some(m) => self.apply(doc, &m),
         }
         if self.visual_pose_rev != doc.visual_pose_revision {
@@ -1322,6 +1325,11 @@ impl Scene {
         std::mem::take(&mut self.changes)
     }
 
+    /// True when a streaming burst deferred new part builds to the next frame.
+    pub fn has_deferred_sync(&self) -> bool {
+        !self.deferred_full.is_empty()
+    }
+
     fn invalidate_bvh(&mut self) {
         self.bvh.get_mut().mark_dirty();
     }
@@ -1333,10 +1341,15 @@ impl Scene {
 
     fn ensure_bvh(&self) {
         let mut bvh = self.bvh.borrow_mut();
+        if bvh.built && bvh.part_bounds.len() < self.parts.len() {
+            for idx in bvh.part_bounds.len()..self.parts.len() {
+                bvh.mark_pushed(idx, &self.parts[idx]);
+            }
+        }
         let full_rebuild = !bvh.built
             || bvh.part_bounds.len() != self.parts.len()
-            || bvh.dynamic.len() > (self.parts.len() / 4).max(2048)
-            || bvh.removed_since_build > (self.parts.len() / 4).max(1024);
+            || bvh.dynamic.len() > (self.parts.len() / 2).max(8192)
+            || bvh.removed_since_build > (self.parts.len() / 2).max(4096);
         if full_rebuild {
             let _scope = rustudio_core::bench::scope("scene_bvh_rebuild");
             bvh.rebuild(&self.parts);
@@ -1690,6 +1703,7 @@ impl Scene {
         self.parts.clear();
         self.index.clear();
         self.bounds.clear();
+        self.deferred_full.clear();
         self.y_bounds_valid.set(false);
         self.invalidate_bvh();
         self.owners.clear();
@@ -2053,6 +2067,7 @@ impl Scene {
                 }
             }
         }
+        self.deferred_full.clear();
         self.glass_generation = self.glass_generation.wrapping_add(1);
         self.invalidate_bvh();
         let removed_any = surviving.len() < old_part_count;
@@ -2447,6 +2462,10 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
             }
         }
+        let mut deferred = std::mem::take(&mut self.deferred_full);
+        if !deferred.is_empty() {
+            full.extend(deferred.drain(..));
+        }
         let _draws_scope = rustudio_core::bench::scope("ss_part_draw");
         rustudio_core::bench::add("ss_full_count", 0.0, full.len() as u64);
         for (name, n) in ["count: ss_reread_own", "count: ss_reread_dep", "count: ss_reread_tree", "count: ss_reread_rig"].into_iter().zip(why) {
@@ -2457,7 +2476,29 @@ fn affects_parent_draw(class: &str) -> bool {
         let ms_cache = (!full.is_empty() || !restyled.is_empty()).then(|| MaterialServiceCache::build(doc));
         let mut parent_membership: Option<rustc_hash::FxHashMap<Ref, Option<Option<Ref>>>> =
             (full.len() >= 16).then(Default::default);
+        // Time-budget huge realtime bursts of newly arriving parts so a single
+        // streaming wave cannot push Main past a VSync deadline. Existing part
+        // updates/removals and deterministic fixed-dt runs never defer.
+        let budget_active = !rustudio_core::sim_clock::on() && full.len() > 256;
+        let draw_t0 = budget_active.then(rustudio_core::time::Instant::now);
+        let mut budget_hit = false;
+        let mut built_new = 0usize;
         for r in full.iter().copied() {
+            if budget_active && !self.index.contains_key(&r) {
+                if budget_hit {
+                    deferred.push(r);
+                    continue;
+                }
+                if built_new >= 128
+                    && (built_new & 31) == 0
+                    && draw_t0.is_some_and(|t| t.elapsed() >= std::time::Duration::from_micros(2500))
+                {
+                    budget_hit = true;
+                    deferred.push(r);
+                    continue;
+                }
+            }
+            let was_present = self.index.contains_key(&r);
             let inst = doc.dom.get_by_ref(r);
             let layer = inst
                 .filter(|i| self.is_part_class(i.class))
@@ -2481,6 +2522,9 @@ fn affects_parent_draw(class: &str) -> bool {
                 Some(p) => {
                     self.insert(p);
                     self.changes.changed.push(r);
+                    if !was_present {
+                        built_new += 1;
+                    }
                 }
                 None => {
                     if self.remove(r) {
@@ -2489,6 +2533,7 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
             }
         }
+        self.deferred_full = deferred;
         for r in restyled.iter().copied() {
             if full.contains(&r) {
                 continue;
@@ -4604,6 +4649,77 @@ mod tests {
         scene.sync(&mut doc);
         verify(&scene, "after_repush", 400);
         assert_eq!(scene.bvh_rebuild_count(), 1);
+    }
+
+    #[test]
+    fn bvh_incremental_growth_avoids_full_rebuild_and_matches_brute_force() {
+        use rbx_dom_weak::types::Vector3;
+        use rustudio_core::math::Ray;
+        let mut doc = Document::empty();
+        let ws = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let make_cf = |p: Vec3| Variant::CFrame(Xform { pos: p, rot: glam::Mat3::IDENTITY }.to_cframe());
+        let mut refs = Vec::new();
+        for i in 0..300 {
+            let p = Vec3::new((i % 20) as f32 * 5.0, 2.0, (i / 20) as f32 * 5.0);
+            refs.push(doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(3.0, 3.0, 3.0))
+                    .with_property("CFrame", make_cf(p)),
+            ));
+        }
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let mut initial_hits = 0usize;
+        scene.query_aabb(Vec3::new(-10.0, -5.0, -10.0), Vec3::new(200.0, 10.0, 200.0), |_, _| {
+            initial_hits += 1;
+            true
+        });
+        assert_eq!(initial_hits, 300);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+
+        // Stream in 2,500 new parts (past the old 2,048 dynamic cap) and verify
+        // incremental BVH growth avoids a full rebuild while queries stay exact.
+        for i in 300..2800 {
+            let p = Vec3::new((i % 50) as f32 * 5.0, 2.0, (i / 50) as f32 * 5.0);
+            refs.push(doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(3.0, 3.0, 3.0))
+                    .with_property("CFrame", make_cf(p)),
+            ));
+        }
+        scene.sync(&mut doc);
+        while scene.has_deferred_sync() {
+            scene.sync(&mut doc);
+        }
+        let mut all_hits = 0usize;
+        scene.query_aabb(Vec3::new(-10.0, -5.0, -10.0), Vec3::new(300.0, 10.0, 300.0), |_, _| {
+            all_hits += 1;
+            true
+        });
+        assert_eq!(all_hits, 2800);
+        assert_eq!(
+            scene.bvh_rebuild_count(),
+            1,
+            "streaming 2,500 new parts must use incremental dynamic BVH without full rebuild"
+        );
+        // Ray hit against a newly appended part.
+        let target = doc::xform_of(&doc, refs[2799]).unwrap().pos;
+        let origin = target + Vec3::new(0.0, 20.0, 0.0);
+        let dir = Vec3::new(0.0, -1.0, 0.0);
+        let ray = Ray { origin, dir };
+        let mut best: Option<(f32, Ref)> = None;
+        scene.raycast_candidates(origin, dir, 50.0, |_, sp, cur_max| {
+            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                if t >= 0.0 && t <= cur_max && best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, sp.r));
+                    return t;
+                }
+            }
+            cur_max
+        });
+        assert_eq!(best.map(|(_, r)| r), Some(refs[2799]));
     }
 
     #[test]
