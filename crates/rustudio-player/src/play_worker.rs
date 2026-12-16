@@ -923,8 +923,13 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert!(game.has_play_worker());
         assert!(game.play_thread.as_ref().is_some_and(|t| t.parallel_clients));
 
-        // Do NOT call threaded_step: Main is completely idle / stalled for 450 ms.
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        // Do not count script installation as part of the idle window.
+        // Even the initial join must complete without Main polling.
+        let deadline = rustudio_core::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !game.parallel_client_joined() {
+            assert!(rustudio_core::time::Instant::now() < deadline, "client failed to join without Main");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let parse_count = |res: Option<String>, tag: &str| -> u64 {
             res.and_then(|s| {
@@ -935,6 +940,11 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
             })
             .unwrap_or(0)
         };
+        // Count only new events during the 450 ms without Main polls.
+        let game_id = rustudio_engine::runtime::security::GAME;
+        assert_eq!(game.threaded_luau(Side::Server, "_G.server_ticks = 0", game_id), None);
+        assert_eq!(game.threaded_luau_client(0, "_G.client_beats = 0", game_id), None);
+        std::thread::sleep(std::time::Duration::from_millis(450));
         let server_ticks = parse_count(
             game.threaded_luau(
                 Side::Server,
@@ -3383,6 +3393,7 @@ impl ThreadedPlay {
                             })
                         } else {
                             lc.send(ClientCmd::SetMode {
+                                frame_no: main.frame_no,
                                 needs_snapshot: true,
                                 is_focused: false,
                                 full_quality,
@@ -3453,6 +3464,7 @@ impl ThreadedPlay {
                         lc.send(ClientCmd::Edits(edits));
                     }
                     lc.send(ClientCmd::SetMode {
+                        frame_no: main.frame_no,
                         needs_snapshot: false,
                         is_focused: false,
                         full_quality: false,

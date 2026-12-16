@@ -90,6 +90,21 @@ impl LocalWake {
     pub(crate) fn clear(&self) {
         self.pending.store(false, Ordering::Release);
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Arc<Self> {
+        Self::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_for_test(&self) {
+        self.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending_for_test(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) enum PeerLink {
@@ -405,6 +420,79 @@ impl Peer {
     }
 }
 
+/// Smooth sub-tick pose interpolation state for one replicated unanchored root
+/// (local/remote character root or dynamic server body) between 60 Hz host
+/// updates, so >60 Hz displays render smooth motion and camera tracking.
+#[derive(Clone, Copy)]
+struct PoseInterpEntry {
+    prev: Xform,
+    curr: Xform,
+    last_written: Xform,
+    received_at: Instant,
+    interval_s: f32,
+    settled: bool,
+}
+
+impl PoseInterpEntry {
+    /// Squared displacement threshold (studs^2) above which a single-tick move
+    /// is treated as a teleport/respawn and snapped immediately.
+    const TELEPORT_DIST_SQ: f32 = 144.0;
+    /// Idle gap (s) after which the next move snaps immediately instead of
+    /// interpolating across a stale previous pose.
+    const STALE_GAP_S: f32 = 0.12;
+    /// Idle retention window (s) before a settled entry is evicted.
+    const EVICT_IDLE_S: f32 = 0.25;
+
+    fn sample_at(&self, now: Instant) -> (Xform, f32) {
+        if self.settled || self.interval_s <= 1e-6 {
+            return (self.curr, 1.0);
+        }
+        let alpha = (now.duration_since(self.received_at).as_secs_f32() / self.interval_s).clamp(0.0, 1.0);
+        let pos = self.prev.pos.lerp(self.curr.pos, alpha);
+        let q0 = glam::Quat::from_mat3(&self.prev.rot);
+        let q1 = glam::Quat::from_mat3(&self.curr.rot);
+        let rot = glam::Mat3::from_quat(q0.slerp(q1, alpha));
+        (Xform { pos, rot }, alpha)
+    }
+
+    fn push_host_pose(prev_entry: Option<&Self>, fallback_prev: Xform, new_curr: Xform, now: Instant) -> Self {
+        let Some(prev) = prev_entry else {
+            return Self {
+                prev: new_curr,
+                curr: new_curr,
+                last_written: new_curr,
+                received_at: now,
+                interval_s: 1.0 / 60.0,
+                settled: true,
+            };
+        };
+        let elapsed = now.duration_since(prev.received_at).as_secs_f32();
+        let (displayed_now, _) = prev.sample_at(now);
+        let start = if prev.settled { fallback_prev } else { displayed_now };
+        if elapsed > Self::STALE_GAP_S
+            || (new_curr.pos - start.pos).length_squared() > Self::TELEPORT_DIST_SQ
+        {
+            return Self {
+                prev: new_curr,
+                curr: new_curr,
+                last_written: new_curr,
+                received_at: now,
+                interval_s: 1.0 / 60.0,
+                settled: true,
+            };
+        }
+        let interval_s = (prev.interval_s * 0.7 + elapsed * 0.3).clamp(1.0 / 120.0, 1.0 / 20.0);
+        Self {
+            prev: start,
+            curr: new_curr,
+            last_written: new_curr,
+            received_at: now,
+            interval_s,
+            settled: false,
+        }
+    }
+}
+
 pub(crate) struct Guest {
     simulation: simulation::Guest,
     link: GuestLink,
@@ -453,6 +541,13 @@ pub(crate) struct Guest {
     latest_server_input_depth: Option<u8>,
     /// Whether this guest has synced its `FixedSim` clock to the host.
     clock_synced: bool,
+    /// Sub-tick interpolation state for replicated moving unanchored roots.
+    pose_interp: rustc_hash::FxHashMap<Ref, PoseInterpEntry>,
+    /// 60 Hz accumulator for pacing client-side `ClientSim` / `ClientLinkSync`
+    /// when `LocalClientWorker` runs at >60 Hz display refresh rates.
+    sim_phys_accum: f32,
+    /// Ensures the first post-join tick always runs client physics & link sync.
+    sim_phys_started: bool,
 }
 
 impl Guest {
@@ -493,6 +588,9 @@ impl Guest {
             latest_server_frame: None,
             latest_server_input_depth: None,
             clock_synced: false,
+            pose_interp: Default::default(),
+            sim_phys_accum: 0.0,
+            sim_phys_started: false,
         }
     }
 
@@ -1483,6 +1581,8 @@ impl Guest {
     ) -> Result<(), String> {
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
+        let game_realtime_interp = game.fixed_dt.is_none()
+            && !game.play.as_ref().is_some_and(|s| s.authority.server);
         let mut sound_events: Vec<(Ref, rustudio_engine::runtime::ext::SoundCmd)> = Vec::new();
         let mut sound_candidates: Vec<Ref> = delta.sound_candidates;
         for op in &delta.ops {
@@ -1530,9 +1630,52 @@ impl Guest {
             if !delta.parked.is_empty() {
                 map.guest_park(rt, &delta.park_roots, &delta.parked);
             }
+            // Solver motion (`Moved`) is smoothed between host ticks; an
+            // authored CFrame write is a teleport and lands exactly.
+            let mut interp_prevs: Vec<(Ref, Xform)> = Vec::new();
+            if game_realtime_interp && !joining {
+                if let Some(w) = rt.world_mut() {
+                    let cd = w.d();
+                    for op in &delta.ops {
+                        match op {
+                            RepOp::Moved(sr) => {
+                                let Some(&cr) = map.s2c.get(sr) else { continue };
+                                if Self::is_interpolatable_root(cd, cr) {
+                                    if let Some(xf) = rustudio_render::scene::xform_of(cd, cr) {
+                                        interp_prevs.push((cr, xf));
+                                    }
+                                }
+                            }
+                            RepOp::Prop(sr, key) if key.as_str() == "CFrame" => {
+                                if let Some(cr) = map.s2c.get(sr) {
+                                    self.pose_interp.remove(cr);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
                 rt.settle_tool_arrivals();
+            }
+            if !interp_prevs.is_empty() {
+                let now = Instant::now();
+                if let Some(w) = rt.world_mut() {
+                    let cd = w.d();
+                    for (cr, prev_xf) in interp_prevs {
+                        if let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) {
+                            let entry = PoseInterpEntry::push_host_pose(
+                                self.pose_interp.get(&cr),
+                                prev_xf,
+                                new_curr,
+                                now,
+                            );
+                            self.pose_interp.insert(cr, entry);
+                        }
+                    }
+                }
             }
             for event in delta.departures {
                 map.guest_departure(rt, mirror.unwrap(), event);
@@ -1821,6 +1964,12 @@ impl Guest {
         if game.play.is_none() {
             return Ok(false);
         }
+        // Smoothly interpolate 60 Hz replicated character & dynamic root poses
+        // on real-time high-refresh display ticks before shift-lock yaw,
+        // ClientJoints, CameraModule, and RenderStepped read them.
+        if game.fixed_dt.is_none() && !game.play.as_ref().is_some_and(|s| s.authority.server) {
+            self.apply_pose_interpolation(game, Instant::now());
+        }
         // Preserve the local shift-lock / first-person yaw across incoming
         // host movement updates (which carry the newest position but an older
         // yaw) before client scripts and CameraModule run this frame.
@@ -1907,11 +2056,25 @@ impl Guest {
             server_out: Default::default(),
             sim_frames,
         };
+        const CLIENT_PHYS_STEP: f32 = 1.0 / 60.0;
+        let run_client_phys = if game.fixed_dt.is_some() || !self.sim_phys_started {
+            self.sim_phys_started = true;
+            self.sim_phys_accum = 0.0;
+            Some(dt)
+        } else {
+            self.sim_phys_accum = (self.sim_phys_accum + dt).min(rustudio_core::mech::MAX_FRAME_DT);
+            if self.sim_phys_accum >= CLIENT_PHYS_STEP {
+                Some(std::mem::replace(&mut self.sim_phys_accum, 0.0))
+            } else {
+                None
+            }
+        };
         self.simulation.prepare(&mut phase);
         game.finish_one_client(
             host,
             &phase,
             dt,
+            run_client_phys,
             0,
             is_focused,
             &mut keys,
@@ -2219,8 +2382,8 @@ impl Guest {
                 )?;
                 self.last_char_state = Some(state);
             }
-            // Diff-gated ClientLinkSync (Studio solver path only).
-            if studio_path() && !rustudio_physics::physics::client_link::off() {
+            // Diff-gated ClientLinkSync (paced to 60 Hz host cadence on >60 Hz displays).
+            if run_client_phys.is_some() && studio_path() && !rustudio_physics::physics::client_link::off() {
                 let sync = {
                     let _s = rustudio_core::bench::scope("guest_client_link_sync");
                     self.collect_client_link_sync(game, char_root)
@@ -2237,6 +2400,71 @@ impl Guest {
             }
         }
         Ok(true)
+    }
+
+    /// True when `cr` is an unanchored replicated part suitable for sub-tick
+    /// pose interpolation (character roots and dynamic bodies, excluding
+    /// character limbs posed from their root by `ClientJoints`).
+    fn is_interpolatable_root(cd: &Document, cr: Ref) -> bool {
+        let Some(inst) = cd.dom.get_by_ref(cr) else { return false };
+        if !doc::is_a(&inst.class, "BasePart") || inst.class == "Terrain" {
+            return false;
+        }
+        if matches!(inst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
+            return false;
+        }
+        let parent = inst.parent();
+        if parent.is_some()
+            && cd.class_of(parent).as_deref() == Some("Model")
+            && cd.find_child(parent, "Humanoid").is_some()
+        {
+            // Inside a character Model, only interpolate the root; ClientJoints
+            // poses all connected limbs from it.
+            let is_root = inst.name == "HumanoidRootPart"
+                || matches!(cd.prop(parent, "PrimaryPart"), Some(Variant::Ref(p)) if p == cr);
+            return is_root;
+        }
+        true
+    }
+
+    /// Writes smoothly interpolated poses for replicated moving roots into
+    /// `other_doc` (without recording a `guest_writes` script teleport).
+    fn apply_pose_interpolation(&mut self, game: &mut Game, now: Instant) {
+        if self.pose_interp.is_empty() {
+            return;
+        }
+        let Some(s) = game.play.as_mut() else { return };
+        let Some(cd) = s.other_doc.as_mut() else { return };
+        let cframe_key = rustudio_core::ukey!("CFrame");
+        let client_sim = &s.client_sim;
+        self.pose_interp.retain(|&cr, entry| {
+            if client_sim.delegated(cr) || !Self::is_interpolatable_root(cd, cr) {
+                return false;
+            }
+            let Some(cur_xf) = rustudio_render::scene::xform_of(cd, cr) else {
+                return false;
+            };
+            // If a local script moved this part's position away from both our
+            // last interpolated write and the latest host pose, yield to it.
+            if (cur_xf.pos - entry.last_written.pos).length_squared() > 1e-4
+                && (cur_xf.pos - entry.curr.pos).length_squared() > 1e-4
+            {
+                return false;
+            }
+            if entry.settled {
+                return now.duration_since(entry.received_at).as_secs_f32() <= PoseInterpEntry::EVICT_IDLE_S;
+            }
+            let (interp, alpha) = entry.sample_at(now);
+            if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                inst.properties.insert(cframe_key, Variant::CFrame(interp.to_cframe()));
+            }
+            cd.mark_prop(cr, cframe_key);
+            entry.last_written = interp;
+            if alpha >= 1.0 {
+                entry.settled = true;
+            }
+            true
+        });
     }
 
     /// Applies `CameraRelative` (shift-lock / first-person) yaw directly to
@@ -4887,5 +5115,40 @@ mod parallel_solo_parity_tests {
             pos.z < -30.0 && pos.z > -100.0,
             "character position must remain physically bounded (no fling): pos={pos:?}"
         );
+    }
+
+    #[test]
+    fn pose_interp_lerps_smoothly_and_snaps_on_teleport() {
+        let t0 = Instant::now();
+        let p0 = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let p1 = Xform { pos: Vec3::new(1.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let p2 = Xform { pos: Vec3::new(2.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let tp = Xform { pos: Vec3::new(50.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+
+        // First sample snaps immediately (no startup lag).
+        let e0 = PoseInterpEntry::push_host_pose(None, p0, p0, t0);
+        assert!(e0.settled);
+        assert!((e0.sample_at(t0).0.pos - p0.pos).length() < 1e-5);
+
+        // Next 60 Hz sample starts interpolating smoothly from p0 -> p1.
+        let t1 = t0 + Duration::from_nanos(16_666_667);
+        let e1 = PoseInterpEntry::push_host_pose(Some(&e0), p0, p1, t1);
+        assert!(!e1.settled);
+        let (mid, alpha) = e1.sample_at(t1 + Duration::from_nanos(8_333_333));
+        assert!((alpha - 0.5).abs() < 0.02, "alpha={alpha}");
+        assert!((mid.pos.x - 0.5).abs() < 0.02, "mid={:?}", mid.pos);
+
+        // Following 60 Hz sample continues seamlessly from p1 -> p2 with zero jump.
+        let t2 = t1 + Duration::from_nanos(16_666_667);
+        let e2 = PoseInterpEntry::push_host_pose(Some(&e1), p1, p2, t2);
+        assert!(!e2.settled);
+        assert!((e2.sample_at(t2).0.pos.x - 1.0).abs() < 0.02);
+        assert!((e2.sample_at(t2 + Duration::from_nanos(8_333_333)).0.pos.x - 1.5).abs() < 0.02);
+
+        // Large single-tick displacement (> 12 studs) snaps immediately (teleport/respawn).
+        let t3 = t2 + Duration::from_nanos(16_666_667);
+        let e3 = PoseInterpEntry::push_host_pose(Some(&e2), p2, tp, t3);
+        assert!(e3.settled);
+        assert!((e3.sample_at(t3).0.pos - tp.pos).length() < 1e-5);
     }
 }

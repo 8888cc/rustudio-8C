@@ -36,15 +36,13 @@ use crate::{
 
 use super::{apply_doc_edits, EditorEdit, PlayView, WorkerHost};
 
-/// Target step interval for focused / viewed / full-quality client threads (60 Hz),
-/// matching display/server cadence instead of spinning Lua/GC/snapshots at 125+ Hz.
+/// Fallback periodic step interval for active client threads (60 Hz) when the
+/// main thread is not actively presenting new display frames.
 const ACTIVE_CLIENT_STEP: Duration = Duration::from_nanos(16_666_667);
-/// Minimum spacing between urgent input-driven wake steps so key/mouse
-/// presses stay responsive without busy-spinning on idle frames.
-const MIN_WAKE_STEP: Duration = Duration::from_millis(4);
-/// Minimum spacing before a live host physics/state wake triggers a full
-/// client step ahead of `next_step_at`.
-const LIVE_HOST_WAKE_MIN: Duration = Duration::from_millis(12);
+/// Minimum spacing between active display-rate client steps (240 Hz ceiling),
+/// letting focused clients match 60–240 Hz display refresh rates 1:1 while
+/// preventing unpaced headless benchmarks from spinning Lua at thousands of Hz.
+const MIN_DISPLAY_STEP: Duration = Duration::from_nanos(4_166_667);
 /// Budget for receive-only streaming packet draining between client steps.
 const STREAM_DRAIN_BUDGET: Duration = Duration::from_millis(4);
 /// Short sleep between consecutive receive-only drain passes when a large
@@ -54,6 +52,21 @@ const STREAM_DRAIN_WAIT: Duration = Duration::from_millis(2);
 const BG_CLIENT_STEP: Duration = Duration::from_millis(33);
 /// Poll interval while waiting for the server's initial `WelcomeDoc`.
 const JOIN_POLL: Duration = Duration::from_millis(1);
+/// Client step gap threshold (ms) that emits a MicroProfiler stall mark.
+const CLIENT_STALL_MS: f64 = 50.0;
+
+/// Advances `next_step_at` by `interval` without drifting ahead of
+/// `step_start + interval` after early display/input/host wakes, and without
+/// accumulating catch-up debt after a stall.
+fn advance_next_step_at(next_step_at: Instant, step_start: Instant, interval: Duration) -> Instant {
+    let latest = step_start + interval;
+    let target = (next_step_at + interval).min(latest);
+    if target < step_start + MIN_DISPLAY_STEP {
+        latest
+    } else {
+        target
+    }
+}
 
 pub(super) struct ClientInitCfg {
     pub viewport_rect: Rect,
@@ -130,6 +143,7 @@ impl ClientInputFrame {
 pub(super) enum ClientCmd {
     Input(Box<ClientInputFrame>),
     SetMode {
+        frame_no: u64,
         needs_snapshot: bool,
         is_focused: bool,
         full_quality: bool,
@@ -213,6 +227,10 @@ struct PendingClientInput {
 }
 
 impl PendingClientInput {
+    fn active(&self) -> bool {
+        self.is_focused || self.full_quality || (!self.multi_window && self.needs_snapshot)
+    }
+
     fn new(cfg: &ClientInitCfg) -> Self {
         Self {
             keyboard: PlayKeyboard::unfocused(),
@@ -543,93 +561,89 @@ fn run_client_thread(
     let mut next_step_at = last_step;
 
     'outer: loop {
-        // Wait until next 60 Hz step deadline, an urgent user input, or a host
-        // packet wake. Streaming-only host packets are drained in place without
-        // firing redundant 125+ Hz Lua RenderStepped/Heartbeat/snapshot passes.
-        let active_client =
-            pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot);
+        // Coalesce display requests until the next allowed step. Host traffic
+        // can shorten the background deadline on focus gain, but must not
+        // insert a second Lua frame between two regular display requests.
+        let last_display = game.frame_no;
+        let mut urgent = false;
+        let mut dirty_live = false;
+        let join_deadline = Instant::now() + JOIN_POLL;
         loop {
             let now = Instant::now();
-            let step_wait = if !joined {
-                JOIN_POLL
+            let deadline = if !joined {
+                join_deadline
+            } else if pending.active() && (urgent || game.frame_no != last_display) {
+                last_step + MIN_DISPLAY_STEP
+            } else if pending.active() && dirty_live {
+                next_step_at.min(last_step + ACTIVE_CLIENT_STEP)
             } else {
-                next_step_at.saturating_duration_since(now)
+                next_step_at
             };
-            if step_wait.is_zero() {
+            if now >= deadline {
                 break;
             }
-            let wait = if joined && guest.has_pending_messages() {
-                step_wait.min(STREAM_DRAIN_WAIT)
-            } else {
-                step_wait
+            // After acknowledging a wake, always check the queue before
+            // sleeping: a producer may have coalesced another packet with it.
+            let mut wait = deadline.duration_since(now);
+            if guest.has_pending_messages() {
+                if !joined {
+                    break;
+                }
+                wait = wait.min(STREAM_DRAIN_WAIT);
+            }
+            let received = {
+                let _wait = rustudio_core::profiler::scope("client_wait", rustudio_core::profiler::Cat::Script);
+                cmd_rx.recv_timeout(wait)
             };
-            match cmd_rx.recv_timeout(wait) {
+            match received {
                 Ok(ClientCmd::Wake) => {
                     if let Some(w) = wake.as_ref() {
                         w.clear();
                     }
-                    if !joined {
-                        break;
-                    }
-                    match guest.drain_pending_messages(&mut game, &mut host, STREAM_DRAIN_BUDGET) {
-                        Ok(live) => {
-                            if live && active_client && last_step.elapsed() >= LIVE_HOST_WAKE_MIN {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            if let Ok(mut mb) = mailbox.lock() {
-                                mb.log.extend(std::mem::take(&mut game.log));
-                                mb.disconnected = Some(err);
-                            }
-                            break 'outer;
-                        }
-                    }
                 }
                 Ok(cmd) => {
-                    let urgent = match &cmd {
-                        ClientCmd::Input(frame) => frame.has_urgent_input(&game.phys),
-                        _ => false,
-                    };
-                    if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
+                    if let ClientCmd::Input(frame) = &cmd {
+                        urgent |= frame.has_urgent_input(&game.phys);
+                    }
+                    if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, wake.as_deref(), client_id, &name) {
                         break 'outer;
                     }
-                    if urgent && (!joined || last_step.elapsed() >= MIN_WAKE_STEP) {
-                        break;
-                    }
+                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !joined || Instant::now() >= next_step_at {
-                        break;
-                    }
-                    if guest.has_pending_messages() {
-                        match guest.drain_pending_messages(&mut game, &mut host, STREAM_DRAIN_BUDGET) {
-                            Ok(live) => {
-                                if live && active_client && last_step.elapsed() >= LIVE_HOST_WAKE_MIN {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut mb) = mailbox.lock() {
-                                    mb.log.extend(std::mem::take(&mut game.log));
-                                    mb.disconnected = Some(err);
-                                }
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
-        }
-        // Drain any remaining queued commands before stepping.
-        if let Some(w) = wake.as_ref() {
-            w.clear();
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
-                break 'outer;
+            if !joined || Instant::now() >= deadline {
+                break;
             }
+            if guest.has_pending_messages() {
+                let budget = STREAM_DRAIN_BUDGET.min(deadline.saturating_duration_since(Instant::now()));
+                match guest.drain_pending_messages(&mut game, &mut host, budget) {
+                    Ok(live) => dirty_live |= live,
+                    Err(err) => {
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.log.extend(std::mem::take(&mut game.log));
+                            mb.disconnected = Some(err);
+                        }
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        // Drain any remaining queued commands before stepping. Each `ClientCmd::Wake`
+        // clears `LocalWake::pending` inside `handle_cmd` so a concurrent `notify()`
+        // during the drain can never leave `pending == true` with an empty queue.
+        if drain_queued_cmds(
+            cmd_rx.try_iter().take(64),
+            &mut game,
+            &mut source,
+            &mut pending,
+            &mailbox,
+            wake.as_deref(),
+            client_id,
+            &name,
+        ) {
+            break 'outer;
         }
         // Apply any deferred Explorer edits once joined.
         if joined && !pending.queued_edits.is_empty() {
@@ -638,11 +652,25 @@ fn run_client_thread(
         }
 
         let step_start = Instant::now();
+        let raw_gap_ms = step_start.duration_since(last_step).as_secs_f64() * 1000.0;
         let dt = step_start
             .duration_since(last_step)
             .as_secs_f32()
             .clamp(1.0 / 240.0, rustudio_core::mech::MAX_FRAME_DT);
         last_step = step_start;
+
+        if joined {
+            if rustudio_core::profiler::active() {
+                use rustudio_core::profiler::{counter_unit, mark, Cat, Unit};
+                counter_unit("Client step gap", Cat::Script, Unit::Ms, raw_gap_ms);
+                if raw_gap_ms >= CLIENT_STALL_MS {
+                    mark("client_step_stall", Cat::Script);
+                }
+            }
+            if raw_gap_ms >= CLIENT_STALL_MS {
+                rustudio_core::bench::add("client_step_stalls", raw_gap_ms, 1);
+            }
+        }
 
         let kb = pending.take_keyboard();
         let step_result = {
@@ -705,17 +733,12 @@ fn run_client_thread(
             }
         }
 
-        let interval = if pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot) {
+        let interval = if pending.active() {
             ACTIVE_CLIENT_STEP
         } else {
             BG_CLIENT_STEP
         };
-        let target = next_step_at + interval;
-        next_step_at = if target + interval < step_start {
-            step_start + interval
-        } else {
-            target
-        };
+        next_step_at = advance_next_step_at(next_step_at, step_start, interval);
     }
 
     game.stop_play_now(&mut host);
@@ -724,12 +747,33 @@ fn run_client_thread(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drain_queued_cmds(
+    cmds: impl Iterator<Item = ClientCmd>,
+    game: &mut Game,
+    source: &mut SnapshotSource,
+    pending: &mut PendingClientInput,
+    mailbox: &Arc<Mutex<ClientMailbox>>,
+    wake: Option<&crate::play::network::LocalWake>,
+    client_id: u64,
+    name: &str,
+) -> bool {
+    for cmd in cmds {
+        if handle_cmd(cmd, game, source, pending, mailbox, wake, client_id, name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_cmd(
     cmd: ClientCmd,
     game: &mut Game,
     source: &mut SnapshotSource,
     pending: &mut PendingClientInput,
     mailbox: &Arc<Mutex<ClientMailbox>>,
+    wake: Option<&crate::play::network::LocalWake>,
     client_id: u64,
     name: &str,
 ) -> bool {
@@ -738,6 +782,7 @@ fn handle_cmd(
             pending.apply_frame(game, *frame);
         }
         ClientCmd::SetMode {
+            frame_no,
             needs_snapshot,
             is_focused,
             full_quality,
@@ -745,13 +790,20 @@ fn handle_cmd(
             profile_lua,
         } => {
             rustudio_core::bench::set_lua_profiling(profile_lua);
+            if frame_no != 0 {
+                game.frame_no = frame_no;
+            }
             pending.needs_snapshot = needs_snapshot;
             pending.is_focused = is_focused;
             pending.full_quality = full_quality;
             pending.audible = audible;
             pending.sync_audio(game);
         }
-        ClientCmd::Wake => {}
+        ClientCmd::Wake => {
+            if let Some(w) = wake {
+                w.clear();
+            }
+        }
         ClientCmd::Edits(edits) => {
             if game.play.is_some() {
                 game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
@@ -889,5 +941,75 @@ mod tests {
             "Space tap must emit InputEnded on frame N+1: {:?}",
             keys_n1.ended
         );
+    }
+
+    #[test]
+    fn early_wakes_never_drift_next_step_at_into_the_future() {
+        let base = Instant::now();
+        let mut step_start = base;
+        let mut next_step_at = base;
+        for i in 0..200u64 {
+            // Simulate continuous 109–240 Hz display/input wakes (4 ms and 9 ms apart).
+            let delta = if i % 2 == 0 {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_millis(9)
+            };
+            step_start += delta;
+            next_step_at = advance_next_step_at(next_step_at, step_start, ACTIVE_CLIENT_STEP);
+            assert!(
+                next_step_at <= step_start + ACTIVE_CLIENT_STEP,
+                "wake {i} drifted next_step_at beyond step_start + ACTIVE_CLIENT_STEP: {:?}",
+                next_step_at.saturating_duration_since(step_start)
+            );
+        }
+        // Stall recovery: after a 250 ms gap, next_step_at snaps to step_start + interval.
+        let after_stall = step_start + Duration::from_millis(250);
+        let recovered = advance_next_step_at(next_step_at, after_stall, ACTIVE_CLIENT_STEP);
+        assert_eq!(recovered, after_stall + ACTIVE_CLIENT_STEP);
+    }
+
+    #[test]
+    fn concurrent_wake_during_cmd_drain_never_strands_pending() {
+        let wake = crate::play::network::LocalWake::new_for_test();
+        let (tx, rx) = mpsc::channel::<ClientCmd>();
+        let wake_tx = tx.clone();
+        wake.bind(move || {
+            let _ = wake_tx.send(ClientCmd::Wake);
+        });
+
+        let mut game = Game::new(None);
+        let mut source = SnapshotSource::default();
+        let mut pending = PendingClientInput::new(&test_cfg());
+        let mailbox = Arc::new(Mutex::new(ClientMailbox::default()));
+
+        // Force the producer to notify after the first dequeue but before
+        // the consumer fetches the second command. No sleep or race lottery.
+        tx.send(ClientCmd::Input(Box::new(input_frame(PhysicalKeys::default())))).unwrap();
+        let (start, ready) = mpsc::sync_channel(0);
+        let (sent, done) = mpsc::sync_channel(0);
+        let producer = Arc::clone(&wake);
+        let thread = thread::spawn(move || {
+            ready.recv().unwrap();
+            producer.trigger_for_test();
+            sent.send(()).unwrap();
+        });
+        let cmds = rx.try_iter().inspect(|cmd| {
+            if matches!(cmd, ClientCmd::Input(_)) {
+                start.send(()).unwrap();
+                done.recv().unwrap();
+                assert!(wake.is_pending_for_test());
+            }
+        });
+        assert!(!drain_queued_cmds(cmds, &mut game, &mut source, &mut pending, &mailbox, Some(&*wake), 1, "Client"));
+        thread.join().unwrap();
+        assert!(
+            !wake.is_pending_for_test(),
+            "draining a queued ClientCmd::Wake must clear LocalWake::pending"
+        );
+
+        // A subsequent host update must still deliver a fresh Wake command.
+        wake.trigger_for_test();
+        assert!(matches!(rx.try_recv(), Ok(ClientCmd::Wake)));
     }
 }

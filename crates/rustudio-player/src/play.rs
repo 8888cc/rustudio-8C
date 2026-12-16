@@ -9163,6 +9163,7 @@ impl Game {
                     host,
                     &phase,
                     client_dt,
+                    Some(client_dt),
                     idx,
                     is_focused,
                     keys_for_client,
@@ -9419,6 +9420,7 @@ impl Game {
         host: &mut dyn GameHost,
         phase: &ServerPhase,
         client_dt: f32,
+        client_phys_dt: Option<f32>,
         client_idx: usize,
         is_focused: bool,
         display_keys: &mut PlayKeys,
@@ -10326,21 +10328,23 @@ impl Game {
                 let bodies = s.physics.link_bodies();
                 s.client_sim.kick(&kicks, &bodies);
             }
-            if let Some(cd) = s.other_doc.as_mut() {
-                let out = s.client_sim.step(&s.physics, &self.doc, cd, &s.map.s2c, &s.map.c2s, &vel, dt);
-                if linked {
-                    let motion = s.client_sim.link_motion();
-                    s.physics.link_note_motion(&motion, dt);
-                }
-                let can_touch = |r: Ref| !matches!(cd.prop(r, "CanTouch"), Some(Variant::Bool(false)));
-                s.client_touches
-                    .extend(out.touches.into_iter().filter(|(a, b, _)| can_touch(*a) && can_touch(*b)));
-                let (c_sigs, _) = unparent_fallen_parts(cd, &out.fallen);
-                client_fallen_signals.extend(c_sigs);
-                if s.client_sim.has_bodies() {
-                    rustudio_physics::physics::live::mirror(server_doc_id, cd.id, &s.map.s2c);
-                    let own = s.client_sim.own_motion(&s.map.c2s);
-                    rustudio_physics::physics::live::overlay_spins(cd.id, own.into_iter().map(|(r, m)| (r, (m.1, m.2))));
+            if let Some(phys_dt) = client_phys_dt {
+                if let Some(cd) = s.other_doc.as_mut() {
+                    let out = s.client_sim.step(&s.physics, &self.doc, cd, &s.map.s2c, &s.map.c2s, &vel, phys_dt);
+                    if linked {
+                        let motion = s.client_sim.link_motion();
+                        s.physics.link_note_motion(&motion, phys_dt);
+                    }
+                    let can_touch = |r: Ref| !matches!(cd.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+                    s.client_touches
+                        .extend(out.touches.into_iter().filter(|(a, b, _)| can_touch(*a) && can_touch(*b)));
+                    let (c_sigs, _) = unparent_fallen_parts(cd, &out.fallen);
+                    client_fallen_signals.extend(c_sigs);
+                    if s.client_sim.has_bodies() {
+                        rustudio_physics::physics::live::mirror(server_doc_id, cd.id, &s.map.s2c);
+                        let own = s.client_sim.own_motion(&s.map.c2s);
+                        rustudio_physics::physics::live::overlay_spins(cd.id, own.into_iter().map(|(r, m)| (r, (m.1, m.2))));
+                    }
                 }
             }
         }
