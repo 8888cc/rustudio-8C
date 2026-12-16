@@ -749,6 +749,7 @@ pub(super) struct Delta {
     pub park_roots: Vec<Ref>,
     pub parked: Vec<(Ref, u64)>,
     pub departures: Vec<replicate::Departure>,
+    pub sound_candidates: Vec<Ref>,
 }
 
 fn tags(v: Option<&Variant>) -> HashSet<String> {
@@ -906,6 +907,7 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
     let mut departures = Vec::new();
     let mut park_roots = Vec::new();
     let mut parked = Vec::new();
+    let mut sound_candidates = Vec::new();
     let mut ops = Vec::with_capacity(changes.len());
     for change in changes {
         match change {
@@ -919,9 +921,13 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 if id.is_none() || d.dom.get_by_ref(id).is_some() || d.dom.get_by_ref(parent).is_none() {
                     return Err("Invalid Play creation".into());
                 }
+                let is_sound = class == "Sound";
                 d.dom.insert(parent, builder(id, class, name, props));
                 d.mark_tree(id);
                 ops.push(RepOp::Parent(id));
+                if is_sound {
+                    sound_candidates.push(id);
+                }
             }
             Change::Refresh(id, name, props) => {
                 terrain.forget(id);
@@ -1002,6 +1008,11 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 d.dom.transfer_within(id, p);
                 d.mark_tree(id);
                 ops.push(RepOp::Parent(id));
+                for inst in d.dom.descendants_of(id) {
+                    if inst.class == "Sound" {
+                        sound_candidates.push(inst.referent());
+                    }
+                }
             }
             Change::Departure(event) => departures.push(event),
             Change::Event(id, name) => {
@@ -1038,6 +1049,7 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
         park_roots,
         parked,
         departures,
+        sound_candidates,
     })
 }
 

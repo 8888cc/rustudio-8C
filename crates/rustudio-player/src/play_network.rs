@@ -33,6 +33,10 @@ const MAX_GUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const JOIN_TICK_BUDGET: Duration = Duration::from_millis(4);
 /// Reliable queue slots a chunked join leaves free on its link.
 const JOIN_MIN_FREE_SLOTS: usize = 64;
+/// Unread in-process `HostMsg::Update` messages at which the host pauses
+/// background `StreamingTargetRadius` arrivals (while still delivering live
+/// simulation updates, character motion, remotes, and urgent min-radius parts).
+const LOCAL_STREAM_BACKPRESSURE_LIMIT: usize = 2;
 
 pub(crate) enum Network {
     Host(Listener, Vec<Peer>),
@@ -94,6 +98,7 @@ pub(crate) enum PeerLink {
         tx: std::sync::mpsc::Sender<HostMsg>,
         rx: std::sync::mpsc::Receiver<ToHost>,
         wake: Arc<LocalWake>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
     },
 }
 
@@ -103,6 +108,7 @@ pub(crate) enum GuestLink {
         tx: std::sync::mpsc::Sender<ToHost>,
         rx: std::sync::mpsc::Receiver<HostMsg>,
         wake: Arc<LocalWake>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
     },
 }
 
@@ -112,15 +118,28 @@ pub(crate) fn local_pair() -> (PeerLink, GuestLink) {
     let (h2g_tx, h2g_rx) = std::sync::mpsc::channel();
     let (g2h_tx, g2h_rx) = std::sync::mpsc::channel();
     let wake = LocalWake::new();
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     (
-        PeerLink::Local { tx: h2g_tx, rx: g2h_rx, wake: Arc::clone(&wake) },
-        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake },
+        PeerLink::Local {
+            tx: h2g_tx,
+            rx: g2h_rx,
+            wake: Arc::clone(&wake),
+            in_flight: Arc::clone(&in_flight),
+        },
+        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake, in_flight },
     )
 }
 
 impl PeerLink {
     fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
+    }
+
+    fn in_flight(&self) -> usize {
+        match self {
+            Self::Quic(_) => 0,
+            Self::Local { in_flight, .. } => in_flight.load(Ordering::Acquire),
+        }
     }
 
     fn rtt(&self) -> std::time::Duration {
@@ -132,13 +151,19 @@ impl PeerLink {
 
     fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
         match self {
-            Self::Local { tx, wake, .. } => {
-                tx.send(HostMsg::WelcomeDoc {
-                    doc,
-                    player,
-                    update: Box::new(update),
-                })
-                .map_err(|_| "Play client disconnected".to_string())?;
+            Self::Local { tx, wake, in_flight, .. } => {
+                in_flight.fetch_add(1, Ordering::AcqRel);
+                if tx
+                    .send(HostMsg::WelcomeDoc {
+                        doc,
+                        player,
+                        update: Box::new(update),
+                    })
+                    .is_err()
+                {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err("Play client disconnected".to_string());
+                }
                 wake.notify();
                 Ok(())
             }
@@ -157,12 +182,15 @@ impl PeerLink {
     fn send_update(&self, update: Update) -> Result<(), String> {
         match self {
             Self::Quic(link) => send_update(link, update),
-            Self::Local { tx, wake, .. } => {
+            Self::Local { tx, wake, in_flight, .. } => {
                 if update_is_empty(&update) {
                     return Ok(());
                 }
-                tx.send(HostMsg::Update(Box::new(update)))
-                    .map_err(|_| "Play client disconnected".to_string())?;
+                in_flight.fetch_add(1, Ordering::AcqRel);
+                if tx.send(HostMsg::Update(Box::new(update))).is_err() {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err("Play client disconnected".to_string());
+                }
                 wake.notify();
                 Ok(())
             }
@@ -224,14 +252,24 @@ impl GuestLink {
         }
     }
 
+    pub(crate) fn in_flight(&self) -> usize {
+        match self {
+            Self::Quic(_) => 0,
+            Self::Local { in_flight, .. } => in_flight.load(Ordering::Acquire),
+        }
+    }
+
     fn recv(&self) -> Result<Option<HostMsg>, String> {
         match self {
             Self::Quic(link) => match link.recv()? {
                 Some(buf) => Ok(Some(HostMsg::Update(Box::new(decode::<Update>(&buf)?)))),
                 None => Ok(None),
             },
-            Self::Local { rx, .. } => match rx.try_recv() {
-                Ok(msg) => Ok(Some(msg)),
+            Self::Local { rx, in_flight, .. } => match rx.try_recv() {
+                Ok(msg) => {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    Ok(Some(msg))
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Err("Play host disconnected".into())
@@ -636,6 +674,10 @@ pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         };
         game.server_front();
         game.swap_client(slot);
+        if let Some(s) = game.play.as_mut() {
+            s.map
+                .set_streaming_backpressure(peer.link.in_flight() >= LOCAL_STREAM_BACKPRESSURE_LIMIT);
+        }
         let mut actions = Vec::new();
         let result = {
             let server_doc = &game.doc;
@@ -684,6 +726,10 @@ pub(crate) fn publish_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         let schemas = input::schemas(game, &mut peer.sent_fields);
         let ack = peer.targets.capture(game);
         let result = peer.publish(game.play.as_mut().unwrap(), schemas, ack);
+        if let Some(s) = game.play.as_mut() {
+            s.map
+                .set_streaming_backpressure(peer.link.in_flight() >= LOCAL_STREAM_BACKPRESSURE_LIMIT);
+        }
         game.shown_front();
         if let Err(e) = result {
             game.info(format!("Play peer {} left ({e})", peer.id));
@@ -1399,7 +1445,7 @@ impl Guest {
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
         let mut sound_events: Vec<(Ref, rustudio_engine::runtime::ext::SoundCmd)> = Vec::new();
-        let mut sound_candidates: Vec<Ref> = Vec::new();
+        let mut sound_candidates: Vec<Ref> = delta.sound_candidates;
         for op in &delta.ops {
             match op {
                 RepOp::Event(r, "Played") => {
@@ -1416,15 +1462,6 @@ impl Guest {
                 }
                 RepOp::Prop(r, prop) if prop.as_str() == "Playing" => {
                     sound_candidates.push(*r);
-                }
-                RepOp::Parent(r) | RepOp::ParentTo(r, ..) => {
-                    if game.doc.exists(*r) {
-                        for i in game.doc.dom.descendants_of(*r) {
-                            if i.class == "Sound" {
-                                sound_candidates.push(i.referent());
-                            }
-                        }
-                    }
                 }
                 _ => {}
             }
@@ -1633,6 +1670,12 @@ impl Guest {
     ) -> Result<(), String> {
         let keyboard = PlayKeyboard::read(ctx, game.gui.focus.is_some(), true, shift);
         self.tick_with_keyboard(game, host, &keyboard, dt, true).map(|_| ())
+    }
+
+    /// True when unread host updates remain queued in the local transport
+    /// (for example after `recv_budget` deferred draining additional packets).
+    pub(crate) fn has_pending_messages(&self) -> bool {
+        self.link.in_flight() > 0
     }
 
     /// Advances one guest frame using an already-captured `PlayKeyboard`.
@@ -3998,5 +4041,137 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
+    }
+
+    /// On a `StreamingEnabled` place, a local Guest enables `guest_direct_streaming`
+    /// so passive Workspace parts/models use `arrive()`'s direct-insertion fast path,
+    /// `Sound` children created in streamed batches still register cleanly without
+    /// quadratic `descendants_of` walks, and `PeerLink::Local` backpressure engages
+    /// once `>= LOCAL_STREAM_BACKPRESSURE_LIMIT` host updates sit unread in flight.
+    #[test]
+    fn parallel_solo_guest_direct_streaming_sound_detection_and_backpressure() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+            props.insert(ustr("StreamingEnabled"), Variant::Bool(true));
+            props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+            props.insert(ustr("StreamingTargetRadius"), Variant::Int32(1024));
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Guest RepMap must have direct streaming fast path enabled even though
+        // `map.streaming` itself lives only on the host.
+        let guest_direct = pair
+            .guest_game
+            .play
+            .as_ref()
+            .is_some_and(|s| s.map.guest_direct_streaming());
+        assert!(guest_direct, "Guest RepMap must enable guest_direct_streaming on StreamingEnabled places");
+
+        // Spawn a passive Workspace Model (BaseParts + visual leaf) AND a Sound on the server,
+        // verify both arrive intact on the Guest and fire DescendantAdded + Sound registration.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                _G.added_parts = 0
+                workspace.DescendantAdded:Connect(function(inst)
+                    if inst.Name == "StreamLeafPart" then
+                        _G.added_parts += 1
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local folder = Instance.new("Folder")
+                folder.Name = "StreamChunk"
+                for i = 1, 8 do
+                    local p = Instance.new("Part")
+                    p.Name = "StreamLeafPart"
+                    p.Anchored = true
+                    p.Position = Vector3.new(i * 4, 5, 0)
+                    local decal = Instance.new("Decal")
+                    decal.Parent = p
+                    p.Parent = folder
+                end
+                local snd = Instance.new("Sound")
+                snd.Name = "StreamChime"
+                snd.SoundId = "rbxassetid://12345"
+                snd.Parent = folder
+                folder.Parent = workspace
+                "#,
+            ),
+            None
+        );
+        for _ in 0..4 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local chunk = workspace:FindFirstChild("StreamChunk")
+                assert(chunk, "StreamChunk folder must replicate to Guest")
+                assert(_G.added_parts == 8, "DescendantAdded must fire for all 8 direct-inserted parts, got " .. tostring(_G.added_parts))
+                assert(chunk:FindFirstChild("StreamChime") and chunk.StreamChime:IsA("Sound"), "Sound child must replicate to Guest")
+                "#,
+            ),
+            None
+        );
+
+        // Verify PeerLink::Local in_flight counter and streaming backpressure trigger
+        // when the host publishes >= LOCAL_STREAM_BACKPRESSURE_LIMIT updates without
+        // the guest draining yet.
+        let dt = 1.0 / 60.0;
+        for step in 0..LOCAL_STREAM_BACKPRESSURE_LIMIT {
+            assert_eq!(
+                pair.host.run_luau(
+                    Side::Server,
+                    &format!("workspace:SetAttribute('Tick', {step})"),
+                ),
+                None
+            );
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        assert!(
+            pair.peers[0].link.in_flight() >= LOCAL_STREAM_BACKPRESSURE_LIMIT,
+            "in_flight must track unread local HostMsg::Update packets"
+        );
+        assert!(
+            pair.guest.has_pending_messages(),
+            "Guest::has_pending_messages must report unread packets for prompt re-wake"
+        );
+        let backpressure_on = pair
+            .host
+            .play
+            .as_ref()
+            .is_some_and(|s| s.map.streaming_backpressure());
+        assert!(
+            backpressure_on,
+            "Host RepMap must engage streaming_backpressure when guest falls behind"
+        );
+
+        // Once the guest ticks and drains the unread packets, in_flight returns to 0
+        // and the next host step clears streaming_backpressure.
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+            .unwrap();
+        assert_eq!(pair.peers[0].link.in_flight(), 0);
+        assert!(!pair.guest.has_pending_messages());
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        let backpressure_cleared = pair
+            .host
+            .play
+            .as_ref()
+            .is_some_and(|s| !s.map.streaming_backpressure());
+        assert!(backpressure_cleared, "streaming_backpressure must clear once guest drains");
     }
 }

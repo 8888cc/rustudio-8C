@@ -615,7 +615,9 @@ fn run_client_thread(
             }
         }
 
-        let interval = if pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot) {
+        let interval = if guest.has_pending_messages() {
+            MIN_WAKE_STEP
+        } else if pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot) {
             ACTIVE_CLIENT_STEP
         } else {
             BG_CLIENT_STEP
