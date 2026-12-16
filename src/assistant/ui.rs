@@ -1450,6 +1450,7 @@ impl Editor {
         let mut open_settings_delete = false;
         let mut open_byok_settings = false;
         let mut toggle_auto: Option<bool> = None;
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut toggle_skill: Option<(String, bool)> = None;
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut, unused_variables))]
         let mut open_skills_dir = false;
@@ -1458,15 +1459,17 @@ impl Editor {
             let more_resp = icon_btn(ui, "dots", 16.0, 26.0, text_muted(), "Assistant options");
             if more_resp.clicked() {
                 self.assistant.refresh_quota();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.assistant.refresh_skills_cache();
             }
             let (dot_col, dot_tip) = self.assistant_status_dot();
             let quota_clone = self.assistant.quota.clone();
             let auto_now = self.assistant.auto_approve;
-            let (skills_now, skills_off) = if more_resp.clicked() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more_resp)) {
-                (super::skills::list(), super::skills::disabled())
-            } else {
-                (Vec::new(), Default::default())
-            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let (skills_now, skills_off) = (
+                self.assistant.skills_cache.clone(),
+                self.assistant.skills_disabled_cache.clone(),
+            );
 
             egui::Popup::menu(&more_resp)
                 .width(248.0)
@@ -1578,25 +1581,27 @@ impl Editor {
                     {
                         toggle_auto = Some(auto);
                     }
-                    ui.separator();
-                    // Skills: on/off per skill, like Studio's Skills tab.
-                    ui.label(RichText::new("Skills").size(11.5).color(text_muted()));
-                    if skills_now.is_empty() {
-                        ui.label(RichText::new("No skills yet").size(10.5).color(text_faint()));
-                    }
-                    for s in &skills_now {
-                        let mut on = !skills_off.contains(&s.name);
-                        let resp = ui
-                            .checkbox(&mut on, RichText::new(&s.name).size(12.0))
-                            .on_hover_text(&s.description);
-                        if resp.changed() {
-                            toggle_skill = Some((s.name.clone(), on));
-                        }
-                    }
                     #[cfg(not(target_arch = "wasm32"))]
-                    if menu_row_btn(ui, W, "folder", "Open skills folder…", false) {
-                        open_skills_dir = true;
-                        ui.close();
+                    {
+                        ui.separator();
+                        // Skills: on/off per skill, like Studio's Skills tab.
+                        ui.label(RichText::new("Skills").size(11.5).color(text_muted()));
+                        if skills_now.is_empty() {
+                            ui.label(RichText::new("No skills yet").size(10.5).color(text_faint()));
+                        }
+                        for s in &skills_now {
+                            let mut on = !skills_off.contains(&s.name);
+                            let resp = ui
+                                .checkbox(&mut on, RichText::new(&s.name).size(12.0))
+                                .on_hover_text(&s.description);
+                            if resp.changed() {
+                                toggle_skill = Some((s.name.clone(), on));
+                            }
+                        }
+                        if menu_row_btn(ui, W, "folder", "Open skills folder…", false) {
+                            open_skills_dir = true;
+                            ui.close();
+                        }
                     }
                     ui.separator();
                     if menu_row_btn(ui, W, "trash", "Delete current chat", true) {
@@ -1632,6 +1637,8 @@ impl Editor {
         if let Some((name, on)) = toggle_skill {
             if let Err(e) = super::skills::set_enabled(&name, on) {
                 self.assistant.last_error = Some(format!("Could not save the skill setting: {e}"));
+            } else {
+                self.assistant.refresh_skills_cache();
             }
         }
         #[cfg(not(target_arch = "wasm32"))]

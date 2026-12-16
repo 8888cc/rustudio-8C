@@ -14,6 +14,7 @@ use rustudio_account::assistant::ToolDefinition;
 use serde_json::json;
 
 pub const TOOL_NAME: &str = "load_skill";
+const MAX_SKILL_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
@@ -39,28 +40,106 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// `name` and `description` from the frontmatter, and the body after it.
+/// Supports single-line values as well as YAML block scalars (`>`, `|`, `>-`, `|-`)
+/// and indented continuation lines for `description`.
 fn parse(text: &str) -> (Option<String>, Option<String>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(rest) = text.strip_prefix("---").and_then(|r| r.strip_prefix('\n').or_else(|| r.strip_prefix("\r\n"))) else {
         return (None, None, text);
     };
-    let Some(end) = rest.find("\n---") else {
+    let mut end = None;
+    let mut search = 0usize;
+    while let Some(rel) = rest[search..].find("\n---") {
+        let pos = search + rel;
+        let after = &rest[pos + 4..];
+        if after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n") {
+            end = Some(pos);
+            break;
+        }
+        search = pos + 4;
+    }
+    let Some(end) = end else {
         return (None, None, text);
     };
     let front = &rest[..end];
     let body = rest[end + 4..].trim_start_matches(['\r', '\n']);
     let mut name = None;
     let mut description = None;
-    for line in front.lines() {
-        let Some((key, value)) = line.split_once(':') else { continue };
-        let value = value.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
-        match key.trim() {
-            "name" => name = Some(value),
-            "description" => description = Some(value),
-            _ => {}
+    let lines: Vec<&str> = front.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with([' ', '\t']) {
+            i += 1;
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once(':') else {
+            i += 1;
+            continue;
+        };
+        let key = key.trim();
+        let trimmed = raw_value.trim();
+        match key {
+            "name" => {
+                name = Some(trimmed.trim_matches(|c| c == '"' || c == '\'').to_string());
+                i += 1;
+            }
+            "description" => {
+                let is_folded = matches!(trimmed, ">" | ">-" | ">+");
+                let is_literal = matches!(trimmed, "|" | "|-" | "|+");
+                if is_folded || is_literal {
+                    let mut parts = Vec::new();
+                    i += 1;
+                    while i < lines.len() {
+                        let cont = lines[i];
+                        if cont.trim().is_empty() {
+                            parts.push("");
+                            i += 1;
+                        } else if cont.starts_with([' ', '\t']) {
+                            parts.push(cont.trim());
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let joined = if is_literal {
+                        parts.join("\n")
+                    } else {
+                        parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+                    };
+                    description = Some(joined.trim().to_string());
+                } else {
+                    let mut parts = vec![trimmed.trim_matches(|c| c == '"' || c == '\'').to_string()];
+                    i += 1;
+                    while i < lines.len() && lines[i].starts_with([' ', '\t']) {
+                        let c = lines[i].trim();
+                        if !c.is_empty() {
+                            parts.push(c.to_string());
+                        }
+                        i += 1;
+                    }
+                    description = Some(parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
+                }
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
     (name, description, body)
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Every skill in `root`, sorted by name. A folder without a readable
@@ -158,7 +237,15 @@ pub fn load_in(root: &Path, name: &str) -> Result<String, String> {
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return Err(format!("Unknown skill: \"{name}\". Available skills: {}", names.join(", ")));
     };
-    std::fs::read_to_string(&skill.path).map_err(|e| format!("Could not read skill \"{name}\": {e}"))
+    let text = std::fs::read_to_string(&skill.path).map_err(|e| format!("Could not read skill \"{name}\": {e}"))?;
+    if text.len() > MAX_SKILL_BYTES {
+        let mut end = MAX_SKILL_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Ok(format!("{}\n\n[Skill truncated at {MAX_SKILL_BYTES} bytes]", &text[..end]));
+    }
+    Ok(text)
 }
 
 pub fn load(name: &str) -> Result<String, String> {
@@ -176,7 +263,11 @@ pub fn tool_definition(skills: &[Skill]) -> Option<ToolDefinition> {
     }
     let mut list = String::from("<available_skills>\n");
     for s in skills {
-        list += &format!("  <skill>\n    <name>{}</name>\n    <description>{}</description>\n  </skill>\n", s.name, s.description);
+        list += &format!(
+            "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n  </skill>\n",
+            escape_xml(&s.name),
+            escape_xml(&s.description),
+        );
     }
     list += "</available_skills>";
     let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
@@ -265,5 +356,38 @@ mod tests {
     #[test]
     fn missing_folder_has_no_skills() {
         assert!(list_in(Path::new("/nonexistent/rustudio-skills")).is_empty());
+    }
+
+    #[test]
+    fn parses_multiline_frontmatter_escapes_xml_and_caps_size() {
+        let root = temp_root("multi").join("skills");
+        std::fs::create_dir_all(&root).unwrap();
+        write(
+            &root,
+            "folded",
+            "---\nname: folded\ndescription: >-\n  Use when editing <UI> & scripts\n  across places.\n---\n# Folded\n",
+        );
+        write(
+            &root,
+            "cont",
+            "---\nname: cont\ndescription: First line\n  second line.\n---\n# Cont\n",
+        );
+        let big = format!("---\nname: huge\ndescription: Big skill.\n---\n{}", "a".repeat(MAX_SKILL_BYTES + 2048));
+        write(&root, "huge", &big);
+
+        let skills = list_in(&root);
+        let folded = skills.iter().find(|s| s.name == "folded").unwrap();
+        assert_eq!(folded.description, "Use when editing <UI> & scripts across places.");
+        let cont = skills.iter().find(|s| s.name == "cont").unwrap();
+        assert_eq!(cont.description, "First line second line.");
+
+        let tool = tool_definition(&skills).unwrap();
+        assert!(tool.description.contains("&lt;UI&gt; &amp; scripts"), "{}", tool.description);
+        assert!(!tool.description.contains("<UI>"), "{}", tool.description);
+
+        let loaded = load_in(&root, "huge").unwrap();
+        assert!(loaded.contains("[Skill truncated at"), "expected truncation notice");
+        assert!(loaded.len() < MAX_SKILL_BYTES + 128);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }
