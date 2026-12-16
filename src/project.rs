@@ -983,7 +983,9 @@ mod tests {
         let tree = reader.project_file(&dir.join("default.project.json")).unwrap();
         assert_eq!(tree.class, "DataModel");
 
-        let find = |s: &Snap, name: &str| s.children.iter().find(|c| c.name == name).unwrap();
+        fn find<'a>(s: &'a Snap, name: &str) -> &'a Snap {
+            s.children.iter().find(|c| c.name == name).unwrap()
+        }
         let rs = find(&tree, "ReplicatedStorage");
         assert_eq!(rs.class, "ReplicatedStorage");
         let pkgs = find(rs, "Packages");

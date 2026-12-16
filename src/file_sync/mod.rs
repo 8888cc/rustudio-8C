@@ -424,8 +424,9 @@ impl Editor {
         if LogLevel::Error <= self.file_sync.settings.log_level {
             self.error(format!("File Sync: {msg}"));
         }
+        let live = self.file_sync_live();
         if let Some(a) = self.file_sync.att.as_mut() {
-            a.live = self.file_sync_live();
+            a.live = live;
             a.st.map = plan::match_map(&self.game.doc, &a.tree);
             a.mappings = plan::mappings(&self.game.doc, &a.tree, &a.st.root);
         }

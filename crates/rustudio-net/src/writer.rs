@@ -2494,7 +2494,7 @@ mod tests {
                 name: "Decal".into(),
                 props: vec![
                     SchemaProp { name: "Name".into(), ty: 0x31 },
-                    SchemaProp { name: "Texture".into(), ty: 0x21 },
+                    SchemaProp { name: "LegacyUrl".into(), ty: 0x21 },
                     SchemaProp { name: "TextureContent".into(), ty: 0x3d },
                 ],
                 events: vec![],
@@ -2504,7 +2504,7 @@ mod tests {
         };
         let props = vec![
             ("Name".into(), PropValue::String("Logo".into())),
-            ("Texture".into(), PropValue::String("rbxassetid://123456".into())),
+            ("LegacyUrl".into(), PropValue::String("rbxassetid://123456".into())),
             ("TextureContent".into(), PropValue::String("rbxassetid://789012".into())),
         ];
         let frame = create(&schema, 42, "Decal", 1, &props).unwrap();
@@ -2515,7 +2515,7 @@ mod tests {
         let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!("{ops:?}") };
         assert!(got.contains(&("Name".into(), PropValue::String("Logo".into()))), "{got:?}");
         assert!(
-            got.contains(&("Texture".into(), PropValue::String("rbxassetid://123456".into()))),
+            got.contains(&("LegacyUrl".into(), PropValue::String("rbxassetid://123456".into()))),
             "{got:?}"
         );
         assert!(
