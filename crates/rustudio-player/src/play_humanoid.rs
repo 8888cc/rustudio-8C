@@ -63,6 +63,10 @@ pub(crate) struct HumDyn {
     pub hum: Humanoid,
     pub had_floor: bool,
     pub floor_part: Option<Ref>,
+    /// Server-side floor sensor state when client-link visibility/proxies
+    /// differ from the server's colliders (for `NotReplicated` FloorMaterial).
+    pub server_had_floor: bool,
+    pub server_floor_part: Option<Ref>,
     /// Joint transforms used for this frame's pose.
     pub(super) transforms: HashMap<Ref, Xform>,
     /// A seat this character began to touch and the frames left until the
@@ -103,6 +107,8 @@ impl Default for HumDyn {
             hum,
             had_floor: false,
             floor_part: None,
+            server_had_floor: false,
+            server_floor_part: None,
             transforms: HashMap::new(),
             seat_wait: None,
             seat_left: None,
@@ -1327,6 +1333,20 @@ impl Game {
             &mut s.physics, doc, model, root, shape, &own, &states_off, forced_req,
             requires_neck, &mut ch.ladder, &mut ch.ladder_wait, inp,
         );
+        // Sample the server's own floor only when the owning client's link
+        // hides replicated parts or the character is standing on a client-only
+        // proxy part; otherwise both sides share the same floor ray hit.
+        let need_server_floor = senses_floor(hd.hum.state)
+            && (s.physics.has_client_hidden_parts()
+                || hd.floor_part.is_some_and(|p| s.physics.is_client_proxy_part(p)));
+        if need_server_floor {
+            let sf = s.physics.find_floor_server(root_xf.pos, rot, &shape, hd.server_had_floor, &own);
+            hd.server_had_floor = sf.is_some();
+            hd.server_floor_part = sf.and_then(|f| f.part);
+        } else {
+            hd.server_had_floor = senses_floor(hd.hum.state) && hd.had_floor;
+            hd.server_floor_part = hd.floor_part.filter(|_| hd.server_had_floor);
+        }
         out.state_change = change;
         if change.is_some() {
             out.limbs_off = true;
@@ -2237,25 +2257,53 @@ impl Game {
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
         ch.body.grounded = ch.dynamic.had_floor;
         let state = ch.state;
-        // Humanoid.FloorMaterial: the floor's material in the floor states,
-        // else Air (Seated, PlatformStanding, FallingDown…).
-        let floor = match ch.dynamic.floor_part.filter(|_| senses_floor(state) && ch.dynamic.had_floor) {
-            None => mech::MATERIAL_AIR,
-            Some(p) if self.doc.class_of(p).is_some_and(|k| k == "Terrain") => s
-                .physics
-                .terrain_material_under(root_xf.pos - Vec3::Y * (ch.shape.hip + ch.shape.root_size.y * 0.5) + Vec3::Y * 0.1)
+        let terrain_floor = |physics: &rustudio_physics::physics::Physics, root_pos: Vec3, shape: &rustudio_physics::physics::HumShape| -> u32 {
+            physics
+                .terrain_material_under(root_pos - Vec3::Y * (shape.hip + shape.root_size.y * 0.5) + Vec3::Y * 0.1)
                 .and_then(|m| rustudio_engine::ltypes::LEnumItem::from_name("Material", rustudio_core::terrain::material_name(m)))
                 .map(|e| e.value)
-                .unwrap_or(256),
-            // (A part only the client has: its document's.)
-            Some(p) => rustudio_render::scene::enum_u32(self.doc.prop(p, "Material"))
-                .or_else(|| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::enum_u32(cd.prop(p, "Material"))))
-                .unwrap_or(256),
+                .unwrap_or(256)
         };
-        if floor != ch.floor_material {
-            ch.floor_material = floor;
-            out.floor_changed = Some(floor);
+        let doc_mat = |doc: &Document, r: Ref| -> u32 {
+            rustudio_render::scene::enum_u32(doc.prop(r, "Material")).unwrap_or(256)
+        };
+        // Humanoid.FloorMaterial is ReadOnly + NotReplicated in Roblox: each
+        // side samples the floor material locally in its own DataModel / world,
+        // and reports Air outside floor-sensing states (Seated, FallingDown…).
+        let server_floor_part = ch.dynamic.server_floor_part.filter(|_| senses_floor(state) && ch.dynamic.server_had_floor);
+        let server_floor_is_terrain = server_floor_part.is_some_and(|p| self.doc.class_of(p).is_some_and(|k| k == "Terrain"));
+        let server_floor = match server_floor_part {
+            None => mech::MATERIAL_AIR,
+            Some(_) if server_floor_is_terrain => terrain_floor(&s.physics, root_xf.pos, &ch.shape),
+            Some(p) => doc_mat(&self.doc, p),
+        };
+        let client_floor_part = ch.dynamic.floor_part.filter(|_| senses_floor(state) && ch.dynamic.had_floor);
+        let client_floor = match client_floor_part {
+            None => mech::MATERIAL_AIR,
+            Some(p) if self.doc.class_of(p).is_some_and(|k| k == "Terrain") => {
+                terrain_floor(&s.physics, root_xf.pos, &ch.shape)
+            }
+            Some(p) => s
+                .physics
+                .link_material_of(p)
+                .or_else(|| {
+                    s.other_doc.as_ref().and_then(|cd| {
+                        let cr = s.map.s2c.get(&p).copied().unwrap_or(p);
+                        cd.exists(cr).then(|| doc_mat(cd, cr))
+                    })
+                })
+                .unwrap_or_else(|| doc_mat(&self.doc, p)),
+        };
+        if server_floor != ch.floor_material {
+            ch.floor_material = server_floor;
+            out.floor_changed = Some(server_floor);
         }
+        let client_floor_changed = if client_floor != ch.client_floor_material {
+            ch.client_floor_material = client_floor;
+            Some(client_floor)
+        } else {
+            None
+        };
         out.touches = Some(s.physics.humanoid_touching(model));
         let root = ch.rig.root;
         let server_owned = s.character_server_owned(&self.doc);
@@ -2281,14 +2329,44 @@ impl Game {
             rig::write_pose(&mut self.doc, &pose, None);
         }
         let humanoid = out.humanoid;
+        let fm_key = ustr("FloorMaterial");
         if let Some(m) = out.floor_changed {
             let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
             if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                inst.properties.insert(fm_key, v);
             }
-            self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
-            if let Some(s) = self.play.as_mut() {
-                s.write_prop_to_all_clients(humanoid, "FloorMaterial", v);
+            self.doc.mark_prop(humanoid, fm_key);
+        }
+        if let Some(s) = self.play.as_mut() {
+            if let Some(m) = client_floor_changed {
+                let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
+                s.write_prop_to_client(humanoid, "FloorMaterial", v);
+            }
+            for slot in s.client_slots.iter_mut().flatten() {
+                let (Some(&c_hum), Some(cdoc)) = (slot.map.s2c.get(&humanoid), slot.doc.as_mut()) else {
+                    continue;
+                };
+                let slot_floor = match server_floor_part {
+                    None => mech::MATERIAL_AIR,
+                    Some(_) if server_floor_is_terrain => server_floor,
+                    Some(p) => slot
+                        .map
+                        .s2c
+                        .get(&p)
+                        .copied()
+                        .filter(|&cr| cdoc.exists(cr))
+                        .map(|cr| rustudio_render::scene::enum_u32(cdoc.prop(cr, "Material")).unwrap_or(256))
+                        .unwrap_or(server_floor),
+                };
+                let cur = rustudio_render::scene::enum_u32(cdoc.prop(c_hum, "FloorMaterial"))
+                    .unwrap_or(mech::MATERIAL_AIR);
+                if slot_floor != cur {
+                    let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(slot_floor));
+                    if let Some(inst) = cdoc.dom.get_by_ref_mut(c_hum) {
+                        inst.properties.insert(fm_key, v);
+                    }
+                    cdoc.mark_prop(c_hum, fm_key);
+                }
             }
         }
         if fell {
@@ -4062,6 +4140,235 @@ mod script_moves_player_character_tests {
                 local c = _G.plk_c
                 assert(c.z0 - c.hrp.Position.Z > 10.0,
                     string.format("expected unlocked player client Z to resume replicating, delta=%.3f", c.z0 - c.hrp.Position.Z))
+            "#),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod floor_material_tests {
+    use super::super::studio_path;
+    use crate::game::Game;
+    use rustudio_engine::runtime::Side;
+
+    fn tick(game: &mut Game, ctx: &egui::Context, n: usize) {
+        for _ in 0..n {
+            game.play_tick(ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+    }
+
+    fn start_grounded() -> (Game, egui::Context) {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(plr, "no player")
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 90);
+        (game, ctx)
+    }
+
+    #[test]
+    fn floor_material_client_local_material_override_does_not_leak_to_server() {
+        let (mut game, ctx) = start_grounded();
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "server initial: " .. hum.FloorMaterial.Name)
+                _G.sfm_changes = 0
+                hum:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+                    _G.sfm_changes += 1
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "client initial: " .. hum.FloorMaterial.Name)
+                _G.cfm_changes = 0
+                hum:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+                    _G.cfm_changes += 1
+                end)
+                workspace.Baseplate.Material = Enum.Material.Ice
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 10);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Ice, "client expected Ice, got " .. hum.FloorMaterial.Name)
+                assert(_G.cfm_changes >= 1, "client FloorMaterial signal did not fire")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "server leaked client material: " .. hum.FloorMaterial.Name)
+                assert(_G.sfm_changes == 0, "server FloorMaterial signal fired spuriously: " .. tostring(_G.sfm_changes))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, "workspace.Baseplate.Material = Enum.Material.Plastic"),
+            None
+        );
+        tick(&mut game, &ctx, 10);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "client expected Plastic after restore, got " .. hum.FloorMaterial.Name)
+            "#),
+            None
+        );
+    }
+
+    #[test]
+    fn floor_material_client_only_floor_samples_independently_on_server() {
+        if !studio_path() || rustudio_physics::physics::client_link::off() {
+            return;
+        }
+        let (mut game, ctx) = start_grounded();
+
+        // 1. Client-only Neon floor over open void: client sees Neon, server sees Air.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local p = Instance.new("Part")
+                p.Name = "ClientVoidPad"
+                p.Anchored = true
+                p.CanCollide = true
+                p.Material = Enum.Material.Neon
+                p.Size = Vector3.new(32, 2, 32)
+                p.CFrame = CFrame.new(500, 40, 0)
+                p.Parent = workspace
+                local ch = game.Players.LocalPlayer.Character
+                ch.HumanoidRootPart.CFrame = CFrame.new(500, 45, 0)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 80);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Neon, "client void pad expected Neon, got " .. hum.FloorMaterial.Name)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Air, "server over void expected Air, got " .. hum.FloorMaterial.Name)
+            "#),
+            None
+        );
+
+        // 2. Client-only Neon pad 0.4 studs above a Server Wood floor:
+        // client stands on Neon; server's independent floor ray hits Wood.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local sf = Instance.new("Part")
+                sf.Name = "ServerWoodFloor"
+                sf.Anchored = true
+                sf.CanCollide = true
+                sf.Material = Enum.Material.Wood
+                sf.Size = Vector3.new(32, 2, 32)
+                sf.CFrame = CFrame.new(600, 40, 0)
+                sf.Parent = workspace
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 5);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local cf = Instance.new("Part")
+                cf.Name = "ClientNeonOverlay"
+                cf.Anchored = true
+                cf.CanCollide = true
+                cf.Material = Enum.Material.Neon
+                cf.Size = Vector3.new(32, 0.4, 32)
+                cf.CFrame = CFrame.new(600, 41.2, 0)
+                cf.Parent = workspace
+                local ch = game.Players.LocalPlayer.Character
+                ch.HumanoidRootPart.CFrame = CFrame.new(600, 46, 0)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 80);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Neon, "client overlay expected Neon, got " .. hum.FloorMaterial.Name)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Wood, "server under overlay expected Wood, got " .. hum.FloorMaterial.Name)
+            "#),
+            None
+        );
+    }
+
+    #[test]
+    fn floor_material_client_nocollide_upper_floor_preserves_server_sampling() {
+        if !studio_path() || rustudio_physics::physics::client_link::off() {
+            return;
+        }
+        let (mut game, ctx) = start_grounded();
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local bottom = Instance.new("Part")
+                bottom.Name = "StackBottomWood"
+                bottom.Anchored = true
+                bottom.CanCollide = true
+                bottom.Material = Enum.Material.Wood
+                bottom.Size = Vector3.new(32, 2, 32)
+                bottom.CFrame = CFrame.new(700, 40, 0)
+                bottom.Parent = workspace
+
+                local top = Instance.new("Part")
+                top.Name = "StackTopMetal"
+                top.Anchored = true
+                top.CanCollide = true
+                top.Material = Enum.Material.Metal
+                top.Size = Vector3.new(32, 0.4, 32)
+                top.CFrame = CFrame.new(700, 41.4, 0)
+                top.Parent = workspace
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 5);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                workspace.StackTopMetal.CanCollide = false
+                local ch = game.Players.LocalPlayer.Character
+                ch.HumanoidRootPart.CFrame = CFrame.new(700, 46, 0)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 90);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Wood, "client expected Wood, got " .. hum.FloorMaterial.Name)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Metal, "server expected Metal, got " .. hum.FloorMaterial.Name)
             "#),
             None
         );

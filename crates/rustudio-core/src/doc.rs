@@ -816,6 +816,19 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                     .insert("Enabled".into(), Variant::Bool(true));
             }
         }
+        // Deprecated `LODX` / `LODY` (Enum.LevelOfDetailSetting: High = 2) on
+        // DataModelMesh subclasses were removed from modern API dumps, so
+        // `rbx_binary` would otherwise fill sibling instances with u32::MAX.
+        if let Some(dmm) = cloned.classes.get_mut("DataModelMesh") {
+            for prop in ["LODX", "LODY"] {
+                if !dmm.default_properties.contains_key(prop) {
+                    dmm.default_properties.insert(
+                        prop.into(),
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+                    );
+                }
+            }
+        }
         cloned
     })
 }
@@ -881,6 +894,18 @@ pub fn shadowed_decal_view(inst: &rbx_dom_weak::Instance, key: &str) -> bool {
         })
 }
 
+/// Whether `inst` is archivable (`Instance.Archivable`, default `true`).
+/// Roblox Studio omits `Archivable = false` instances and their descendants
+/// when saving or publishing places and models.
+pub fn is_archivable(inst: &rbx_dom_weak::Instance) -> bool {
+    let arch = crate::ukey!("Archivable");
+    if let Some(Variant::Bool(b)) = inst.properties.get(&arch) {
+        return *b;
+    }
+    let arch_lower = crate::ukey!("archivable");
+    !matches!(inst.properties.get(&arch_lower), Some(Variant::Bool(false)))
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -888,33 +913,69 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let texture = crate::ukey!("Texture");
     let mut decals = Vec::new();
     let mut colors = false;
+    let mut skipped_roots = false;
+    let mut non_archivable_descendants = Vec::new();
+    let mut stack = Vec::new();
     for &root in refs {
-        for inst in dom.descendants_of(root) {
+        let Some(root_inst) = dom.get_by_ref(root) else {
+            continue;
+        };
+        if !is_archivable(root_inst) {
+            skipped_roots = true;
+            continue;
+        }
+        stack.push((root, true));
+        while let Some((cur, is_root)) = stack.pop() {
+            let Some(inst) = dom.get_by_ref(cur) else {
+                continue;
+            };
+            if !is_root && !is_archivable(inst) {
+                non_archivable_descendants.push(cur);
+                continue;
+            }
             if (inst.class == decal || inst.class == texture) && inst.properties.len() > 1 {
                 let [texture, map, old_texture, old_map] =
                     keys.map(|key| inst.properties.contains_key(&key));
                 if (texture && map) || (old_texture && old_map)
                     || (xml && (texture || map) && (old_texture || old_map))
                 {
-                    decals.push(inst.referent());
+                    decals.push(cur);
                 }
             }
             colors = colors || has_legacy_color(inst);
+            for &child in inst.children().iter().rev() {
+                stack.push((child, false));
+            }
         }
     }
-    if !colors && decals.is_empty() {
+    if !skipped_roots && non_archivable_descendants.is_empty() && !colors && decals.is_empty() {
         return None;
     }
+    let keep_roots: Vec<Ref> = refs
+        .iter()
+        .copied()
+        .filter(|&r| dom.get_by_ref(r).is_some_and(is_archivable))
+        .collect();
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-    let (roots, map) = dom.clone_multiple_into_external_mapped(refs, &mut clean);
+    let (roots, map) = dom.clone_multiple_into_external_mapped(&keep_roots, &mut clean);
+    for r in non_archivable_descendants {
+        if let Some(&mapped) = map.get(&r) {
+            if clean.get_by_ref(mapped).is_some() {
+                clean.destroy(mapped);
+            }
+        }
+    }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
     }
     for r in decals {
-        let inst = clean.get_by_ref_mut(map[&r]).unwrap();
-        let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
-        for key in &keys[first + 1..] {
-            inst.properties.remove(key);
+        if let Some(&mapped) = map.get(&r) {
+            if let Some(inst) = clean.get_by_ref_mut(mapped) {
+                let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
+                for key in &keys[first + 1..] {
+                    inst.properties.remove(key);
+                }
+            }
         }
     }
     Some((clean, roots))
@@ -1121,6 +1182,62 @@ pub const UNSAVED_SERVICES: &[&str] = &[
     "StudioService",
     "PluginDebugService",
     "ScriptEditorService",
+];
+
+/// Studio-only, internal, client-only, and runtime-only services that Roblox
+/// Studio marks `Archivable = false` and never serializes into `.rbxl` files.
+/// Filtering these in [`Document::save_roots`] also strips them when saving or
+/// publishing places previously saved by older builds that lacked this filter.
+pub const NON_ARCHIVABLE_SERVICES: &[&str] = &[
+    "ChangeHistoryService",
+    "CollaboratorsService",
+    "ContentProvider",
+    "CorePackages",
+    "DebuggerManager",
+    "EncodingService",
+    "Geometry",
+    "GuiService",
+    "HapticService",
+    "HeapProfilerService",
+    "HeightmapImporterService",
+    "HttpRbxApiService",
+    "KeyboardService",
+    "KeyframeSequenceProvider",
+    "LogService",
+    "MemStorageService",
+    "MeshContentProvider",
+    "MicroProfilerService",
+    "MouseService",
+    "NetworkClient",
+    "NetworkServer",
+    "NotificationService",
+    "PackageUIService",
+    "PluginPolicyService",
+    "ProcessInstancePhysicsService",
+    "PublishService",
+    "RbxAnalyticsService",
+    "ReflectionService",
+    "RemoteDebuggerServer",
+    "RobloxReplicatedStorage",
+    "RunService",
+    "RuntimeScriptService",
+    "ScriptContext",
+    "ScriptProfilerService",
+    "SharedTableRegistry",
+    "SlimContentProvider",
+    "SolidModelContentProvider",
+    "Stats",
+    "StudioAssetService",
+    "StudioDeviceEmulatorService",
+    "StudioPublishService",
+    "StudioTestService",
+    "TeamCreateService",
+    "TextService",
+    "ToastNotificationService",
+    "UserInputService",
+    "VersionControlService",
+    "VirtualInputManager",
+    "Visit",
 ];
 
 /// Whether `r` is in (or is) one of the UNSAVED_SERVICES.
@@ -1798,6 +1915,64 @@ impl Document {
             self.push_style_mark(mark);
         }
         self.push_mark(mark);
+    }
+
+    /// Fast-path `mark_prop(r, "CFrame")` for a non-service `BasePart` (used by
+    /// `WorldRoot:BulkMoveTo`). Caches `(parent, is_local_only)` across siblings
+    /// in a batch so thousands of parts under the same folder walk up the parent
+    /// chain only once.
+    #[inline]
+    pub fn mark_part_cframe(&mut self, r: Ref, parent: Ref, cframe_key: Ustr, parent_cache: &mut (Ref, bool)) {
+        self.revision += 1;
+        let root = self.dom.root_ref();
+        let is_local_only = if parent.is_none() {
+            true
+        } else if parent == root {
+            false
+        } else if parent == parent_cache.0 {
+            parent_cache.1
+        } else {
+            let mut cur = parent;
+            let local = loop {
+                let Some(inst) = self.dom.get_by_ref(cur) else {
+                    break true;
+                };
+                let p = inst.parent();
+                if p == root {
+                    break UNSAVED_SERVICES.contains(&inst.class.as_str());
+                }
+                if p.is_none() {
+                    break true;
+                }
+                cur = p;
+            };
+            *parent_cache = (parent, local);
+            local
+        };
+        if !is_local_only {
+            self.place_revision = self.place_revision.wrapping_add(1);
+        }
+        let mark = Mark::Prop(r, cframe_key);
+        let j = &mut self.journal;
+        if let Some(marks) = j.filtered[0].as_mut() {
+            if marks.len() >= mech::JOURNAL_READER_LAG {
+                j.filtered[0] = None;
+            } else {
+                marks.push(mark);
+            }
+        }
+        if j.marks.len() >= mech::JOURNAL_LIMIT {
+            self.reset_general_marks();
+            return;
+        }
+        let prev_end = j.base + j.marks.len() as u64;
+        j.marks.push(mark);
+        // The joint graph ignores CFrame marks (massless, non-structural);
+        // if it was already caught up, keep it caught up so bulk CFrame writes
+        // don't force `graph_marks()` to clone and scan thousands of CFrame marks.
+        if j.graph_pos.load(std::sync::atomic::Ordering::Relaxed) == prev_end + 1 {
+            j.graph_pos.store(prev_end + 2, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Preview-only numeric animation. Never write keys to the DOM, undo history or Team Create.
@@ -3743,6 +3918,13 @@ impl Document {
         added
     }
 
+    /// Marks a newly created root service as transient so it stays out of saved
+    /// place files and Play clones while it remains empty (no children and no
+    /// properties), matching Roblox Studio's on-demand `GetService` behavior.
+    pub fn mark_transient_service(&mut self, r: Ref) {
+        self.transient_services.insert(r);
+    }
+
     fn is_untouched_transient_service(&self, r: Ref) -> bool {
         self.transient_services.contains(&r)
             && self
@@ -3759,10 +3941,15 @@ impl Document {
             .copied()
             .filter(|&c| {
                 !self.is_untouched_transient_service(c)
-                    && !self
-                        .dom
-                        .get_by_ref(c)
-                        .is_some_and(|i| UNSAVED_SERVICES.contains(&i.class.as_str()))
+                    && self.dom.get_by_ref(c).is_some_and(|i| {
+                        let cls = i.class.as_str();
+                        is_archivable(i)
+                            && !UNSAVED_SERVICES.contains(&cls)
+                            && !NON_ARCHIVABLE_SERVICES.contains(&cls)
+                            && !(cls == "MarketplaceService"
+                                && i.children().is_empty()
+                                && i.properties.is_empty())
+                    })
             })
             .collect()
     }
@@ -9741,5 +9928,141 @@ mod spill_tests {
         assert!(play_in_place.find_child(p_root, "HttpService").is_some());
         assert!(play_in_place.find_child(p_root, "Debris").is_some());
         assert!(play_in_place.find_child(p_root, "UserInputService").is_none());
+    }
+
+    #[test]
+    fn save_omits_non_archivable_services_and_archivable_false_subtrees() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let ws = doc.workspace().unwrap();
+        let cam = doc.find_child(ws, "Camera").unwrap();
+
+        // Simulate services already present in an older polluted place file
+        // (not in transient_services) and a transient service created via GetService.
+        for cls in [
+            "ChangeHistoryService",
+            "MemStorageService",
+            "RunService",
+            "UserInputService",
+            "GuiService",
+            "EncodingService",
+            "ContentProvider",
+            "ReflectionService",
+            "VirtualInputManager",
+            "MarketplaceService",
+        ] {
+            doc.dom.insert(root, InstanceBuilder::new(cls).with_name(cls));
+        }
+        let transient_http = doc
+            .dom
+            .insert(root, InstanceBuilder::new("HttpService").with_name("HttpService"));
+        doc.mark_transient_service(transient_http);
+
+        // Non-archivable plugin runtime folder with a descendant, plus a normal part.
+        let hidden_folder = doc.dom.insert(
+            cam,
+            InstanceBuilder::new("Folder")
+                .with_name("EclipseBlastDisplay")
+                .with_property("Archivable", Variant::Bool(false)),
+        );
+        doc.dom.insert(
+            hidden_folder,
+            InstanceBuilder::new("Part").with_name("HiddenChildPart"),
+        );
+        let legacy_hidden = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Folder")
+                .with_name("LegacyHidden")
+                .with_property("archivable", Variant::Bool(false)),
+        );
+        doc.dom.insert(
+            legacy_hidden,
+            InstanceBuilder::new("Part").with_name("LegacyHiddenChild"),
+        );
+        doc.dom
+            .insert(ws, InstanceBuilder::new("Part").with_name("VisiblePart"));
+
+        // Binary (Zstd & LZ4) and XML saves must all strip non-archivable services and subtrees.
+        let mut zstd_bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut zstd_bytes)
+            .expect("zstd encode");
+        let lz4_bytes = doc.encode_all(false).expect("lz4 encode");
+        let xml_bytes = doc.encode_all(true).expect("xml encode");
+
+        for (label, bytes) in [("zstd", zstd_bytes), ("lz4", lz4_bytes), ("xml", xml_bytes)] {
+            let rt = Document::from_place_bytes(&bytes, format!("{label}.rbxl")).expect("decode");
+            let r = rt.dom.root_ref();
+            for cls in [
+                "ChangeHistoryService",
+                "MemStorageService",
+                "RunService",
+                "UserInputService",
+                "GuiService",
+                "EncodingService",
+                "ContentProvider",
+                "ReflectionService",
+                "VirtualInputManager",
+                "MarketplaceService",
+                "HttpService",
+            ] {
+                assert!(
+                    rt.find_child(r, cls).is_none(),
+                    "{label} should omit non-archivable/transient service {cls}"
+                );
+            }
+            assert!(
+                rt.dom.descendants().any(|i| i.name == "VisiblePart"),
+                "{label} should keep archivable parts"
+            );
+            for hidden_name in [
+                "EclipseBlastDisplay",
+                "HiddenChildPart",
+                "LegacyHidden",
+                "LegacyHiddenChild",
+            ] {
+                assert!(
+                    !rt.dom.descendants().any(|i| i.name == hidden_name),
+                    "{label} should omit Archivable=false instance {hidden_name}"
+                );
+            }
+        }
+
+        // Live DOM remains intact.
+        assert!(doc.dom.descendants().any(|i| i.name == "EclipseBlastDisplay"));
+        assert!(doc.dom.descendants().any(|i| i.name == "HiddenChildPart"));
+    }
+
+    #[test]
+    fn special_mesh_lod_defaults_avoid_u32_max_sentinel() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpecialMesh")
+                .with_name("WithLod")
+                .with_property("LODX", Variant::Enum(Enum::from_u32(2)))
+                .with_property("LODY", Variant::Enum(Enum::from_u32(2))),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpecialMesh").with_name("WithoutLod"),
+        );
+
+        let mut bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut bytes)
+            .expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "lod.rbxl".into()).expect("decode");
+        for inst in rt.dom.descendants().filter(|i| i.class == "SpecialMesh") {
+            for prop in ["LODX", "LODY"] {
+                assert_eq!(
+                    inst.properties.get(&ustr(prop)),
+                    Some(&Variant::Enum(Enum::from_u32(2))),
+                    "{}.{prop} should default to High (2), not u32::MAX",
+                    inst.name
+                );
+            }
+        }
     }
 }

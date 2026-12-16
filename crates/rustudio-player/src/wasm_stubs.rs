@@ -753,7 +753,7 @@ pub mod run_harness {
         pub shot_lines: Vec<String>,
         pub from_play: bool,
         pub play_started: Option<rustudio_core::time::Instant>,
-        pub play_game_time: Option<f32>,
+        pub play_game_time: Option<f64>,
         pub frame_ms: Vec<f32>,
         pub last_frame: Option<rustudio_core::time::Instant>,
         pub no_ui: bool,
@@ -773,6 +773,14 @@ pub mod run_harness {
     }
 
     impl RunHarness {
+        pub fn advance_play_game_time(&mut self, step: f32, fixed_dt: Option<f32>) {
+            let dt = match (fixed_dt, rustudio_core::sim_clock::dt_f64()) {
+                (Some(f), Some(exact)) if (step - f).abs() <= f32::EPSILON => exact,
+                _ => f64::from(step),
+            };
+            *self.play_game_time.get_or_insert(0.0) += dt;
+        }
+
         pub fn unheld_now(&self) -> f32 {
             rustudio_core::sim_clock::since(self.started).as_secs_f32()
         }

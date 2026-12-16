@@ -4297,6 +4297,9 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
         end
         last_device = "Keyboard"
     elseif mouse_keys[uit] then
+        if state == "Begin" or state == "End" or state == "Cancel" then
+            G.mouse_button_edge(Enum.UserInputType[uit].Value + 1, state == "Begin")
+        end
         if state == "Begin" or state == "End" then
             local kc = Enum.KeyCode[mouse_keys[uit]]
             local down = state == "Begin"
@@ -4329,6 +4332,11 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
     end
 end
 do
+    local window_focus = __rs_window_focus
+    __rs_window_focus = function(on)
+        if not on then G.mouse_button_edge(0, false) end
+        return window_focus(on)
+    end
     local inner = __rs_input_event
     if inner then
         __rs_input_event = function(state, uit, key, x, y, z, dx, dy, gpe, pointer)

@@ -405,6 +405,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetVelocityAtPosition", "BasePart"),
     ("CanCollideWith", "BasePart"),
     ("Raycast", "WorldRoot"),
+    ("BulkMoveTo", "WorldRoot"),
     ("CacheCurrentTerrain", "WorldRoot"),
     ("ClearCachedTerrain", "WorldRoot"),
     ("RaycastCachedTerrain", "WorldRoot"),
@@ -607,7 +608,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("UnbindAction", "ContextActionService"),
     ("BindToRenderStep", "RunService"),
     ("UnbindFromRenderStep", "RunService"),
-    ("BulkMoveTo", "WorldRoot"),
     ("IsUserFeatureEnabled", "UserSettings"),
     ("GetSharedTable", "SharedTableRegistry"),
     ("SetSharedTable", "SharedTableRegistry"),
@@ -10365,6 +10365,343 @@ pub fn get_core_native(lua: &Lua, key: &Value) -> mlua::Result<Value> {
     Ok(Value::Nil)
 }
 
+fn bulk_is_dict_table(t: &Table) -> bool {
+    let n = t.raw_len();
+    let mut count = 0usize;
+    for pair in t.clone().pairs::<Value, Value>() {
+        let Ok((k, _)) = pair else { return true };
+        count += 1;
+        let idx = match k {
+            Value::Integer(i) => i as f64,
+            Value::Number(f) => f,
+            _ => return true,
+        };
+        if idx < 1.0 || idx > n as f64 || idx != idx.floor() {
+            return true;
+        }
+    }
+    count > n
+}
+
+fn bulk_cast_name(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".to_string(),
+        Value::Boolean(_) => "bool".to_string(),
+        Value::Integer(_) | Value::Number(_) => "double".to_string(),
+        Value::String(_) => "string".to_string(),
+        Value::Function(_) => "Function".to_string(),
+        Value::Thread(_) => "thread".to_string(),
+        Value::Vector(_) => "Vector3".to_string(),
+        Value::Table(t) => {
+            if bulk_is_dict_table(t) {
+                "Dictionary".to_string()
+            } else {
+                "Array".to_string()
+            }
+        }
+        Value::UserData(_) => {
+            if let Some(e) = opt_ud::<LEnumItem>(v) {
+                e.enum_type
+            } else {
+                crate::cmeta::type_name(v)
+            }
+        }
+        _ => crate::cmeta::type_name(v),
+    }
+}
+
+fn bulk_lua_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "boolean",
+        Value::Integer(_) | Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::Function(_) => "function",
+        Value::Thread(_) => "thread",
+        Value::Vector(_) => "vector",
+        Value::Buffer(_) => "buffer",
+        _ => "userdata",
+    }
+}
+
+/// Native `WorldRoot:BulkMoveTo(partList, cframeList, eventMode)`.
+/// Validates arguments in Roblox Studio's exact order, applies all BasePart CFrames
+/// in a single `World` borrow, batches spatial-grid updates, carries rigid assemblies,
+/// and honors `Enum.BulkMoveMode.FireCFrameChanged` vs `FireAllEvents`.
+fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let mode = arg(args, 3);
+    let cframe_only = match &mode {
+        Value::Nil => false,
+        Value::UserData(_) if opt_ud::<LEnumItem>(&mode).is_some() => {
+            let e = opt_ud::<LEnumItem>(&mode).unwrap();
+            if e.enum_type != "BulkMoveMode" {
+                return Err(rt_err(format!("Unable to cast {} to BulkMoveMode", e.enum_type)));
+            }
+            e.value == 1
+        }
+        Value::String(s) => match s.to_str().ok().as_deref() {
+            Some("FireAllEvents") => false,
+            Some("FireCFrameChanged") => true,
+            _ => return Err(rt_err("Unable to cast string to BulkMoveMode")),
+        },
+        Value::Integer(i) => match *i {
+            0 => false,
+            1 => true,
+            _ => return Err(rt_err("Unable to cast double to BulkMoveMode")),
+        },
+        Value::Number(n) => {
+            let iv = n.floor();
+            if iv == 0.0 {
+                false
+            } else if iv == 1.0 {
+                true
+            } else {
+                return Err(rt_err("Unable to cast double to BulkMoveMode"));
+            }
+        }
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to BulkMoveMode",
+                bulk_cast_name(other)
+            )));
+        }
+    };
+
+    let cframes_val = arg(args, 2);
+    let cframes_tbl = match cframes_val {
+        Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+        Value::Table(t) => {
+            if bulk_is_dict_table(&t) {
+                return Err(rt_err("Unable to cast Dictionary to Array"));
+            }
+            t
+        }
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to Array",
+                bulk_cast_name(&other)
+            )));
+        }
+    };
+
+    let parts_val = arg(args, 1);
+    let parts_tbl = match parts_val {
+        Value::Table(t) => t,
+        other => {
+            return Err(rt_err(format!(
+                "Expected table argument, got {}",
+                bulk_lua_type_name(&other)
+            )));
+        }
+    };
+
+    let np = parts_tbl.raw_len();
+    let nc = cframes_tbl.raw_len();
+
+    let mut part_refs: Vec<Option<Ref>> = Vec::with_capacity(np);
+    for i in 1..=np {
+        let p: Value = parts_tbl.raw_get(i)?;
+        if p.is_nil() {
+            part_refs.push(None);
+        } else if let Some(r) = opt_inst(&p) {
+            part_refs.push(Some(r));
+        } else {
+            return Err(rt_err("Unable to cast value to Object"));
+        }
+    }
+
+    if np != nc {
+        return Err(rt_err(format!(
+            "Length of part list ({np}) and length of CFrame list ({nc}) do not match."
+        )));
+    }
+
+    let mut xforms: Vec<Xform> = Vec::with_capacity(nc);
+    for i in 1..=nc {
+        let cf_v: Value = cframes_tbl.raw_get(i)?;
+        if let Some(cf) = opt_ud::<LCFrame>(&cf_v) {
+            xforms.push(cf.0);
+        } else {
+            return Err(rt_err(format!(
+                "CFrame list must only contain CFrames, cframeList[{i}] is a {}.",
+                bulk_cast_name(&cf_v)
+            )));
+        }
+    }
+
+    if np == 0 {
+        return none();
+    }
+
+    // Check instance access & sandbox write permissions before mutating.
+    for r in part_refs.iter().flatten() {
+        check_instance_access(lua, *r)?;
+    }
+
+    let k_cf = rustudio_core::ukey!("CFrame");
+    let identity_cf = rbx_dom_weak::types::CFrame::identity();
+    let telemetry_on = rustudio_core::telemetry::on();
+    let has_collections = domains::services::has_collections(lua);
+
+    // Filter to movable BaseParts and run sandbox checks if the caller is sandboxed.
+    let mut movable: Vec<(Ref, Xform)> = Vec::with_capacity(np);
+    {
+        let w = world(lua)?;
+        let d = w.d();
+        for (p_opt, raw_cf) in part_refs.into_iter().zip(xforms) {
+            let Some(r) = p_opt else { continue };
+            let Some(class) = d.class_of(r) else { continue };
+            if class == "Terrain" || !doc::is_a(class.as_str(), "BasePart") {
+                continue;
+            }
+            movable.push((r, raw_cf));
+        }
+    }
+    if movable.is_empty() {
+        return none();
+    }
+    if security::is_sandboxed(lua) {
+        for &(r, _) in &movable {
+            if let Some(class) = world(lua)?.d().class_of(r) {
+                security::sandbox_check_write(lua, r, class.as_str(), "CFrame", &Value::Nil)?;
+            }
+        }
+    }
+
+    let mut moved_refs: Vec<Ref> = Vec::with_capacity(movable.len());
+    let mut event_refs: Vec<Ref> = Vec::new();
+    {
+        let mut w = world(lua)?;
+        let is_edit = w.mode == RunMode::Edit;
+        let record_rep = w.side == Side::Server && w.has_peer;
+        let has_any_rigid = domains::world::part::with_graph(w.d(), |g| g.has_any_rigid());
+        let mut parent_cache = (Ref::none(), false);
+
+        for (r, raw_cf) in movable {
+            let stored_xf = rustudio_core::math::cf32::stored_part(raw_cf);
+            let stored_cf = stored_xf.to_cframe();
+            let before_props = if is_edit && w.d().records_change(r) {
+                w.d().dom.get_by_ref(r).map(|i| i.properties.clone())
+            } else {
+                None
+            };
+            let (parent, before_xf) = {
+                let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
+                    continue;
+                };
+                let parent = inst.parent();
+                let before_xf = match inst.properties.get_mut(&k_cf) {
+                    Some(Variant::CFrame(slot)) => {
+                        if *slot == stored_cf {
+                            continue;
+                        }
+                        let old = Xform::from_cframe(slot);
+                        *slot = stored_cf;
+                        old
+                    }
+                    _ => {
+                        if stored_cf == identity_cf {
+                            continue;
+                        }
+                        inst.properties.insert(k_cf, Variant::CFrame(stored_cf));
+                        Xform {
+                            pos: Vec3::ZERO,
+                            rot: glam::Mat3::IDENTITY,
+                        }
+                    }
+                };
+                (parent, before_xf)
+            };
+            if let Some(before_props) = before_props {
+                note_prop_changes(&mut w, r, &before_props);
+            }
+            w.dm().mark_part_cframe(r, parent, k_cf, &mut parent_cache);
+            if record_rep {
+                w.record(RepOp::Prop(r, "CFrame".to_string()));
+            }
+            if let Some(peer) = &mut w.play_peer {
+                peer.authored_poses.insert(r);
+            }
+            if let Some(writes) = &mut w.guest_writes {
+                writes.poses.insert(r, stored_xf);
+            }
+            if !w.walking.is_empty() {
+                domains::anim::stop_walks_rooted_at(&mut w, r);
+            }
+            moved_refs.push(r);
+
+            if has_any_rigid {
+                let moves: Vec<(Ref, Xform)> = {
+                    let d = w.d();
+                    let carried = domains::world::part::with_graph(d, |g| g.carried_by_move(d, r));
+                    if carried.is_empty() {
+                        Vec::new()
+                    } else {
+                        let delta = cf_mul(&stored_xf, &cf_inv(&before_xf));
+                        carried
+                            .into_iter()
+                            .filter_map(|q| match d.prop(q, "CFrame") {
+                                Some(Variant::CFrame(cf)) => Some((
+                                    q,
+                                    cf_mul(&delta, &Xform::from_cframe(&cf)).orthonormalized(),
+                                )),
+                                _ => None,
+                            })
+                            .collect()
+                    }
+                };
+                if !moves.is_empty() {
+                    for &(q, _) in &moves {
+                        moved_refs.push(q);
+                    }
+                    apply_assembly_pose(&mut w, moves);
+                }
+            }
+
+            if w.listening.contains(&r) || w.item_changed || telemetry_on {
+                event_refs.push(r);
+            }
+        }
+        crate::spatial_grid::on_cframes_written_batch(lua, w.d(), &moved_refs);
+    }
+
+    if !event_refs.is_empty() {
+        let s_cf = Value::String(lua.create_string("CFrame")?);
+        let extras = if !cframe_only {
+            Some([
+                ("Changed:Position", Value::String(lua.create_string("Position")?)),
+                (
+                    "Changed:AssemblyCenterOfMass",
+                    Value::String(lua.create_string("AssemblyCenterOfMass")?),
+                ),
+                ("Changed:Orientation", Value::String(lua.create_string("Orientation")?)),
+                ("Changed:Rotation", Value::String(lua.create_string("Rotation")?)),
+            ])
+        } else {
+            None
+        };
+        let mut w = world(lua)?;
+        for r in event_refs {
+            w.property_changed(r, "CFrame", s_cf.clone());
+            if let Some(ref ex) = extras {
+                for (sig, sv) in ex {
+                    w.fire(r, "Changed", vec![sv.clone()]);
+                    w.fire(r, sig, vec![]);
+                }
+            }
+        }
+    }
+
+    if has_collections {
+        for r in moved_refs {
+            domains::services::note_collection_event(lua, "prop", r, Some("CFrame"));
+        }
+    }
+
+    none()
+}
+
 /// Engine methods from METHODS; None when `name` isn't one of them.
 pub fn call(
     lua: &Lua,
@@ -10841,6 +11178,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .unwrap_or(Vec3::ZERO);
             one(vec3_value(lua, v)?)
         }
+        "BulkMoveTo" => bulk_move_to(lua, args),
         "Raycast" => {
             // Check arguments right-to-left (params, direction, origin), matching Roblox reflection.
             let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
@@ -16211,5 +16549,137 @@ print("READY")
         }
         assert!(dlo.abs_diff_eq(Vec3::new(18.0, 25.0, 30.0), 1e-2), "dlo={dlo:?}");
         assert!(dhi.abs_diff_eq(Vec3::new(22.0, 29.0, 32.0), 1e-2), "dhi={dhi:?}");
+    }
+
+    #[test]
+    fn bulk_move_to_parity_modes_spatial_and_welds() {
+        let rt = Runtime::new().unwrap();
+        let d = Document::new_place();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        let src = r#"
+            local p1 = Instance.new("Part")
+            p1.Anchored = true
+            p1.Size = Vector3.new(4, 4, 4)
+            p1.CFrame = CFrame.new(0, 10, 0)
+            p1.Parent = workspace
+
+            local p2 = Instance.new("Part")
+            p2.Anchored = true
+            p2.Size = Vector3.new(4, 4, 4)
+            p2.CFrame = CFrame.new(10, 10, 0)
+            p2.Parent = workspace
+
+            local folder = Instance.new("Folder", workspace)
+
+            -- Warm up the spatial grid before moving anything (ray stops at y=5, above Baseplate).
+            assert(workspace:Raycast(Vector3.new(0, 20, 0), Vector3.new(0, -15, 0)).Instance == p1, "initial ray hit p1")
+            assert(workspace:Raycast(Vector3.new(50, 20, 0), Vector3.new(0, -15, 0)) == nil, "initial ray miss 50")
+
+            -- Fast-path namecall with nil & non-BasePart entries skipped.
+            local cf1 = CFrame.new(50, 10, 0)
+            local cf2 = CFrame.new(60, 10, 0) * CFrame.Angles(0, math.pi / 2, 0)
+            workspace:BulkMoveTo({p1, nil, folder, p2}, {cf1, CFrame.new(1,2,3), CFrame.new(4,5,6), cf2})
+            assert((p1.Position - Vector3.new(50, 10, 0)).Magnitude < 1e-4, "p1 moved")
+            assert((p2.Position - Vector3.new(60, 10, 0)).Magnitude < 1e-4, "p2 moved")
+
+            -- Spatial grid must see the new locations immediately.
+            assert(workspace:Raycast(Vector3.new(0, 20, 0), Vector3.new(0, -15, 0)) == nil, "old p1 pos empty")
+            assert(workspace:Raycast(Vector3.new(50, 20, 0), Vector3.new(0, -15, 0)).Instance == p1, "new p1 pos hit")
+            assert(workspace:Raycast(Vector3.new(60, 20, 0), Vector3.new(0, -15, 0)).Instance == p2, "new p2 pos hit")
+
+            -- Non-namecall invocation + WorldModel:BulkMoveTo.
+            local fn_bmt = workspace.BulkMoveTo
+            fn_bmt(workspace, {p1}, {CFrame.new(70, 10, 0)})
+            assert((p1.Position - Vector3.new(70, 10, 0)).Magnitude < 1e-4, "non-namecall moved p1")
+            local wm = Instance.new("WorldModel", workspace)
+            wm:BulkMoveTo({p1}, {CFrame.new(80, 10, 0)}, Enum.BulkMoveMode.FireCFrameChanged)
+            assert((p1.Position - Vector3.new(80, 10, 0)).Magnitude < 1e-4, "WorldModel moved p1")
+
+            -- Enum.BulkMoveMode.FireAllEvents vs FireCFrameChanged.
+            local changed_props = {}
+            local cf_sig, pos_sig = 0, 0
+            local c1 = p1.Changed:Connect(function(prop) table.insert(changed_props, prop) end)
+            local c2 = p1:GetPropertyChangedSignal("CFrame"):Connect(function() cf_sig += 1 end)
+            local c3 = p1:GetPropertyChangedSignal("Position"):Connect(function() pos_sig += 1 end)
+
+            workspace:BulkMoveTo({p1}, {CFrame.new(85, 10, 0)}, Enum.BulkMoveMode.FireCFrameChanged)
+            task.wait()
+            assert(cf_sig == 1, "FireCFrameChanged cf_sig=" .. cf_sig)
+            assert(pos_sig == 0, "FireCFrameChanged pos_sig=" .. pos_sig)
+            assert(#changed_props == 1 and changed_props[1] == "CFrame", "FireCFrameChanged props=" .. table.concat(changed_props, ","))
+
+            -- Unchanged CFrame fires nothing.
+            table.clear(changed_props)
+            cf_sig, pos_sig = 0, 0
+            workspace:BulkMoveTo({p1}, {CFrame.new(85, 10, 0)}, Enum.BulkMoveMode.FireAllEvents)
+            task.wait()
+            assert(cf_sig == 0 and pos_sig == 0 and #changed_props == 0, "unchanged fired")
+
+            -- FireAllEvents fires CFrame + Position + Orientation + Rotation + AssemblyCenterOfMass.
+            workspace:BulkMoveTo({p1}, {CFrame.new(90, 10, 0)}, Enum.BulkMoveMode.FireAllEvents)
+            task.wait()
+            assert(cf_sig == 1 and pos_sig == 1, string.format("FireAllEvents cf=%d pos=%d", cf_sig, pos_sig))
+            assert(#changed_props == 5, "FireAllEvents count=" .. #changed_props)
+            c1:Disconnect(); c2:Disconnect(); c3:Disconnect()
+
+            -- Welded assembly carry.
+            local a = Instance.new("Part")
+            a.Anchored = true
+            a.CFrame = CFrame.new(0, 50, 0)
+            a.Parent = workspace
+            local b = Instance.new("Part")
+            b.Anchored = false
+            b.CFrame = CFrame.new(0, 54, 0)
+            b.Parent = workspace
+            local wc = Instance.new("WeldConstraint")
+            wc.Part0 = a
+            wc.Part1 = b
+            wc.Parent = a
+            workspace:BulkMoveTo({a}, {CFrame.new(10, 50, 0)})
+            assert((b.Position - Vector3.new(10, 54, 0)).Magnitude < 1e-3, "welded b carried: " .. tostring(b.Position))
+
+            -- Validation errors & atomicity (no partial move on error).
+            local function expect_err(fn, want)
+                local ok, err = pcall(fn)
+                assert(not ok, "expected error: " .. want)
+                assert(string.find(tostring(err), want, 1, true), "got '" .. tostring(err) .. "', want '" .. want .. "'")
+            end
+            expect_err(function() fn_bmt({}) end, "Expected ':'")
+            expect_err(function() workspace:BulkMoveTo({p1}, nil) end, "Argument 2 missing or nil")
+            expect_err(function() workspace:BulkMoveTo({p1}, 123) end, "Unable to cast double to Array")
+            expect_err(function() workspace:BulkMoveTo({p1}, {a = CFrame.new()}) end, "Unable to cast Dictionary to Array")
+            expect_err(function() workspace:BulkMoveTo(123, {}) end, "Expected table argument, got number")
+            expect_err(function() workspace:BulkMoveTo({123}, {CFrame.new()}) end, "Unable to cast value to Object")
+            expect_err(function() workspace:BulkMoveTo({p1, p2}, {CFrame.new()}) end, "Length of part list (2) and length of CFrame list (1) do not match.")
+            expect_err(function() workspace:BulkMoveTo({p1, p2}, {CFrame.new(999, 0, 0), Vector3.zero}) end, "CFrame list must only contain CFrames, cframeList[2] is a Vector3.")
+            assert((p1.Position - Vector3.new(90, 10, 0)).Magnitude < 1e-4, "atomic: p1 must not move on error")
+            expect_err(function() workspace:BulkMoveTo({}, {}, Enum.PartType.Ball) end, "Unable to cast PartType to BulkMoveMode")
+            expect_err(function() workspace:BulkMoveTo({}, {}, "BadMode") end, "Unable to cast string to BulkMoveMode")
+            expect_err(function() workspace:BulkMoveTo({}, {}, 2) end, "Unable to cast double to BulkMoveMode")
+            expect_err(function() workspace:BulkMoveTo({}, {}, {}) end, "Unable to cast Array to BulkMoveMode")
+            expect_err(function() workspace:BulkMoveTo({}, {}, {a = 1}) end, "Unable to cast Dictionary to BulkMoveMode")
+            -- Valid string and numeric modes.
+            workspace:BulkMoveTo({p1}, {CFrame.new(91, 10, 0)}, "FireCFrameChanged")
+            workspace:BulkMoveTo({p1}, {CFrame.new(92, 10, 0)}, 1)
+            workspace:BulkMoveTo({p1}, {CFrame.new(93, 10, 0)}, 0)
+            assert((p1.Position - Vector3.new(93, 10, 0)).Magnitude < 1e-4, "numeric mode moved p1")
+            print("BULK_MOVE_OK")
+        "#;
+        let sss = {
+            let w = world(&rt.lua).unwrap();
+            w.d().find_child(w.d().dom.root_ref(), "ServerScriptService").unwrap()
+        };
+        let scr = {
+            let mut w = world(&rt.lua).unwrap();
+            w.dm().insert(sss, InstanceBuilder::new("Script").with_property("Source", src.to_string()))
+        };
+        rt.run_script(scr);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "errors: {out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("BULK_MOVE_OK")), "missing ok: {out:?}");
     }
 }

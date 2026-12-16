@@ -1484,6 +1484,14 @@ impl Graph {
     pub fn has_joints(&self, r: Ref) -> bool {
         self.joints.contains_key(&r)
     }
+    #[inline]
+    pub fn has_any_rigid(&self) -> bool {
+        !self.rigid.is_empty()
+    }
+    #[inline]
+    pub fn has_rigid(&self, r: Ref) -> bool {
+        self.rigid.contains_key(&r)
+    }
 
     /// The other parts a script's CFrame write on `r` carries along: `r`'s
     /// assembly as Studio 0.748 keeps it during Play (measured with

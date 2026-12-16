@@ -102,8 +102,10 @@ pub struct Character {
     /// parts were last worked out (play_humanoid.rs `ensure_hum_body`; MAX:
     /// not yet).
     pub accessories_seen: usize,
-    /// Humanoid.FloorMaterial as last written (Enum.Material value).
+    /// Server Humanoid.FloorMaterial as last written (Enum.Material value).
     pub floor_material: u32,
+    /// Owning client Humanoid.FloorMaterial as last written (Enum.Material value).
+    pub client_floor_material: u32,
     pub humanoid: Ref,
     pub rig: Rig,
     /// `rig::joints_key` when `rig` was read: a new key reads it again
@@ -1703,8 +1705,20 @@ impl PlaySession {
         self.write_pose_to_other_clients(pose, asm_root);
     }
 
-    /// Writes a replicated property directly to ALL clients' copies of `server_ref`
-    /// (used for `Humanoid.FloorMaterial` which is written alongside physics pose).
+    /// Writes a property directly to the owning client's copy of `server_ref`
+    /// (used for `NotReplicated` per-side properties like `Humanoid.FloorMaterial`).
+    pub(super) fn write_prop_to_client(&mut self, server_ref: Ref, prop: &str, val: Variant) {
+        let key = ustr(prop);
+        if let (Some(c), Some(cdoc)) = (self.map.s2c.get(&server_ref).copied(), self.other_doc.as_mut()) {
+            if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
+                inst.properties.insert(key, val);
+            }
+            cdoc.mark_prop(c, key);
+        }
+    }
+
+    /// Writes a replicated property directly to ALL clients' copies of `server_ref`.
+    #[allow(dead_code)]
     pub(super) fn write_prop_to_all_clients(&mut self, server_ref: Ref, prop: &str, val: Variant) {
         let key = ustr(prop);
         if let (Some(c), Some(cdoc)) = (self.map.s2c.get(&server_ref).copied(), self.other_doc.as_mut()) {
@@ -6035,7 +6049,8 @@ impl Game {
         let ch = Character {
             model: m,
             accessories_seen: usize::MAX,
-            floor_material: 0,
+            floor_material: mech::MATERIAL_AIR,
+            client_floor_material: mech::MATERIAL_AIR,
             humanoid,
             rig,
             rig_key,
@@ -7250,12 +7265,9 @@ impl Game {
         }
     }
 
-    /// Each joint's Motor6D.Transform as its owner has it: the server under
-    /// Server Authority, explicit server network ownership, or when this slot
-    /// is a remote/parallel-worker proxy (where the Guest replicates tracks to
-    /// the Server Animator via `ToHost::Tracks` and the Host's proxy
-    /// `other_doc` has no Transforms for the character); the in-process client
-    /// otherwise. Keyed by the server's motor; unset ones are left out.
+    /// Server colliders and replicated body positions follow the server's
+    /// own joints. Client Animator tracks reach that rig via sync_client_animator_tracks.
+    /// A local PreSimulation Transform only belongs in that client's ClientJoints solve.
     fn joint_transforms(&self) -> HashMap<Ref, Xform> {
         let mut out = HashMap::new();
         let Some(s) = self.play.as_ref() else {
@@ -7264,24 +7276,11 @@ impl Game {
         let Some(ch) = s.character.as_ref() else {
             return out;
         };
-        let use_server_doc = s.character_server_owned(&self.doc) || s.network_proxy();
         for j in &ch.rig.joints {
-            let client = (!use_server_doc)
-                .then(|| s.other_doc.as_ref().zip(s.map.s2c.get(&j.motor).copied()))
-                .flatten();
-            let v = match client {
-                Some((cd, m)) => cd
-                    .dom
-                    .get_by_ref(m)
-                    .and_then(|i| i.properties.get(&ustr("Transform")).cloned()),
-                None => self
-                    .doc
-                    .dom
-                    .get_by_ref(j.motor)
-                    .and_then(|i| i.properties.get(&ustr("Transform")).cloned()),
-            };
-            if let Some(Variant::CFrame(cf)) = v {
-                out.insert(j.motor, Xform::from_cframe(&cf));
+            if let Some(Variant::CFrame(cf)) = self.doc.dom.get_by_ref(j.motor)
+                .and_then(|i| i.properties.get(&ustr("Transform")))
+            {
+                out.insert(j.motor, Xform::from_cframe(cf));
             }
         }
         out
@@ -9371,30 +9370,24 @@ impl Game {
         let seat_server = my_hum_ev.and_then(|e| e.seat_server);
         let prep = rustudio_core::bench::scope("p6a_prep");
         let peer_proxy = self.play.as_ref().is_some_and(PlaySession::network_proxy);
+        // Both the local VM and the host's proxy need the solver snapshot.
+        // Peer::publish diffs the proxy world even on frames with no events.
+        let root_motion = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| (c.rig.root, c.velocity));
+        let mirror_motion = |s2c: &rustudio_core::RefMap,
+                             motion: &mut rustc_hash::FxHashMap<Ref, Vec3>,
+                             states: &mut HashMap<Ref, &'static str>| {
+            motion.clear();
+            motion.extend(velocities.iter().filter_map(|(r, v)| Some((*s2c.get(r)?, *v))));
+            if let Some((root, velocity)) = root_motion {
+                if let Some(&client_root) = s2c.get(&root) {
+                    motion.insert(client_root, velocity);
+                }
+            }
+            states.clear();
+            states.extend(state_names.iter().filter_map(|(r, name)| Some((*s2c.get(r)?, *name))));
+        };
         if peer_proxy {
-            let map_s2c: rustudio_core::RefMap = self
-                .play
-                .as_ref()
-                .map(|s| {
-                    let full = &s.map.s2c;
-                    let mut m = rustudio_core::RefMap::with_capacity_and_hasher(
-                        phase.part_touches.len() * 2 + phase.hum_events.len() * 2 + 2,
-                        Default::default(),
-                    );
-                    for r in phase
-                        .part_touches
-                        .iter()
-                        .flat_map(|t| [t.a, t.b])
-                        .chain(phase.hum_events.iter().filter_map(|e| e.humanoid_server))
-                        .chain(phase.hum_events.iter().filter_map(|e| e.seat_server))
-                    {
-                        if let Some(&c) = full.get(&r) {
-                            m.insert(r, c);
-                        }
-                    }
-                    m
-                })
-                .unwrap_or_default();
+            let server_doc_id = self.doc.id;
             if let Some(s) = self.play.as_mut() {
                 let hums: Vec<HumPhaseEvents> = phase.hum_events.iter().filter(|e| e.server_seated()).cloned().collect();
                 if !hums.is_empty() || !phase.npc_events.is_empty() {
@@ -9402,12 +9395,17 @@ impl Game {
                 }
             }
             drop(prep);
-            self.with_side(Side::Client, |rt, _, _| {
-                phase.fire_touches(rt, Some(&map_s2c));
+            self.with_side(Side::Client, |rt, _, map| {
+                if let Some(mut w) = rt.world_mut() {
+                    let world = &mut *w;
+                    mirror_motion(&map.s2c, &mut world.velocities, &mut world.humanoid_states);
+                    rustudio_physics::physics::live::mirror(server_doc_id, world.d().id, &map.s2c);
+                }
+                phase.fire_touches(rt, Some(&map.s2c));
                 ServerPhase::fire_humanoid_list(
                     phase.hum_events.iter().filter(|e| !e.server_seated()),
                     rt,
-                    Some(&map_s2c),
+                    Some(&map.s2c),
                     true,
                 );
             });
@@ -9446,7 +9444,6 @@ impl Game {
                     .chain(phase.hum_events.iter().filter_map(|e| e.humanoid_server))
                     .chain(phase.hum_events.iter().filter_map(|e| e.seat_server))
                     .chain(current_seat)
-                    .chain(state_names.keys().copied())
                     .chain(s.character.as_ref().map(|c| c.rig.root))
                 {
                     if let Some(&c) = full.get(&r) {
@@ -9483,10 +9480,6 @@ impl Game {
             .map(|s| std::mem::take(&mut s.client_touches))
             .unwrap_or_default();
         let humanoid_client = humanoid_server.and_then(|h| map_s2c.get(&h).copied());
-        let mut client_states: HashMap<Ref, &'static str> = state_names
-            .iter()
-            .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v)))
-            .collect();
         let (gui_events, gui_layout, mouse_events, menu_events, menu_open) =
             match self.play.as_mut() {
                 Some(s) => (
@@ -9629,27 +9622,15 @@ impl Game {
             .as_ref()
             .map(|s| s.client_sim.own_motion(&s.map.c2s))
             .unwrap_or_default();
-        let mut client_velocities: rustc_hash::FxHashMap<Ref, Vec3> = {
-            let mut v = rustc_hash::FxHashMap::with_capacity_and_hasher(
-                velocities.len() + client_own.len() + 1,
-                Default::default(),
-            );
-            if let Some(s) = self.play.as_ref() {
-                let full = &s.map.s2c;
-                for (k, vel) in velocities {
-                    if let Some(&c) = full.get(k) {
-                        v.insert(c, *vel);
-                    }
-                }
-                if let Some(c) = s.character.as_ref() {
-                    if let Some(&cr) = map_s2c.get(&c.rig.root) {
-                        v.insert(cr, c.velocity);
-                    }
-                }
-            }
-            v.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
-            v
-        };
+        let mut client_states = HashMap::with_capacity(state_names.len());
+        let mut client_velocities = rustc_hash::FxHashMap::with_capacity_and_hasher(
+            velocities.len() + client_own.len() + 1,
+            Default::default(),
+        );
+        if let Some(s) = self.play.as_ref() {
+            mirror_motion(&s.map.s2c, &mut client_velocities, &mut client_states);
+        }
+        client_velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
         drop(prep);
         // A connected peer drives its own VehicleSeat (`apply_peer_vehicle_input`);
         // its host-side proxy has no keys of its own to write over it.

@@ -767,6 +767,34 @@ fn multi_client_graph_parameters_follow_the_owning_track_without_replay() {
     game.stop_play(&mut ());
 }
 
+/// A local procedural pose must not move the server's limb away from its
+/// own Motor6D. Animator track replication is tested separately below.
+#[test]
+fn multi_client_local_motor_transform_stays_on_its_client() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 20);
+    let shoulder = r#"local c = game.Players.Player1.Character
+        local j = c:FindFirstChild("Right Shoulder", true) or c:FindFirstChild("RightShoulder", true)"#;
+    let pose = format!(r#"{shoulder}
+        game:GetService("RunService").PreSimulation:Connect(function()
+            j.Transform = CFrame.new(10, 0, 0)
+        end)"#);
+    assert_eq!(game.run_luau_client(0, &pose), None);
+    tick(&mut game, 10);
+    let observe = |offset: i32| format!(r#"(function()
+        {shoulder}
+        local actual = j.Part0.CFrame:ToObjectSpace(j.Part1.CFrame)
+        local expected = j.C0 * j.Transform * j.C1:Inverse()
+        return math.abs(j.Transform.X - {offset}) < 0.01 and
+            (actual.Position - expected.Position).Magnitude < 0.01
+    end)()"#);
+    assert_eq!(eval_client(&mut game, 0, &observe(10)), "true", "local arm");
+    assert_eq!(eval_server(&mut game, &observe(0)), "true", "server arm");
+    assert_eq!(eval_client(&mut game, 1, &observe(0)), "true", "remote arm");
+}
+
 #[test]
 fn multi_client_animations_replicate_to_other_clients_without_echo() {
     let mut game = Game::new(None);

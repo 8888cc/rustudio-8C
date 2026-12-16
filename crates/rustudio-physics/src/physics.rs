@@ -8508,8 +8508,37 @@ impl Physics {
         self.find_floor_len(root, rot, size, len, had_floor, own)
     }
 
+    /// Server-side floor ray fan: excludes client-only proxy colliders and does
+    /// not hide replicated server parts that the owning client locally hid or
+    /// made `CanCollide = false`. Used for server-side `Humanoid.FloorMaterial`
+    /// (`NotReplicated`, evaluated locally on each peer).
+    pub fn find_floor_server<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
+        let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
+        let len = mech::FLOOR_RAY_EXTRA * (sh.hip + size.y)
+            + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE };
+        self.find_floor_len_with(root, rot, size, len, had_floor, own, |h| {
+            !self.link.proxy_colliders.contains(&h)
+        })
+    }
+
     /// Floor ray fan with an explicit ray length (`ControllerPartSensor.SearchDistance`).
     pub fn find_floor_len<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, size: Vec3, len: f32, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
+        let by_collider = &self.by_collider;
+        self.find_floor_len_with(root, rot, size, len, had_floor, own, |h| {
+            !self.link.hides_from(h, by_collider, own)
+        })
+    }
+
+    fn find_floor_len_with<S: std::hash::BuildHasher, F: Fn(rp::ColliderHandle) -> bool>(
+        &self,
+        root: Vec3,
+        rot: Quat,
+        size: Vec3,
+        len: f32,
+        had_floor: bool,
+        own: &std::collections::HashSet<Ref, S>,
+        allow: F,
+    ) -> Option<HumFloor> {
         let size = size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
         let s = size * mech::FLOOR_RAY_SPREAD;
         if len <= 0.0 {
@@ -8518,7 +8547,7 @@ impl Physics {
         let groups = self.interaction(&self.char_group);
         let by_collider = &self.by_collider;
         let base_keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-            by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own)
+            by_collider.get(&h).is_none_or(|r| !own.contains(r)) && allow(h)
         };
         let base_qp = self.world.query_pipeline_with_filter(
             rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&base_keep),
@@ -8534,7 +8563,7 @@ impl Physics {
             for _ in 1..4 {
                 let slice = &inside[..inside_len];
                 let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !slice.contains(&h) && !self.link.hides_from(h, by_collider, own)
+                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !slice.contains(&h) && allow(h)
                 };
                 let qp = self.world.query_pipeline_with_filter(
                     rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep),

@@ -270,7 +270,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --wheel N@S[:X,Y]    turn the mouse wheel N notches over the 3D view's centre
                        (or at view position X,Y)
   --type TEXT@S        type TEXT at S seconds (into a focused TextBox)
-  --rdrag DX,DY@S      right-drag over the 3D view by DX,DY pixels
+  --rdrag DX,DY@S[:X,Y] right-drag over the 3D view by DX,DY pixels (centre, or at X,Y)
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
   --lhold X,Y@S:HOLD   press the left button at X,Y at S seconds, let go HOLD seconds later
@@ -990,7 +990,7 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match app::HarnessAction::parse_rdrag(&v) {
                     Some(x) => actions.extend(x),
-                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
+                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS[:X,Y])"),
                 }
             }
             "--clients" => {

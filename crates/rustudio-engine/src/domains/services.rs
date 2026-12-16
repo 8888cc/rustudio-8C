@@ -4989,6 +4989,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Whether any `CollectionService:CreateCollection` handle is live.
+#[inline]
+pub fn has_collections(lua: &Lua) -> bool {
+    state(lua).is_ok_and(|st| st.has_collections)
+}
+
 /// Queues a deferred CollectionHandle update when any collection handle is live.
 /// Zero cost when no `CollectionService:CreateCollection` handle exists.
 pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) {

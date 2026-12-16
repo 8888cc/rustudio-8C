@@ -6171,6 +6171,12 @@ impl RustudioApp {
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
+            if let Some(sim_dt) = rustudio_core::sim_clock::dt_f64() {
+                rustudio_engine::runtime::advance_sim_clock_frame(sim_dt);
+            }
+        }
         let ctx = ui.ctx().clone();
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
@@ -6392,7 +6398,7 @@ impl RustudioApp {
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
-                *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
+                ed.harness.run.advance_play_game_time(step, ed.game.fixed_dt);
             }
             let _p = rustudio_core::bench::scope("play_tick");
             crate::present_trace::mark("sim0");
@@ -6580,7 +6586,7 @@ impl RustudioApp {
             #[cfg(not(target_arch = "wasm32"))]
             ed.export_jobs.modal(&ctx, true);
             if ed.harness.run.screenshot.is_some() {
-                ed.harness_tick(&ctx);
+                ed.harness_tick(&ctx, &self.watchdog);
                 ctx.request_repaint();
             }
             if ed.game.account.busy() || ed.game.assets.busy() {
@@ -7448,7 +7454,7 @@ impl RustudioApp {
             });
         }
         crate::christmas::paint_overlay(&ctx);
-        ed.harness_tick(&ctx);
+        ed.harness_tick(&ctx, &self.watchdog);
         #[cfg(unix)]
         ed.control_tick(&ctx);
         ed.mcp_tick(&ctx);
@@ -7648,26 +7654,35 @@ impl Editor {
 
 impl Editor {
     #[cfg(target_arch = "wasm32")]
-    fn harness_tick(&mut self, _ctx: &egui::Context) {}
+    fn harness_tick(&mut self, _ctx: &egui::Context, _watchdog: &crate::frame_watchdog::Watchdog) {}
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn harness_tick(&mut self, ctx: &egui::Context) {
+    fn harness_tick(&mut self, ctx: &egui::Context, watchdog: &crate::frame_watchdog::Watchdog) {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
-            if let Some(n) = self.harness.start_play_multi.take() {
-                self.ui.run_type = crate::studio_ui::RunType::ServerClients;
-                self.ui.server_client_count = n.min(8) as u8;
-                self.start_play_multi(n);
-            } else {
-                let clients = rustudio_core::rustudio_settings::clients();
-                if clients > 1 {
-                    self.ui.run_type = crate::studio_ui::RunType::ServerClients;
-                    self.ui.server_client_count = clients.min(8) as u8;
-                    self.start_play_multi(clients);
-                } else {
-                    self.start_play(rustudio_engine::runtime::RunMode::Play);
-                }
-            }
+            // Synchronous Play startup in harness / --fixed-dt runs waits on
+            // account/avatar settlement (up to 20 s) plus CoreScripts init.
+            watchdog.with_in_frame_budget(
+                "Play startup",
+                "synchronous account settle and Play initialization",
+                std::time::Duration::from_secs(25),
+                || {
+                    if let Some(n) = self.harness.start_play_multi.take() {
+                        self.ui.run_type = crate::studio_ui::RunType::ServerClients;
+                        self.ui.server_client_count = n.min(8) as u8;
+                        self.start_play_multi(n);
+                    } else {
+                        let clients = rustudio_core::rustudio_settings::clients();
+                        if clients > 1 {
+                            self.ui.run_type = crate::studio_ui::RunType::ServerClients;
+                            self.ui.server_client_count = clients.min(8) as u8;
+                            self.start_play_multi(clients);
+                        } else {
+                            self.start_play(rustudio_engine::runtime::RunMode::Play);
+                        }
+                    }
+                },
+            );
             self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
         }
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {

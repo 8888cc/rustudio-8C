@@ -398,6 +398,8 @@ pub(crate) struct Guest {
     link_hidden: rustc_hash::FxHashMap<Ref, Ref>,
     /// Replicated wire `Ref`s currently `CanCollide=false` on client while colliding on mirror.
     link_nocollide: rustc_hash::FxHashSet<Ref>,
+    /// Replicated wire `Ref`s whose client `Material` differs from the mirror's.
+    link_materials: rustc_hash::FxHashMap<Ref, u32>,
     /// Whether `Reader::ClientPhysics` marks have been initialized on the client doc.
     link_scanned: bool,
     /// Last replicated `Tool` observed parented under `LocalPlayer.Character`
@@ -445,6 +447,7 @@ impl Guest {
             last_link_sync: None,
             link_hidden: Default::default(),
             link_nocollide: Default::default(),
+            link_materials: Default::default(),
             link_scanned: false,
             guest_equipped_tool: None,
             local_avatar: None,
@@ -2046,7 +2049,10 @@ impl Guest {
             // Diff-gated ClientLinkSync (Studio solver path only).
             if studio_path() && !rustudio_physics::physics::client_link::off() {
                 let sync = self.collect_client_link_sync(game, char_root);
-                let empty = sync.hidden.is_empty() && sync.statics.is_empty() && sync.proxies.is_empty();
+                let empty = sync.hidden.is_empty()
+                    && sync.statics.is_empty()
+                    && sync.proxies.is_empty()
+                    && sync.materials.is_empty();
                 if (!empty || self.last_link_sync.is_some()) && self.last_link_sync.as_ref() != Some(&sync) {
                     self.link.send(ToHost::ClientLinkSync(Box::new(sync.clone())), false)?;
                     self.last_link_sync = if empty { None } else { Some(sync) };
@@ -2157,8 +2163,10 @@ impl Guest {
             return Default::default();
         };
         let can_collide = ustr("CanCollide");
+        let material_key = ustr("Material");
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
+        let mut mat_parts: Vec<Ref> = Vec::new();
         let mut all = false;
         if !self.link_scanned {
             self.link_scanned = true;
@@ -2166,6 +2174,7 @@ impl Guest {
         } else if !cd.visit_marks_for(rustudio_core::doc::Reader::ClientPhysics, |m| match *m {
             rustudio_core::doc::Mark::Tree(c) => trees.push(c),
             rustudio_core::doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+            rustudio_core::doc::Mark::Prop(c, name) if name == material_key => mat_parts.push(c),
             _ => {}
         }) {
             all = true;
@@ -2173,9 +2182,11 @@ impl Guest {
         let ws = cd.workspace();
         let is_part = |d: &Document, r: Ref| d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain");
         let inside = |c: Ref| ws.is_some_and(|w| cd.dom.get_by_ref(c).is_some() && cd.is_ancestor(w, c));
+        let mat_of = |d: &Document, r: Ref| rustudio_render::scene::enum_u32(d.prop(r, "Material")).unwrap_or(256);
         if all {
             self.link_hidden.clear();
             self.link_nocollide.clear();
+            self.link_materials.clear();
             let off = |d: &Document, r: Ref| matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
             for (&c, &w) in &s.map.c2s {
                 if !is_part(mirror, w) {
@@ -2185,6 +2196,12 @@ impl Guest {
                     self.link_hidden.insert(w, c);
                 } else if off(cd, c) && !off(mirror, w) {
                     self.link_nocollide.insert(w);
+                }
+                if cd.exists(c) {
+                    let cm = mat_of(cd, c);
+                    if cm != mat_of(mirror, w) {
+                        self.link_materials.insert(w, cm);
+                    }
                 }
             }
         } else {
@@ -2213,6 +2230,21 @@ impl Guest {
                 }
             }
             self.link_nocollide.retain(|w| mirror.exists(*w));
+            for c in mat_parts {
+                if let Some(&w) = s.map.c2s.get(&c) {
+                    if is_part(mirror, w) && cd.exists(c) {
+                        let cm = mat_of(cd, c);
+                        if cm != mat_of(mirror, w) {
+                            self.link_materials.insert(w, cm);
+                        } else {
+                            self.link_materials.remove(&w);
+                        }
+                    } else {
+                        self.link_materials.remove(&w);
+                    }
+                }
+            }
+            self.link_materials.retain(|w, _| mirror.exists(*w));
         }
         let mut hidden: Vec<Ref> = self
             .link_hidden
@@ -2222,6 +2254,8 @@ impl Guest {
             .collect();
         hidden.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
         hidden.dedup();
+        let mut materials: Vec<(Ref, u32)> = self.link_materials.iter().map(|(&w, &m)| (w, m)).collect();
+        materials.sort_unstable_by_key(|(r, _)| rbx_dom_weak::ref_order(*r));
         let (char_pos, char_speed) = char_root
             .and_then(|cr| {
                 let pos = rustudio_render::scene::xform_of(cd, cr)?.pos;
@@ -2234,8 +2268,8 @@ impl Guest {
                 Some((pos, speed))
             })
             .map_or((None, 0.0), |(p, sp)| (Some(p), sp));
-        let (statics, proxies) = s.client_sim.extract_remote_link(&s.map.c2s, char_pos, char_speed);
-        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies }
+        let (statics, proxies) = s.client_sim.extract_remote_link(cd, &s.map.c2s, char_pos, char_speed);
+        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies, materials }
     }
 }
 
@@ -2648,6 +2682,47 @@ mod parallel_solo_parity_tests {
     }
 
     #[test]
+    fn parallel_solo_character_motion_follows_solver_after_impulse() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        let check = |pair: &mut LocalSoloPair| {
+            let root = "game.Players:GetPlayers()[1].Character.HumanoidRootPart";
+            let guest = "game.Players.LocalPlayer.Character";
+            let server_v = pair.host_vec(&format!("{root}.AssemblyLinearVelocity"));
+            let client_v = LocalSoloPair::eval(
+                &mut pair.guest_game, Side::Client,
+                &format!("({guest}.HumanoidRootPart.AssemblyLinearVelocity - Vector3.new({}, {}, {})).Magnitude",
+                    server_v.x, server_v.y, server_v.z),
+            );
+            let host_state = LocalSoloPair::eval(&mut pair.host, Side::Server,
+                "game.Players:GetPlayers()[1].Character.Humanoid:GetState().Name");
+            let guest_state = LocalSoloPair::eval(&mut pair.guest_game, Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid:GetState().Name");
+            assert_eq!(guest_state, host_state, "guest missed the solver's humanoid state");
+            assert!(client_v.parse::<f32>().unwrap() < 0.001, "server {server_v:?}, guest error {client_v}");
+            (host_state, server_v)
+        };
+        assert_eq!(pair.guest_game.run_luau(Side::Client, r#"
+            local c = game.Players.LocalPlayer.Character
+            c.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+            c.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(14, 36, 0)
+        "#), None);
+        for _ in 0..7 {
+            pair.step(&kb);
+        }
+        let (state, v) = check(&mut pair);
+        assert_eq!(state, "Freefall");
+        assert!(v.y > 0.0 && v.y < 36.0, "gravity should reduce the launch speed: {v:?}");
+        for _ in 0..60 {
+            pair.step(&kb);
+        }
+        let (state, v) = check(&mut pair);
+        assert_eq!(state, "Running");
+        assert!(v.length() < 0.1, "the character should have stopped: {v:?}");
+    }
+
+    #[test]
     fn parallel_solo_workspace_gravity_and_vector_force_mover() {
         let mut pair = LocalSoloPair::new(|_| {});
         pair.wait_character();
@@ -2843,6 +2918,90 @@ mod parallel_solo_parity_tests {
             (pos.x - 500.0).abs() < 4.0 && pos.y >= 41.0 && pos.y <= 48.0,
             "character should stand on client-local floor via ClientLinkSync, got pos={pos:?}"
         );
+    }
+
+    #[test]
+    fn parallel_solo_floor_material_client_only_and_local_override() {
+        if !studio_path() || rustudio_physics::physics::client_link::off() {
+            return;
+        }
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..30 {
+            pair.step(&kb);
+        }
+        let host_fm = |pair: &mut LocalSoloPair| {
+            LocalSoloPair::eval(
+                &mut pair.host,
+                Side::Server,
+                "game.Players:GetPlayers()[1].Character:FindFirstChildOfClass('Humanoid').FloorMaterial.Name",
+            )
+        };
+        let guest_fm = |pair: &mut LocalSoloPair| {
+            LocalSoloPair::eval(
+                &mut pair.guest_game,
+                Side::Client,
+                "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid').FloorMaterial.Name",
+            )
+        };
+
+        assert_eq!(host_fm(&mut pair), "Plastic");
+        assert_eq!(guest_fm(&mut pair), "Plastic");
+
+        // 1. Guest-local Material override on a replicated floor part.
+        assert_eq!(
+            pair.guest_game
+                .run_luau(Side::Client, "workspace.Baseplate.Material = Enum.Material.Ice"),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(guest_fm(&mut pair), "Ice", "guest should read local Ice material");
+        assert_eq!(host_fm(&mut pair), "Plastic", "host server should keep Plastic");
+
+        // 2. Guest-only Neon floor over open void: guest sees Neon, host server sees Air.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local floor = Instance.new("Part")
+                floor.Name = "ClientOnlyNeonFloor"
+                floor.Anchored = true
+                floor.CanCollide = true
+                floor.Material = Enum.Material.Neon
+                floor.Size = Vector3.new(32, 2, 32)
+                floor.CFrame = CFrame.new(500, 40, 0)
+                floor.Parent = workspace
+                _G.localFloor = floor
+                game.Players.LocalPlayer.Character.HumanoidRootPart.CFrame = CFrame.new(500, 46, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..90 {
+            pair.step(&kb);
+        }
+        let pos = pair.host_root_pos();
+        assert!(
+            (pos.x - 500.0).abs() < 4.0 && pos.y >= 41.0 && pos.y <= 48.0,
+            "character should stand on client-local Neon floor, got pos={pos:?}"
+        );
+        assert_eq!(guest_fm(&mut pair), "Neon", "guest should read client-only Neon floor");
+        assert_eq!(host_fm(&mut pair), "Air", "host server over void should read Air");
+
+        // 3. Updating client-only floor Material propagates to guest FloorMaterial without leaking to server.
+        assert_eq!(
+            pair.guest_game
+                .run_luau(Side::Client, "_G.localFloor.Material = Enum.Material.Grass"),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(guest_fm(&mut pair), "Grass", "guest should update to Grass");
+        assert_eq!(host_fm(&mut pair), "Air", "host server should remain Air");
     }
 
     #[test]

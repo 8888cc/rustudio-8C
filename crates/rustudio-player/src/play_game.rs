@@ -125,22 +125,101 @@ fn under_workspace(d: &Document, r: Ref) -> bool {
     false
 }
 
-fn listener_velocity(previous: Option<(Vec3, f64)>, pos: Vec3, now: f64) -> Vec3 {
-    let Some((last, time)) = previous else { return Vec3::ZERO };
+fn sample_velocity(previous: Option<(Vec3, f64)>, pos: Vec3, now: f64) -> Option<Vec3> {
+    let (last, time) = previous?;
     let dt = now - time;
-    if dt <= 1e-4 || dt >= 0.25 { return Vec3::ZERO; }
+    if dt <= 1e-4 || dt >= 0.25 {
+        return None;
+    }
     let v = (pos - last) / dt as f32;
-    // A cut or teleport beyond the existing listener velocity limit is a
+    // A cut or teleport beyond the existing velocity limit is a
     // discontinuity, not a frame of travel at maximum Doppler velocity.
-    if v.length_squared() <= 500.0 * 500.0 { v } else { Vec3::ZERO }
+    (v.length_squared() <= 500.0 * 500.0).then_some(v)
+}
+
+fn track_doppler_factor(
+    d: &Document,
+    r: Ref,
+    ear: Vec3,
+    listener_vel: Option<Vec3>,
+    prev_emitter: Option<(Vec3, f64)>,
+    emit_pos: Option<Vec3>,
+    now: f64,
+) -> f32 {
+    let (Some(emit_pos), Some(l_vel)) = (emit_pos, listener_vel) else {
+        return 1.0;
+    };
+    let Some(e_vel) = sample_velocity(prev_emitter, emit_pos, now) else {
+        return 1.0;
+    };
+    rustudio_engine::audio_scene::doppler_factor_with_velocity(d, r, ear, l_vel, Some(e_vel))
 }
 
 #[test]
 fn listener_teleport_does_not_shift_pitch() {
     let last = Some((Vec3::ZERO, 0.0));
-    assert_eq!(listener_velocity(last, Vec3::X, 0.125), Vec3::X * 8.);
-    assert_eq!(listener_velocity(last, Vec3::X * 100., 0.01), Vec3::ZERO);
-    assert_eq!(listener_velocity(last, Vec3::Y, 1.0), Vec3::ZERO);
+    assert_eq!(sample_velocity(last, Vec3::X, 0.125), Some(Vec3::X * 8.));
+    assert_eq!(sample_velocity(last, Vec3::X * 100., 0.01), None);
+    assert_eq!(sample_velocity(last, Vec3::Y, 1.0), None);
+    assert_eq!(sample_velocity(None, Vec3::X, 0.125), None);
+}
+
+#[test]
+fn character_attached_sound_moving_with_camera_keeps_unity_pitch() {
+    use rbx_dom_weak::InstanceBuilder;
+    let mut d = Document::new_place();
+    let ws = d.workspace().unwrap();
+    let part = d.dom.insert(
+        ws,
+        InstanceBuilder::new("Part").with_property(
+            "CFrame",
+            rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 5.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ),
+        ),
+    );
+    let sound = d.dom.insert(part, InstanceBuilder::new("Sound"));
+
+    let t0 = 1.0;
+    let dt = 1.0 / 60.0;
+    let mut last_listener = Some((Vec3::new(0.0, 8.0, 12.0), t0));
+    let mut last_emitter = Some((Vec3::new(0.0, 5.0, 0.0), t0));
+
+    // Character + third-person camera run forward and backward at 60 studs/s
+    // without DOM AssemblyLinearVelocity being updated.
+    for (step, vel) in [
+        (1, Vec3::new(0.0, 0.0, -60.0)),
+        (2, Vec3::new(0.0, 0.0, -60.0)),
+        (3, Vec3::new(0.0, 0.0, 60.0)),
+        (4, Vec3::new(45.0, 0.0, -45.0)),
+    ] {
+        let now = t0 + step as f64 * dt;
+        let emit_pos = last_emitter.unwrap().0 + vel * dt as f32;
+        let ear = last_listener.unwrap().0 + vel * dt as f32;
+        d.set_prop_live(
+            part,
+            ustr("CFrame"),
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(emit_pos.x, emit_pos.y, emit_pos.z),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+        );
+        let l_vel = sample_velocity(last_listener.replace((ear, now)), ear, now);
+        let doppler = track_doppler_factor(&d, sound, ear, l_vel, last_emitter, Some(emit_pos), now);
+        last_emitter = Some((emit_pos, now));
+        assert!(
+            (doppler - 1.0).abs() < 1e-5,
+            "step {step}: expected unity Doppler when camera tracks character sound, got {doppler}"
+        );
+    }
+
+    // First frame of a brand-new sound while camera is already moving must not glitch.
+    let now = t0 + 5.0 * dt;
+    let ear = last_listener.unwrap().0 + Vec3::new(0.0, 0.0, -60.0) * dt as f32;
+    let l_vel = sample_velocity(last_listener.replace((ear, now)), ear, now);
+    let first_frame = track_doppler_factor(&d, sound, ear, l_vel, None, Some(last_emitter.unwrap().0), now);
+    assert_eq!(first_frame, 1.0);
 }
 
 struct Track {
@@ -156,6 +235,8 @@ struct Track {
     /// Started via Resume() / Playing = true: start from the current
     /// TimePosition rather than resetting to the explicitly set TimePosition.
     resume: bool,
+    /// Previous sampled `(emitter_world_pos, play_time)` for per-tick Doppler velocity.
+    last_emitter: Option<(Vec3, f64)>,
 }
 
 #[derive(Clone)]
@@ -3455,7 +3536,11 @@ impl Game {
     /// active client (uses that client's own `Workspace.CurrentCamera` so parked
     /// clients attenuate against their own camera, not the viewed client's).
     fn active_client_cam_pos_right(&self) -> (Vec3, Vec3) {
-        if let Some(s) = self.play.as_ref().filter(|s| s.client_count > 1) {
+        if let Some(s) = self
+            .play
+            .as_ref()
+            .filter(|s| s.client_count > 1 || (s.mode == RunMode::Play && s.showing == Side::Client))
+        {
             if let Some(cd) = s.other_doc.as_ref() {
                 if let Some(ws) = cd.workspace() {
                     let cam = match cd.prop(ws, "CurrentCamera") {
@@ -3496,7 +3581,15 @@ impl Game {
             key ^= s.game.local_plays.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             s.game.tracks.insert(
                 key,
-                Track { server, client, pending: None, id: None, detached: true, resume: false },
+                Track {
+                    server,
+                    client,
+                    pending: None,
+                    id: None,
+                    detached: true,
+                    resume: false,
+                    last_emitter: None,
+                },
             );
             self.start_sound(key);
             return;
@@ -3511,6 +3604,7 @@ impl Game {
                     id: None,
                     detached: false,
                     resume: cmd == SoundCmd::Resume,
+                    last_emitter: None,
                 });
                 t.server = t.server.or(server);
                 t.client = t.client.or(client);
@@ -3708,6 +3802,7 @@ impl Game {
                     Some(t) => {
                         t.pending = None;
                         t.id = Some(id.clone());
+                        t.last_emitter = None;
                         t.detached
                     }
                     None => false,
@@ -3766,7 +3861,13 @@ impl Game {
                     audio.configure(key, sound.groups, sound.settings);
                     if audio.play(key, bytes, sound.volume, sound.speed, false, sound.position, sound.region).is_ok() {
                         s.game.tracks.insert(key, Track {
-                            server: None, client: None, pending: None, id: None, detached: true, resume: false,
+                            server: None,
+                            client: None,
+                            pending: None,
+                            id: None,
+                            detached: true,
+                            resume: false,
+                            last_emitter: None,
                         });
                         self.log_audio_start(key, &sound.id);
                     } else {
@@ -4203,8 +4304,8 @@ impl Game {
             let (ear, right) = rustudio_engine::audio_scene::listener_frame(
                 listener_doc, cam, cam_right, self.audio_listener(),
             );
-            let listener_vel = self.play.as_mut().map_or(Vec3::ZERO, |s| {
-                listener_velocity(s.game.last_listener.replace((ear, now)), ear, now)
+            let listener_vel = self.play.as_mut().and_then(|s| {
+                sample_velocity(s.game.last_listener.replace((ear, now)), ear, now)
             });
             for (k, server, client, detached) in tracks {
                 let playing = self
@@ -4226,14 +4327,26 @@ impl Game {
                         inp.sound_pos.insert(r, pos);
                     });
                 }
+                let prev_emitter = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.game.tracks.get(&k))
+                    .and_then(|t| t.last_emitter);
                 let settings = self.sound_doc(server, client).map(|(d, r)| {
                     let base_speed = f32_prop(d, r, "PlaybackSpeed", 1.);
-                    let doppler = rustudio_engine::audio_scene::doppler_factor(d, r, ear, listener_vel);
+                    let emitter = rustudio_engine::audio_scene::emitter_pos_and_part(d, r);
+                    let doppler = track_doppler_factor(
+                        d,
+                        r,
+                        ear,
+                        listener_vel,
+                        prev_emitter,
+                        emitter.map(|(p, _)| p),
+                        now,
+                    );
                     let (groups, s_cfg) =
                         rustudio_engine::audio_scene::settings(d, r, ear, right, None);
-                    let occ_raw = if let Some((emit_pos, emit_part)) =
-                        rustudio_engine::audio_scene::emitter_pos_and_part(d, r)
-                    {
+                    let occ_raw = if let Some((emit_pos, emit_part)) = emitter {
                         self.play
                             .as_ref()
                             .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
@@ -4246,14 +4359,18 @@ impl Game {
                         base_speed * doppler,
                         matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
                         occ_raw,
+                        emitter.map(|(p, _)| p),
                         groups,
                         s_cfg,
                     )
                 });
-                if let (Some((vol, speed, looped, occ_raw, groups, mut settings)), Some(ps)) = (
+                if let (Some((vol, speed, looped, occ_raw, emit_pos, groups, mut settings)), Some(ps)) = (
                     settings,
                     self.play.as_mut(),
                 ) {
+                    if let Some(t) = ps.game.tracks.get_mut(&k) {
+                        t.last_emitter = emit_pos.map(|p| (p, now));
+                    }
                     let smoothed = ps
                         .game
                         .occlusion_ema

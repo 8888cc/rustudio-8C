@@ -2327,6 +2327,198 @@ unsafe fn fast_namecall(
                             }
                         }
                     }
+                    ("BulkMoveTo", 3) | ("BulkMoveTo", 4)
+                        if ffi::lua_type(l, 2) == ffi::LUA_TTABLE
+                            && ffi::lua_type(l, 3) == ffi::LUA_TTABLE =>
+                    {
+                        let rt = route(inline_class, name, atom);
+                        if matches!(rt.disp, Disp::Method("BulkMoveTo", _))
+                            && rt.method.extended
+                            && !rt.method.core
+                            && rt.method.domains == 0
+                            && !rt.restricted
+                            && !rt.overridable
+                            && doc::is_a(inline_class.as_str(), "WorldRoot")
+                        {
+                            let lua = Lua::get_or_init_from_ptr(l);
+                            let mode_ok = if n == 3 {
+                                true
+                            } else {
+                                crate::ltypes::bulk_move_mode_at(lua, l, 4).is_some()
+                            };
+                            if mode_ok && !domains::services::has_collections(lua) {
+                                let np = ffi::lua_objlen(l, 2);
+                                let nc = ffi::lua_objlen(l, 3);
+                                if np == nc && ffi::lua_checkstack(l, 4) != 0 {
+                                    std::thread_local! {
+                                        static BMT_SCRATCH: std::cell::RefCell<Vec<(Ref, Xform)>> =
+                                            const { std::cell::RefCell::new(Vec::new()) };
+                                        static BMT_MOVED: std::cell::RefCell<Vec<Ref>> =
+                                            const { std::cell::RefCell::new(Vec::new()) };
+                                    }
+                                    let valid = BMT_SCRATCH.with(|cell| {
+                                        let mut buf = cell.borrow_mut();
+                                        buf.clear();
+                                        buf.reserve(np);
+                                        let mut iter: std::ffi::c_int = 0;
+                                        let top = ffi::lua_gettop(l);
+                                        let k_part = rustudio_core::ukey!("Part");
+                                        let k_terrain = rustudio_core::ukey!("Terrain");
+                                        for k in 1..=np {
+                                            iter = ffi::lua_rawiter(l, 3, iter);
+                                            if iter < 0 {
+                                                return false;
+                                            }
+                                            let key_ok = ffi::lua_type(l, -2) == ffi::LUA_TNUMBER
+                                                && ffi::lua_tonumber(l, -2) == k as f64;
+                                            let cf = if key_ok {
+                                                crate::ltypes::cframe_at(l, -1)
+                                            } else {
+                                                None
+                                            };
+                                            let Some(cf) = cf else {
+                                                ffi::lua_settop(l, top);
+                                                return false;
+                                            };
+                                            let pty = ffi::lua_rawgeti(l, 2, k as ffi::lua_Integer);
+                                            if pty == ffi::LUA_TNIL {
+                                                ffi::lua_settop(l, top);
+                                                continue;
+                                            }
+                                            let p = ffi::lua_touserdatatagged(l, -1, crate::ltypes::INST_TAG)
+                                                as *const LInst;
+                                            if p.is_null() {
+                                                ffi::lua_settop(l, top);
+                                                return false;
+                                            }
+                                            let inst = p.read_unaligned();
+                                            ffi::lua_settop(l, top);
+                                            if inst.1.is_empty() {
+                                                return false;
+                                            }
+                                            if inst.1 == k_part
+                                                || (inst.1 != k_terrain && doc::is_a(inst.1.as_str(), "BasePart"))
+                                            {
+                                                buf.push((inst.0, cf));
+                                            }
+                                        }
+                                        // Ensure cframes table has no extra / dictionary keys.
+                                        if ffi::lua_rawiter(l, 3, iter) >= 0 {
+                                            ffi::lua_settop(l, top);
+                                            return false;
+                                        }
+                                        true
+                                    });
+                                    if valid {
+                                        let has_sg = lua
+                                            .app_data_ref::<crate::spatial_grid::SpatialGrid>()
+                                            .is_some();
+                                        let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                                            if !w.now.is_empty()
+                                                || w.mode == RunMode::Edit
+                                                || w.authority.next_gen_replication
+                                                || w.item_changed
+                                                || !w.walking.is_empty()
+                                            {
+                                                return false;
+                                            }
+                                            BMT_SCRATCH.with(|cell| {
+                                                let buf = cell.borrow();
+                                                if buf.is_empty() {
+                                                    return true;
+                                                }
+                                                if !w.listening.is_empty()
+                                                    && buf.iter().any(|(r, _)| w.listening.contains(r))
+                                                {
+                                                    return false;
+                                                }
+                                                let needs_carry = domains::world::part::with_graph(w.d(), |g| {
+                                                    g.has_any_rigid()
+                                                        && buf.iter().any(|(r, _)| g.has_rigid(*r))
+                                                });
+                                                if needs_carry {
+                                                    return false;
+                                                }
+                                                let k_cf = rustudio_core::ukey!("CFrame");
+                                                let identity_cf = rbx_dom_weak::types::CFrame::identity();
+                                                let record_rep = w.side == Side::Server && w.has_peer;
+                                                let has_peer_poses = w.play_peer.is_some();
+                                                let has_guest_writes = w.guest_writes.is_some();
+                                                let mut parent_cache = (Ref::none(), false);
+
+                                                BMT_MOVED.with(|mcell| {
+                                                    let mut moved = mcell.borrow_mut();
+                                                    moved.clear();
+                                                    for &(r, raw_cf) in buf.iter() {
+                                                        let stored_xf =
+                                                            rustudio_core::math::cf32::stored_part(raw_cf);
+                                                        let stored_cf = stored_xf.to_cframe();
+                                                        let parent = {
+                                                            let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
+                                                                continue;
+                                                            };
+                                                            let parent = inst.parent();
+                                                            match inst.properties.get_mut(&k_cf) {
+                                                                Some(Variant::CFrame(slot)) => {
+                                                                    if *slot == stored_cf {
+                                                                        continue;
+                                                                    }
+                                                                    *slot = stored_cf;
+                                                                }
+                                                                _ => {
+                                                                    if stored_cf == identity_cf {
+                                                                        continue;
+                                                                    }
+                                                                    inst.properties.insert(
+                                                                        k_cf,
+                                                                        Variant::CFrame(stored_cf),
+                                                                    );
+                                                                }
+                                                            }
+                                                            parent
+                                                        };
+                                                        w.dm().mark_part_cframe(
+                                                            r,
+                                                            parent,
+                                                            k_cf,
+                                                            &mut parent_cache,
+                                                        );
+                                                        if record_rep {
+                                                            w.record(RepOp::Prop(r, "CFrame".to_string()));
+                                                        }
+                                                        if has_peer_poses {
+                                                            if let Some(peer) = &mut w.play_peer {
+                                                                peer.authored_poses.insert(r);
+                                                            }
+                                                        }
+                                                        if has_guest_writes {
+                                                            if let Some(writes) = &mut w.guest_writes {
+                                                                writes.poses.insert(r, stored_xf);
+                                                            }
+                                                        }
+                                                        if has_sg {
+                                                            moved.push(r);
+                                                        }
+                                                    }
+                                                    if has_sg && !moved.is_empty() {
+                                                        crate::spatial_grid::on_cframes_written_batch(
+                                                            lua,
+                                                            w.d(),
+                                                            &moved,
+                                                        );
+                                                    }
+                                                });
+                                                true
+                                            })
+                                        });
+                                        if done == Some(true) {
+                                            return -3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

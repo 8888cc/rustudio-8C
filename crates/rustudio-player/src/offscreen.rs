@@ -149,6 +149,7 @@ pub fn run<A: eframe::App>(
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     let start = Instant::now();
+    let sim_start = rustudio_core::sim_clock::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
         .ok()
@@ -159,10 +160,15 @@ pub fn run<A: eframe::App>(
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
+        let egui_time = if rustudio_core::sim_clock::on() {
+            rustudio_core::sim_clock::since(sim_start).as_secs_f64()
+        } else {
+            start.elapsed().as_secs_f64()
+        };
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
-            time: Some(start.elapsed().as_secs_f64()),
-            predicted_dt: period.as_secs_f32(),
+            time: Some(egui_time),
+            predicted_dt: rustudio_core::sim_clock::dt().unwrap_or_else(|| period.as_secs_f32()),
             max_texture_side: font_limit,
             focused: true,
             events: std::mem::take(&mut events),

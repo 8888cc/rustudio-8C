@@ -2486,6 +2486,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "image_loaded",
         lua.create_function(|_, id: String| Ok(!id.is_empty() && crate::gui::share().loaded.contains(&id)))?,
     )?;
+    // Polling is per runtime. A GUI snapshot can belong to another client
+    // or already contain the release for a same-frame click.
+    g.set(
+        "mouse_button_edge",
+        lua.create_function(|lua, (button, down): (usize, bool)| {
+            let buttons = &mut world(lua)?.input.mouse_buttons;
+            if button == 0 {
+                buttons.fill(false);
+            } else if let Some(slot) = buttons.get_mut(button - 1) {
+                *slot = down;
+            }
+            Ok(())
+        })?,
+    )?;
     g.set(
         "buttons",
         lua.create_function(|_, ()| {

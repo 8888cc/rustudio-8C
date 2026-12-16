@@ -1663,6 +1663,32 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
     }
 }
 
+/// Batched version of `on_prop_written(..., "CFrame")` for `WorldRoot:BulkMoveTo`.
+/// Borrows `SpatialGrid` once for the whole batch and avoids cloning single-part unit lists.
+pub fn on_cframes_written_batch(lua: &Lua, d: &Document, refs: &[Ref]) {
+    if refs.is_empty() || lua.app_data_ref::<SpatialGrid>().is_none() {
+        return;
+    }
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    sg.reset_if_doc_changed(d.id);
+    for &r in refs {
+        let Some(&root) = sg.holder.get(&r) else { continue };
+        let Some(wg) = sg.worlds.get_mut(&root) else { continue };
+        let Some(&uid) = wg.unit_of.get(&r) else { continue };
+        let Some(u) = wg.units[uid as usize].as_ref() else { continue };
+        if u.place == Place::Waits {
+            continue;
+        }
+        let np = if u.parts.len() == 1 {
+            unit_place(d, &[r])
+        } else {
+            let parts = u.parts.clone();
+            unit_place(d, &parts)
+        };
+        wg.set_place(uid, np, false);
+    }
+}
+
 /// Clamps a query box `(center, half_extent)` to `center +- QUERY_CLAMP` on each axis.
 #[inline]
 pub fn clamp_query_box(center: Vec3, half_extent: Vec3) -> (Vec3, Vec3, bool) {

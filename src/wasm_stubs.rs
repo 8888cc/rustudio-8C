@@ -55,6 +55,15 @@ pub mod frame_watchdog {
         pub fn hidden(&self) {}
         pub fn begin(&self, _active: bool) {}
         pub fn stage(&self, _prev: &'static str, _next: &'static str) {}
+        pub fn with_in_frame_budget<R>(
+            &self,
+            _stage: &'static str,
+            _pending: &str,
+            _budget: std::time::Duration,
+            f: impl FnOnce() -> R,
+        ) -> R {
+            f()
+        }
         pub fn complete(&self) {}
     }
 }

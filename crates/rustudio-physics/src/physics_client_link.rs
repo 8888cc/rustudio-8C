@@ -227,6 +227,10 @@ fn u8_to_rule(v: u8) -> rp::CoefficientCombineRule {
     }
 }
 
+fn default_plastic_material() -> u32 {
+    256
+}
+
 /// One client-local collider (anchored static or member of a dynamic body).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteLinkCollider {
@@ -240,6 +244,9 @@ pub struct RemoteLinkCollider {
     pub collision_groups: (u32, u32),
     pub user_data: [u64; 2],
     pub sensor: bool,
+    /// `Enum.Material` value on the client (for owning-client `Humanoid.FloorMaterial`).
+    #[serde(default = "default_plastic_material")]
+    pub material: u32,
 }
 
 /// One client-local dynamic body near the character.
@@ -263,6 +270,10 @@ pub struct ClientLinkSync {
     pub hidden: Vec<Ref>,
     pub statics: Vec<RemoteLinkCollider>,
     pub proxies: Vec<RemoteLinkProxy>,
+    /// Replicated parts whose `Material` was overridden locally on the guest
+    /// (`(wire_ref, Enum.Material value)`), for owning-client `FloorMaterial`.
+    #[serde(default)]
+    pub materials: Vec<(Ref, u32)>,
 }
 
 struct RemoteStaticCopy {
@@ -295,6 +306,10 @@ pub struct Link {
     remote_statics: HashMap<Ref, RemoteStaticCopy>,
     /// Remote/local guest's client-local dynamic stand-ins near its character.
     remote_proxies: HashMap<u64, RemoteProxy>,
+    /// Client-only remote collider `Ref` → its `Enum.Material` value.
+    remote_collider_materials: HashMap<Ref, u32>,
+    /// Replicated server `Ref` → guest-local `Enum.Material` override.
+    remote_part_materials: HashMap<Ref, u32>,
     // Only the local character skips server colliders absent on its client.
     unstreamed: rustc_hash::FxHashSet<Ref>,
     streaming_revision: Option<u64>,
@@ -331,6 +346,7 @@ impl Link {
         self.proxies.clear();
         self.remote_proxies.clear();
         self.remote_statics.clear();
+        self.remote_collider_materials.clear();
         self.part_body.clear();
         self.proxy_colliders.clear();
         self.friction.clear();
@@ -378,6 +394,19 @@ impl Link {
 
     pub(super) fn friction_of(&self, r: Ref) -> Option<(f32, f32)> {
         self.friction.get(&r).copied()
+    }
+
+    pub(super) fn remote_material_of(&self, r: Ref) -> Option<u32> {
+        self.remote_part_materials
+            .get(&r)
+            .copied()
+            .or_else(|| self.remote_collider_materials.get(&r).copied())
+    }
+
+    pub(super) fn is_proxy_part(&self, r: Ref) -> bool {
+        self.statics.contains_key(&r)
+            || self.part_body.contains_key(&r)
+            || self.remote_statics.contains_key(&r)
     }
 
     /// Whether a query by a character (its parts `own`) should skip this collider:
@@ -448,6 +477,25 @@ impl Link {
 impl Physics {
     pub fn streaming_visibility_revision(&self) -> Option<u64> {
         self.link.streaming_revision
+    }
+
+    /// Guest-synced `Enum.Material` for a client-only linked part or a
+    /// replicated part whose `Material` was overridden locally on the guest.
+    pub fn link_material_of(&self, part: Ref) -> Option<u32> {
+        self.link.remote_material_of(part)
+    }
+
+    /// Whether `part` is a client-only linked static/dynamic stand-in collider
+    /// (absent from the server's DataModel).
+    pub fn is_client_proxy_part(&self, part: Ref) -> bool {
+        self.link.is_proxy_part(part)
+    }
+
+    /// Whether the owning client currently hides or disables `CanCollide` on
+    /// any replicated server part (so server floor rays may hit a different
+    /// floor than the client's).
+    pub fn has_client_hidden_parts(&self) -> bool {
+        !self.link.all_server_parts_visible()
     }
 
     pub fn set_streaming_visibility(
@@ -849,6 +897,7 @@ impl Physics {
         for r in &p.parts {
             self.link.part_body.remove(r);
             self.link.friction.remove(r);
+            self.link.remote_collider_materials.remove(r);
         }
         if let Some(sv) = self.studio.as_mut() {
             sv.note_mass(p.body, None);
@@ -951,6 +1000,12 @@ impl Physics {
                 }
             }
         }
+        self.link.remote_part_materials.clear();
+        for &(wr, mat) in &sync.materials {
+            if let Some(&sr) = c2s.get(&wr) {
+                self.link.remote_part_materials.insert(sr, mat);
+            }
+        }
         // Reconcile remote static colliders.
         let mut keep_statics: HashSet<Ref> = HashSet::default();
         for spec in sync.statics.iter().take(512) {
@@ -978,7 +1033,9 @@ impl Physics {
                         }
                         cur.spec.pose = spec.pose;
                     }
+                    cur.spec.material = spec.material;
                 }
+                self.link.remote_collider_materials.insert(spec.part, spec.material);
                 continue;
             }
             if let Some(old) = self.link.remote_statics.remove(&spec.part) {
@@ -986,6 +1043,7 @@ impl Physics {
                 self.link.proxy_colliders.remove(&old.mirror);
                 self.world.remove_collider(old.mirror);
                 self.link.friction.remove(&spec.part);
+                self.link.remote_collider_materials.remove(&spec.part);
             }
             let Some(shared) = spec.shape.to_shared() else { continue };
             let ud = ((spec.user_data[1] as u128) << 64) | (spec.user_data[0] as u128);
@@ -1018,6 +1076,7 @@ impl Physics {
             if let Some(c) = self.world.colliders.get(gc) {
                 self.link.friction.insert(spec.part, (c.friction(), hum_body::weights_of(c).0));
             }
+            self.link.remote_collider_materials.insert(spec.part, spec.material);
             self.link.remote_statics.insert(
                 spec.part,
                 RemoteStaticCopy { mirror: gc, spec: spec.clone() },
@@ -1036,6 +1095,7 @@ impl Physics {
                 self.link.proxy_colliders.remove(&old.mirror);
                 self.world.remove_collider(old.mirror);
                 self.link.friction.remove(&r);
+                self.link.remote_collider_materials.remove(&r);
             }
         }
         // Reconcile remote dynamic stand-in bodies.
@@ -1080,6 +1140,11 @@ impl Physics {
                 if let Some(c) = self.world.colliders.get_mut(ch) {
                     let local = c.position_wrt_parent().copied().unwrap_or(rp::Pose::IDENTITY);
                     c.set_position(p_pose * local);
+                }
+            }
+            for cspec in &spec.colliders {
+                if !cspec.sensor {
+                    self.link.remote_collider_materials.insert(cspec.part, cspec.material);
                 }
             }
         }
@@ -1152,6 +1217,7 @@ impl Physics {
             if let Some(c) = self.world.colliders.get(gc) {
                 self.link.friction.insert(cspec.part, (c.friction(), hum_body::weights_of(c).0));
             }
+            self.link.remote_collider_materials.insert(cspec.part, cspec.material);
         }
         for r in &parts {
             self.link.part_body.insert(*r, body);
@@ -1172,6 +1238,7 @@ impl Physics {
         for r in &p.parts {
             self.link.part_body.remove(r);
             self.link.friction.remove(r);
+            self.link.remote_collider_materials.remove(r);
         }
         if let Some(sv) = self.studio.as_mut() {
             sv.note_mass(p.body, None);
@@ -1184,6 +1251,7 @@ impl Physics {
     /// character ownership switches to the server or a peer disconnects).
     pub fn clear_remote_client_link(&mut self) {
         self.link.remote_hidden.clear();
+        self.link.remote_part_materials.clear();
         let statics: Vec<Ref> = self.link.remote_statics.keys().copied().collect();
         for r in statics {
             if let Some(old) = self.link.remote_statics.remove(&r) {
@@ -1191,6 +1259,7 @@ impl Physics {
                 self.link.proxy_colliders.remove(&old.mirror);
                 self.world.remove_collider(old.mirror);
                 self.link.friction.remove(&r);
+                self.link.remote_collider_materials.remove(&r);
             }
         }
         let proxies: Vec<u64> = self.link.remote_proxies.keys().copied().collect();
@@ -1260,6 +1329,7 @@ impl client::ClientSim {
     /// character (for `ToHost::ClientLinkSync` on the Studio solver path).
     pub fn extract_remote_link(
         &self,
+        cd: &Document,
         c2s: &rustudio_core::RefMap,
         char_center: Option<Vec3>,
         char_speed: f32,
@@ -1279,6 +1349,7 @@ impl client::ClientSim {
             };
             let g = c.collision_groups();
             let ud = c.user_data;
+            let material = enum_u32(cd.prop(r, "Material")).unwrap_or(256);
             Some(RemoteLinkCollider {
                 part: r,
                 pose: p,
@@ -1290,6 +1361,7 @@ impl client::ClientSim {
                 collision_groups: (g.memberships.bits(), g.filter.bits()),
                 user_data: [ud as u64, (ud >> 64) as u64],
                 sensor: c.is_sensor(),
+                material,
             })
         };
         let char_aabb = rp::Aabb::new(
@@ -1443,8 +1515,10 @@ mod tests {
                 collision_groups: (u32::MAX, u32::MAX),
                 user_data: [0, 0],
                 sensor: true,
+                material: 256,
             }],
             proxies: Vec::new(),
+            materials: Vec::new(),
         };
         let empty_c2s = rustudio_core::RefMap::default();
         sp.apply_remote_client_link(&empty_c2s, &sync);

@@ -619,6 +619,7 @@ pub mod cf32 {
         sum.sqrt() / std::f32::consts::SQRT_2 <= eps
     }
 
+    #[inline]
     pub fn orthonormalized_within(rows: Rot, tolerance: f32) -> Rot {
         let (c0, c1, c2) = (column(&rows, 0), column(&rows, 1), column(&rows, 2));
         let off = |a: V3, b: V3, want: f32| (dot3(a, b) - want).abs() > tolerance;
@@ -635,6 +636,7 @@ pub mod cf32 {
     }
 
     /// Part CFrame storage: orthonormalized only past 1e-5; non-finite becomes identity.
+    #[inline]
     pub fn stored_part(xf: Xform) -> Xform {
         let normal = orthonormalized_within(rot_of(&xf.rot), 1e-5);
         let rot = if normal.iter().flatten().all(|v| v.is_finite()) {

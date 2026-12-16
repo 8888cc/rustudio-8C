@@ -9908,6 +9908,7 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
         .dm()
         .dom
         .insert(root, InstanceBuilder::new(class).with_name(service_name));
+    w.dm().mark_transient_service(r);
     w.dm().mark_tree(r);
     w.structure_changed = true;
     w.record(RepOp::Parent(r));
@@ -9921,9 +9922,20 @@ pub static THROTTLE_FRAMERATE: std::sync::atomic::AtomicBool = std::sync::atomic
 
 /// A model's pivot: its PrimaryPart, else the centre of its parts.
 /// When this process started (os.clock's origin, as in Studio).
-/// RUSTUDIO_GAME_CLOCK: virtual script time spent this frame (os.clock calls), and what
-/// one call costs (10 µs).
-static GAME_CLOCK_SPENT: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+/// RUSTUDIO_GAME_CLOCK / `--fixed-dt`: virtual script time spent by `os.clock()`
+/// calls (10 µs per call). `frame` is the virtual time accumulated during the
+/// current frame; `overrun` holds past frames whose spin work exceeded their
+/// simulated frame budget (`dt`) so `long_frame` / `long_frame_clocks` still see
+/// `work + wait`, while ordinary frames (`frame < dt`) absorb into `dt` with zero
+/// cumulative drift.
+#[derive(Default)]
+struct GameClockSpent {
+    frame: f64,
+    overrun: f64,
+}
+
+static GAME_CLOCK_SPENT: std::sync::Mutex<GameClockSpent> =
+    std::sync::Mutex::new(GameClockSpent { frame: 0.0, overrun: 0.0 });
 const GAME_CLOCK_CALL: f64 = 1e-5;
 
 /// RUSTUDIO_GAME_CLOCK: the script time spent since the last call, in whole periods of a
@@ -9931,15 +9943,32 @@ const GAME_CLOCK_CALL: f64 = 1e-5;
 /// count. A frame whose scripts spun on os.clock for 0.083 s steps 5 periods more.
 pub fn take_game_clock_spent(hz: f32) -> f32 {
     let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    let n = (*e * hz as f64).round();
-    *e = 0.0;
+    let total = e.overrun + e.frame;
+    let n = (total * hz as f64).round();
+    e.frame = 0.0;
+    e.overrun = 0.0;
     (n / hz as f64) as f32
 }
 
-/// RUSTUDIO_GAME_CLOCK: the script time spent so far (`take_game_clock_spent`
-/// starts it again).
+/// `--fixed-dt` (without `RUSTUDIO_GAME_CLOCK`): called when `sim_clock::advance()`
+/// steps forward by `dt`. Normal per-frame `os.clock()` calls (`frame < dt`) fit
+/// inside the frame's pacing budget and reset to 0 so `os.clock()` and
+/// `Workspace:GetServerTimeNow()` do not drift ahead of `sim_clock`. A genuine
+/// long-frame spin (`frame >= dt`) folds into `overrun` so clocks stay monotonic
+/// and preserve `work + wait`.
+pub fn advance_sim_clock_frame(dt: f64) {
+    let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let dt = dt.max(0.0);
+    if e.frame >= dt && dt > 0.0 {
+        e.overrun += e.frame;
+    }
+    e.frame = 0.0;
+}
+
+/// RUSTUDIO_GAME_CLOCK / `--fixed-dt`: the script time spent so far.
 pub(crate) fn game_clock_spent() -> f64 {
-    *GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner())
+    let e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    e.overrun + e.frame
 }
 
 pub fn process_start() -> Instant {
@@ -15543,8 +15572,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 // "returned what the clock moved")
                 let spent = {
                     let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-                    *e += GAME_CLOCK_CALL;
-                    *e
+                    e.frame += GAME_CLOCK_CALL;
+                    e.overrun + e.frame
                 };
                 game_clock_tick(lua)?;
                 let frame = rustudio_core::sim_clock::seconds().unwrap_or_else(|| world(lua).map(|w| w.time).unwrap_or(0.0));
@@ -20561,6 +20590,47 @@ mod tests {
     }
 
     #[test]
+    fn uis_mouse_polling_tracks_client_input_edges() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local uis = game:GetService("UserInputService")
+            local cas = game:GetService("ContextActionService")
+            local left, right, middle = Enum.UserInputType.MouseButton1, Enum.UserInputType.MouseButton2, Enum.UserInputType.MouseButton3
+            local function edge(state, button, processed)
+                __rs_input_event(state, button.Name, "Unknown", 0, 0, 0, 0, 0, processed or false)
+            end
+            local seen = {}
+            cas:BindAction("PollRight", function(_, state)
+                seen[state.Name] = uis:IsMouseButtonPressed(right)
+                return Enum.ContextActionResult.Pass
+            end, false, right)
+            assert(not uis:IsMouseButtonPressed(right))
+            edge("Begin", right)
+            __rs_input_frame_end(1/60)
+            assert(uis:IsMouseButtonPressed(right))
+            edge("Begin", left, true)
+            assert(uis:IsMouseButtonPressed(left))
+            edge("End", right)
+            assert(seen.Begin == true and seen.End == false)
+            assert(not uis:IsMouseButtonPressed(right) and uis:IsMouseButtonPressed(left))
+            edge("End", left, true)
+            assert(not uis:IsMouseButtonPressed(left))
+            edge("Begin", middle)
+            assert(uis:IsMouseButtonPressed(middle))
+            edge("Cancel", middle)
+            assert(not uis:IsMouseButtonPressed(middle))
+            edge("Begin", right)
+            __rs_window_focus(false)
+            assert(not uis:IsMouseButtonPressed(right))
+        "#).exec().unwrap();
+        rt.leave();
+    }
+
+    #[test]
     fn uis_get_keys_pressed_and_cas_mouse_movement_change() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
@@ -25432,5 +25502,47 @@ mod error_and_keycode_tests {
         assert_eq!(box_downs, 0, "closer BoxHandleAdornment must not steal touch from ArcHandles");
         assert_eq!(downs, 1, "20dp touch near ArcHandles ring must trigger MouseButton1Down");
         assert!(drags >= 1 && last_ang.abs() > 0.1, "dragging ArcHandles ring must fire MouseDrag (drags={drags}, last_ang={last_ang})");
+    }
+
+    #[test]
+    fn sim_clock_frame_advance_stops_game_clock_spent_drift_and_keeps_overrun() {
+        // Isolate from any other test touching GAME_CLOCK_SPENT.
+        let _ = take_game_clock_spent(120.0);
+        assert_eq!(game_clock_spent(), 0.0);
+
+        let dt = 1.0 / 120.0;
+        // Normal frames: 6 os.clock() calls/frame (60 µs << 8.33 ms) must not leak across frames.
+        for _ in 0..1000 {
+            {
+                let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+                for _ in 0..6 {
+                    e.frame += GAME_CLOCK_CALL;
+                }
+            }
+            assert!((game_clock_spent() - 6.0 * GAME_CLOCK_CALL).abs() < 1e-12);
+            advance_sim_clock_frame(dt);
+            assert_eq!(game_clock_spent(), 0.0, "normal frame os.clock calls must not drift past dt");
+        }
+
+        // Genuine long-frame spin (>= dt): preserve overrun across subsequent normal frames.
+        {
+            let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+            e.frame = 0.15;
+        }
+        advance_sim_clock_frame(1.0 / 60.0);
+        assert!((game_clock_spent() - 0.15).abs() < 1e-12);
+
+        // Subsequent normal frame adds no extra drift on top of the preserved overrun.
+        {
+            let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+            e.frame += GAME_CLOCK_CALL;
+        }
+        advance_sim_clock_frame(1.0 / 60.0);
+        assert!((game_clock_spent() - 0.15).abs() < 1e-12);
+
+        // take_game_clock_spent drains both frame and overrun.
+        let taken = take_game_clock_spent(60.0);
+        assert!((taken - 0.15).abs() < 1e-4, "expected 0.15s taken, got {taken}");
+        assert_eq!(game_clock_spent(), 0.0);
     }
 }
