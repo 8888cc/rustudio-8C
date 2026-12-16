@@ -1846,6 +1846,7 @@ struct QueryCache {
     scratch_touched: rustc_hash::FxHashSet<Ref>,
     scratch_touched_order: Vec<Ref>,
     scratch_marks: Vec<doc::Mark>,
+    scratch_tree_stack: Vec<(Ref, usize)>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -2807,8 +2808,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     } else if !m.is_empty() {
         let mut touched = std::mem::take(&mut c.scratch_touched);
         let mut touched_order = std::mem::take(&mut c.scratch_touched_order);
+        let mut tree_stack = std::mem::take(&mut c.scratch_tree_stack);
         touched.clear();
         touched_order.clear();
+        tree_stack.clear();
         let mut push_touched = |r: Ref| {
             if touched.insert(r) {
                 touched_order.push(r);
@@ -2900,27 +2903,33 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    if d.class_of(r).is_some_and(|k| k == "Terrain" || k == "Workspace") {
+                    let root_inst = d.dom.get_by_ref(r);
+                    if root_inst.is_some_and(|i| i.class == "Terrain" || i.class == "Workspace") {
                         c.terrain_valid = false;
                     }
-                    // Roblox `taken_up` order: root first, then descendants bottom-up
-                    // (each instance after its own descendants, children in order; adapted
-                    // from `roblox-engine-emulator` `world/joints.rs`).
-                    push_touched(r);
-                    let mut path: Vec<(Ref, usize)> = vec![(r, 0)];
-                    while let Some(&(node, next)) = path.last() {
-                        let child = d.dom.get_by_ref(node).and_then(|inst| inst.children().get(next).copied());
-                        match child {
-                            Some(ch) => {
-                                if let Some(top) = path.last_mut() {
-                                    top.1 += 1;
+                    // Only BaseParts (or previously indexed refs being removed)
+                    // can enter or leave `QueryCache`; skip non-part leaves and
+                    // reuse `tree_stack` instead of allocating per mark.
+                    if c.index.contains_key(&r) || c.is_part(d, r) {
+                        push_touched(r);
+                    }
+                    if root_inst.is_some_and(|i| !i.children().is_empty()) {
+                        tree_stack.clear();
+                        tree_stack.push((r, 0));
+                        while let Some(&(node, next)) = tree_stack.last() {
+                            let child = d.dom.get_by_ref(node).and_then(|inst| inst.children().get(next).copied());
+                            match child {
+                                Some(ch) => {
+                                    if let Some(top) = tree_stack.last_mut() {
+                                        top.1 += 1;
+                                    }
+                                    tree_stack.push((ch, 0));
                                 }
-                                path.push((ch, 0));
-                            }
-                            None => {
-                                path.pop();
-                                if node != r {
-                                    push_touched(node);
+                                None => {
+                                    tree_stack.pop();
+                                    if node != r && (c.index.contains_key(&node) || c.is_part(d, node)) {
+                                        push_touched(node);
+                                    }
                                 }
                             }
                         }
@@ -3037,6 +3046,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         }
         c.scratch_touched = touched;
         c.scratch_touched_order = touched_order;
+        c.scratch_tree_stack = tree_stack;
     }
     m.clear();
     if m.capacity() > 16_384 {

@@ -549,16 +549,6 @@ impl Gui {
         self.cache_marks(d, &marks);
         let ws = d.workspace();
         let cg = d.find_child(d.dom.root_ref(), "CoreGui");
-        let layer = |d: &Document, r: Ref| {
-            d.dom
-                .get_by_ref(r)
-                .is_some_and(|i| i.class == "SurfaceGui" || i.class == "BillboardGui")
-                && ws.is_some_and(|w| d.is_ancestor(w, r))
-        };
-        let is_humanoid = |d: &Document, r: Ref| {
-            d.dom.get_by_ref(r).is_some_and(|i| i.class == "Humanoid")
-                && ws.is_some_and(|w| d.is_ancestor(w, r))
-        };
         // Adornments under the LocalPlayer's PlayerGui come from the same
         // journal (scanning that subtree every frame was 4 ms in Place E); a new
         // PlayerGui (LocalPlayer set, respawn) is scanned once.
@@ -579,59 +569,127 @@ impl Gui {
         }
         match marks {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
+                let mut world_removed = false;
+                let mut hum_removed = false;
+                let mut any_destroyed = false;
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    let inst_t = d.dom.get_by_ref(t);
                     // (the CoreGui plan changes only if a container or layered
                     // GUI it went through moved, or one came into one of them:
                     // not for the Frames React makes and drops under CoreGui)
                     if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
                         p.stale = p.seen.contains(&t)
-                            || d.dom.get_by_ref(t).is_some_and(|i| {
+                            || inst_t.is_some_and(|i| {
                                 p.seen.contains(&i.parent())
                                     && matches!(i.class.as_str(), "ScreenGui" | "Folder" | "BillboardGui" | "SurfaceGui")
                             });
                     }
-                    for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
-                        if adorn
-                            && (ws.is_some_and(|w| d.is_ancestor(w, r))
-                                || cg.is_some_and(|c| d.is_ancestor(c, r)))
+                    let Some(inst_t) = inst_t else {
+                        // Destroyed instance: remove directly and prune vecs once after the loop.
+                        any_destroyed = true;
+                        self.adorn_roots.remove(&t);
+                        if self.adorn_pg.remove(&t) {
+                            self.adorn_pg_order = None;
+                        }
+                        self.surface_specs.remove(&t);
+                        self.root_props.remove(&t);
+                        if self.world_roots_set.remove(&t) {
+                            world_removed = true;
+                            self.root_boxes.remove(&t);
+                        }
+                        if self.humanoid_roots_set.remove(&t) {
+                            hum_removed = true;
+                        }
+                        continue;
+                    };
+                    // Fast path for leaf instances (the vast majority of streamed
+                    // BaseParts): skip subtree allocation and ancestor walks when
+                    // the leaf is neither a GUI/Humanoid/adornment nor tracked.
+                    if inst_t.children().is_empty() {
+                        let cls = inst_t.class.as_str();
+                        let relevant = cls == "SurfaceGui"
+                            || cls == "BillboardGui"
+                            || cls == "Humanoid"
+                            || super::adorn::is_adornment(cls);
+                        if !relevant
+                            && !self.surface_specs.contains_key(&t)
+                            && !self.root_props.contains_key(&t)
+                            && !self.adorn_roots.contains(&t)
+                            && !self.adorn_pg.contains(&t)
+                            && !self.world_roots_set.contains(&t)
+                            && !self.humanoid_roots_set.contains(&t)
                         {
+                            continue;
+                        }
+                    }
+                    // Hoist ancestor checks once for the subtree root `t` (every
+                    // descendant shares `t`'s Workspace / CoreGui / PlayerGui ancestry).
+                    let in_ws = ws.is_some_and(|w| t == w || d.is_ancestor(w, t));
+                    let in_cg = cg.is_some_and(|c| t == c || d.is_ancestor(c, t));
+                    let in_pg_tree = pg.is_some_and(|p| t == p || d.is_ancestor(p, t));
+                    let mut visit = |r: Ref, cls: &str| {
+                        let adorn = super::adorn::is_adornment(cls);
+                        if adorn && (in_ws || in_cg) {
                             self.adorn_roots.insert(r);
                         } else {
                             self.adorn_roots.remove(&r);
                         }
-                        let in_pg = adorn && pg.is_some_and(|p| d.is_ancestor(p, r));
+                        let in_pg = adorn && in_pg_tree;
                         let changed = if in_pg { self.adorn_pg.insert(r) } else { self.adorn_pg.remove(&r) };
                         if changed {
                             self.adorn_pg_order = None;
                         }
                         self.surface_specs.remove(&r);
                         self.root_props.remove(&r);
-                        let keep = layer(d, r);
+                        let keep = in_ws && (cls == "SurfaceGui" || cls == "BillboardGui");
                         let has = self.world_roots_set.contains(&r);
                         if keep && !has {
                             self.world_roots_set.insert(r);
                             self.world_roots.push(r);
                         } else if !keep && has {
                             self.world_roots_set.remove(&r);
-                            self.world_roots.retain(|x| *x != r);
+                            world_removed = true;
                             self.root_boxes.remove(&r);
                         }
-                        let keep_hum = is_humanoid(d, r);
+                        let keep_hum = in_ws && cls == "Humanoid";
                         let has_hum = self.humanoid_roots_set.contains(&r);
                         if keep_hum && !has_hum {
                             self.humanoid_roots_set.insert(r);
                             self.humanoid_roots.push(r);
                         } else if !keep_hum && has_hum {
                             self.humanoid_roots_set.remove(&r);
-                            self.humanoid_roots.retain(|x| *x != r);
+                            hum_removed = true;
+                        }
+                    };
+                    if inst_t.children().is_empty() {
+                        visit(t, inst_t.class.as_str());
+                    } else {
+                        for inst in d.dom.descendants_of(t) {
+                            visit(inst.referent(), inst.class.as_str());
                         }
                     }
-                    if !d.exists(t) {
-                        self.humanoid_roots.retain(|r| d.exists(*r));
-                        self.humanoid_roots_set.retain(|r| d.exists(*r));
+                }
+                if any_destroyed {
+                    let prev_world = self.world_roots_set.len();
+                    self.world_roots_set.retain(|r| d.exists(*r));
+                    if self.world_roots_set.len() != prev_world {
+                        world_removed = true;
                     }
+                    self.adorn_roots.retain(|r| d.exists(*r));
+                    let prev_pg = self.adorn_pg.len();
+                    self.adorn_pg.retain(|r| d.exists(*r));
+                    if self.adorn_pg.len() != prev_pg {
+                        self.adorn_pg_order = None;
+                    }
+                    self.humanoid_roots_set.retain(|r| d.exists(*r));
+                    hum_removed = true;
+                }
+                if world_removed {
+                    self.world_roots.retain(|r| self.world_roots_set.contains(r));
+                }
+                if hum_removed {
+                    self.humanoid_roots.retain(|r| self.humanoid_roots_set.contains(r));
                 }
                 // (every tree change up to now was looked at for it)
                 if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {

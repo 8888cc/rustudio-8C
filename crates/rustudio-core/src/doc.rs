@@ -6671,8 +6671,20 @@ impl ClassIndex {
         let mut removed = false;
         for m in marks {
             let Mark::Tree(t) = m else { continue };
-            if d.dom.get_by_ref(t).is_none() {
+            let Some(inst) = d.dom.get_by_ref(t) else {
                 // Limbo and freed instances are pruned from the live list below.
+                continue;
+            };
+            if inst.children().is_empty() {
+                let r = inst.referent();
+                if want(inst.class.as_str()) {
+                    if self.set.insert(r) {
+                        self.list.push(r);
+                        changed = true;
+                    }
+                } else if self.set.remove(&r) {
+                    removed = true;
+                }
                 continue;
             }
             for instance in d.dom.descendants_of(t) {
