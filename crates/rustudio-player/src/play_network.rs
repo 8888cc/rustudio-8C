@@ -376,6 +376,10 @@ pub(crate) struct Guest {
     physics_ready: bool,
     /// Last steady-state `CharacterState` sent to host (diff-gating).
     last_char_state: Option<wire::CharacterState>,
+    /// Last `CameraRelative` (shift-lock / first-person) yaw applied locally on the guest
+    /// so the character root stays locked to the client camera at display rate instead of
+    /// lagging behind a host round-trip.
+    last_camera_yaw: Option<f32>,
     /// Last `ClientLinkSync` sent to host (diff-gating).
     last_link_sync: Option<rustudio_physics::physics::ClientLinkSync>,
     /// Replicated wire `Ref`s currently hidden outside Workspace on client.
@@ -418,6 +422,7 @@ impl Guest {
             bootstrap: None,
             physics_ready: false,
             last_char_state: None,
+            last_camera_yaw: None,
             last_link_sync: None,
             link_hidden: Default::default(),
             link_nocollide: Default::default(),
@@ -1235,6 +1240,14 @@ impl Guest {
                 Err(e) => game.error(e),
             }
         }
+        // Match `setup_client_player` (play.rs): RunContext=Client Scripts
+        // (including IAS `StarterPlayer.PlayerModule.PlayerScriptsLoader`)
+        // check `world.client_joined` in `runs_here`.
+        game.with_side(Side::Client, |rt, _, _| {
+            if let Some(mut w) = rt.world_mut() {
+                w.client_joined = true;
+            }
+        });
         Ok(())
     }
 
@@ -1539,6 +1552,12 @@ impl Guest {
         if game.play.is_none() {
             return Ok(false);
         }
+        // Preserve the local shift-lock / first-person yaw across incoming
+        // host movement updates (which carry the newest position but an older
+        // yaw) before client scripts and CameraModule run this frame.
+        if let Some(prev_yaw) = self.last_camera_yaw {
+            Self::apply_local_camera_yaw(game, prev_yaw, false);
+        }
         let mut guest_actions: Vec<wire::GuestAction> = Vec::new();
         game.sync_guest_equipped_events(&mut self.guest_equipped_tool);
         game.guest_game_inputs(&mut guest_actions);
@@ -1780,6 +1799,14 @@ impl Guest {
                 .filter(|l| l.x.abs() + l.z.abs() >= 1e-4)
                 .map(rustudio_physics::humanoid::yaw_of_look)
         };
+        // Rotate the guest's own local character root + limbs immediately to
+        // match this frame's `CameraRelative` heading (zero-lag shift lock /
+        // first person, matching Studio and single-worker Play Solo) while
+        // still forwarding `camera_yaw` to the host below.
+        self.last_camera_yaw = camera_yaw;
+        if let Some(yaw) = camera_yaw {
+            Self::apply_local_camera_yaw(game, yaw, true);
+        }
         let mirror_gravity = game
             .doc
             .workspace()
@@ -1908,6 +1935,91 @@ impl Guest {
             }
         }
         Ok(true)
+    }
+
+    /// Applies `CameraRelative` (shift-lock / first-person) yaw directly to
+    /// the guest's local character root in `other_doc` (without recording a
+    /// script teleport in `guest_writes`) so the rendered character turns in
+    /// lockstep with the client camera instead of lagging a server round-trip.
+    fn apply_local_camera_yaw(game: &mut Game, cam_yaw: f32, solve_joints: bool) {
+        if !cam_yaw.is_finite() {
+            return;
+        }
+        let turned = {
+            let Some(s) = game.play.as_mut() else { return };
+            if s.authority.server || !s.camera_relative {
+                return;
+            }
+            let Some(cd) = s.other_doc.as_mut() else { return };
+            let Some(&local) = s.map.s2c.get(&s.player) else { return };
+            let Some(Variant::Ref(model)) = cd.prop(local, "Character") else { return };
+            if model.is_none() || !cd.exists(model) {
+                return;
+            }
+            let Some(hum) = cd.find_child(model, "Humanoid") else { return };
+            let Some(root) = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
+                Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                _ => None,
+            }) else {
+                return;
+            };
+            let health = rustudio_render::scene::f32_of(cd.prop(hum, "Health")).unwrap_or(100.0);
+            if health <= 0.0 {
+                return;
+            }
+            if matches!(cd.prop(hum, "SeatPart"), Some(Variant::Ref(r)) if r.is_some() && cd.exists(r)) {
+                return;
+            }
+            if matches!(cd.prop(hum, "Sit"), Some(Variant::Bool(true)))
+                || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                || matches!(cd.prop(hum, "AutoRotate"), Some(Variant::Bool(false)))
+                || matches!(cd.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+            {
+                return;
+            }
+            let state = s
+                .client
+                .as_ref()
+                .and_then(|c| c.world.as_ref())
+                .and_then(|w| w.humanoid_states.get(&hum).copied());
+            if matches!(state, Some("Dead" | "Seated" | "PlatformStanding")) {
+                return;
+            }
+            if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))
+                || rustudio_engine::runtime::domains::world::part::with_graph(cd, |g| g.grounded(cd, root))
+            {
+                return;
+            }
+            let Some(root_xf) = rustudio_render::scene::xform_of(cd, root) else { return };
+            if state == Some("Swimming") && root_xf.rot.y_axis.y < 0.7 {
+                return;
+            }
+            let facing = -root_xf.rot.z_axis;
+            if facing.x.abs() + facing.z.abs() < 1e-4 {
+                return;
+            }
+            let delta = rustudio_physics::humanoid::wrap(cam_yaw - rustudio_physics::humanoid::yaw_of_look(facing));
+            if delta.abs() < 1e-5 {
+                return;
+            }
+            let new_xf = Xform {
+                pos: root_xf.pos,
+                rot: glam::Mat3::from_rotation_y(delta) * root_xf.rot,
+            };
+            let cframe_key = rustudio_core::ukey!("CFrame");
+            if let Some(inst) = cd.dom.get_by_ref_mut(root) {
+                inst.properties.insert(cframe_key, Variant::CFrame(new_xf.to_cframe()));
+            }
+            cd.mark_prop(root, cframe_key);
+            if solve_joints {
+                s.client_joints.set_own_root(Some(root));
+                s.client_joints.solve(cd, &s.map.c2s);
+            }
+            true
+        };
+        if turned && solve_joints {
+            game.pose_client_rejoined();
+        }
     }
 
     /// Incrementally collects replicated parts hidden or set `CanCollide=false`
@@ -2535,7 +2647,8 @@ mod parallel_solo_parity_tests {
             max_y - y0
         );
 
-        // 3. Shift-lock / CameraRelative turns the character's root yaw toward the client camera look (+X).
+        // 3. Shift-lock / CameraRelative turns the guest's local character root
+        // immediately on the same frame (zero round-trip lag) and replicates to the host.
         assert_eq!(
             pair.guest_game.run_luau(
                 Side::Client,
@@ -2550,7 +2663,22 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
-        for _ in 0..10 {
+        pair.step(&kb);
+        let guest_look = {
+            let out = LocalSoloPair::eval(
+                &mut pair.guest_game,
+                Side::Client,
+                "(function() local v = game.Players.LocalPlayer.Character.HumanoidRootPart.CFrame.LookVector; return string.format('%f,%f,%f', v.X, v.Y, v.Z) end)()",
+            );
+            let v: Vec<f32> = out.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            assert_eq!(v.len(), 3, "guest look vector: {out}");
+            Vec3::new(v[0], v[1], v[2])
+        };
+        assert!(
+            guest_look.x > 0.95,
+            "shift-lock CameraRelative should snap guest root to face +X on the same frame, got guest_look={guest_look:?}"
+        );
+        for _ in 0..9 {
             pair.step(&kb);
         }
         let facing = pair.host_root_look();

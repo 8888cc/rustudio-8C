@@ -2611,14 +2611,17 @@ impl Game {
                             .any(|event| matches!(event, GuiEvent::TextBoxUpdate { .. }))
                     }))
         });
-        // A fixed-step replay also joins every preceding step. Otherwise wait
-        // up to JOIN_BUDGET for a normal step so 60-240 Hz gameplay never
-        // triggers false frame-reuse/double-dt judder on 16-25 ms frames;
-        // while steps outlast it, poll (0 ms wait) so the viewport and UI
-        // stay smooth instead of stalling on every step.
+        // A fixed-step replay also joins every preceding step. With parallel
+        // client threads, local clients already tick and publish independently
+        // on their own threads, so polling the server worker avoids stalling
+        // the display and Client viewport down to the server's tick rate.
+        // Otherwise wait up to JOIN_BUDGET for a normal step so 60-240 Hz
+        // gameplay never triggers false frame-reuse/double-dt judder on
+        // 16-25 ms frames; while steps outlast it, poll (0 ms wait) so the
+        // viewport and UI stay smooth instead of stalling on every step.
         let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() {
             Join::Block
-        } else if threaded.worker_overrunning {
+        } else if threaded.parallel_clients || threaded.worker_overrunning {
             Join::Poll
         } else {
             Join::Upto(JOIN_BUDGET)
@@ -2639,12 +2642,12 @@ impl Game {
             Receive::Stopped => return,
         }
         let dt = (dt + std::mem::take(&mut threaded.deferred_dt)).min(rustudio_core::mech::MAX_FRAME_DT);
+        let parallel = threaded.parallel_clients;
         let wait_for_publication =
-            (!threaded.worker_overrunning && std::mem::take(&mut threaded.follow_local_input))
+            (!parallel && !threaded.worker_overrunning && std::mem::take(&mut threaded.follow_local_input))
                 || textbox_edit
                 || has_editor_edits;
         let edits = threaded.queued_edits.take().expect("edits scanned at this boundary");
-        let parallel = threaded.parallel_clients;
         let skip_main_snapshot =
             parallel && threaded.local_showing == Side::Client && !self.is_multi_window() && threaded.main_showing_local_client;
         let input = if parallel {
@@ -2660,15 +2663,34 @@ impl Game {
                 let _tick = rustudio_core::bench::scope("gameplay_step");
                 game.poll_assets();
                 let keyboard = input.apply(game);
+                let mut peers = if parallel {
+                    std::mem::take(&mut worker_host.local_peers)
+                } else {
+                    Vec::new()
+                };
                 if parallel {
-                    let mut peers = std::mem::take(&mut worker_host.local_peers);
+                    let _recv = rustudio_core::bench::scope("local_peers_recv");
                     crate::play::network::receive_local_peers(game, &mut peers, worker_host);
-                    worker_host.local_peers = peers;
                 }
-                let updated = game.step_play(dt, worker_host, &keyboard, true);
-                if parallel {
-                    let mut peers = std::mem::take(&mut worker_host.local_peers);
+                let mut published_peers = false;
+                let updated = game.step_play_with_pre_physics(
+                    dt,
+                    worker_host,
+                    &keyboard,
+                    true,
+                    |game, host| {
+                        if parallel {
+                            let _pub = rustudio_core::bench::scope("local_peers_pub");
+                            crate::play::network::publish_local_peers(game, &mut peers, host);
+                            published_peers = true;
+                        }
+                    },
+                );
+                if parallel && !published_peers {
+                    let _pub = rustudio_core::bench::scope("local_peers_pub");
                     crate::play::network::publish_local_peers(game, &mut peers, worker_host);
+                }
+                if parallel {
                     worker_host.local_peers = peers;
                 }
                 game.update_close_state();

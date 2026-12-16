@@ -680,6 +680,7 @@ impl ServerPhase {
                             npc::NpcEvent::Prop(..) => return None,
                         })
                     }));
+                    return;
                 }
             }
         }
@@ -709,6 +710,7 @@ impl ServerPhase {
                             }
                         }
                     }
+                    continue;
                 }
                 if !rt.world_mut().is_some_and(|w| w.d().exists(a) && w.d().exists(b)) {
                     continue;
@@ -8191,6 +8193,17 @@ impl Game {
     }
 
     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
+        self.step_play_with_pre_physics(dt, host, keyboard, render_in_parallel, |_, _| {})
+    }
+
+    pub(crate) fn step_play_with_pre_physics(
+        &mut self,
+        dt: f32,
+        host: &mut dyn GameHost,
+        keyboard: &PlayKeyboard,
+        render_in_parallel: bool,
+        before_async_physics: impl FnOnce(&mut Self, &mut dyn GameHost),
+    ) -> bool {
         let mut dt = dt;
         let mut display_keys = None;
         // The deferred join, between frames, with the shown side in front.
@@ -8655,6 +8668,17 @@ impl Game {
         }
 
         drop(sc);
+        // Publish in-process local peers while `s.physics.0` is still present
+        // (and `other_doc` reflects the just-replicated frame) so starting the
+        // next async physics job does not force `publish_local_peers` to join
+        // it synchronously right after launch.
+        if realtime {
+            before_async_physics(self, host);
+            if self.play.is_none() {
+                return true;
+            }
+            self.server_front();
+        }
         // Keep the rendered document on the UI thread while the solver works
         // on its owned world. Commit and replicate at the next frame boundary.
         let sc = rustudio_core::bench::scope("p3_physics_step");
@@ -9346,6 +9370,61 @@ impl Game {
         let humanoid_server = my_hum_ev.and_then(|e| e.humanoid_server);
         let seat_server = my_hum_ev.and_then(|e| e.seat_server);
         let prep = rustudio_core::bench::scope("p6a_prep");
+        let peer_proxy = self.play.as_ref().is_some_and(PlaySession::network_proxy);
+        if peer_proxy {
+            let map_s2c: rustudio_core::RefMap = self
+                .play
+                .as_ref()
+                .map(|s| {
+                    let full = &s.map.s2c;
+                    let mut m = rustudio_core::RefMap::with_capacity_and_hasher(
+                        phase.part_touches.len() * 2 + phase.hum_events.len() * 2 + 2,
+                        Default::default(),
+                    );
+                    for r in phase
+                        .part_touches
+                        .iter()
+                        .flat_map(|t| [t.a, t.b])
+                        .chain(phase.hum_events.iter().filter_map(|e| e.humanoid_server))
+                        .chain(phase.hum_events.iter().filter_map(|e| e.seat_server))
+                    {
+                        if let Some(&c) = full.get(&r) {
+                            m.insert(r, c);
+                        }
+                    }
+                    m
+                })
+                .unwrap_or_default();
+            if let Some(s) = self.play.as_mut() {
+                let hums: Vec<HumPhaseEvents> = phase.hum_events.iter().filter(|e| e.server_seated()).cloned().collect();
+                if !hums.is_empty() || !phase.npc_events.is_empty() {
+                    s.arrivals.push(ClientArrival { idx: client_idx, hums, npcs: phase.npc_events.clone(), ..Default::default() });
+                }
+            }
+            drop(prep);
+            self.with_side(Side::Client, |rt, _, _| {
+                phase.fire_touches(rt, Some(&map_s2c));
+                ServerPhase::fire_humanoid_list(
+                    phase.hum_events.iter().filter(|e| !e.server_seated()),
+                    rt,
+                    Some(&map_s2c),
+                    true,
+                );
+            });
+            self.replicate_owner_props(false);
+            if let Some(s) = self.play.as_mut() {
+                if let Some(peer) = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()) {
+                    s.camera_relative = peer.camera_yaw.is_some();
+                }
+            }
+            let req = rustudio_core::bench::scope("p6c_requests");
+            if mode == RunMode::Play && studio_path() {
+                self.hum_face_camera();
+            }
+            self.sync_client_animator_tracks(false);
+            drop(req);
+            return;
+        }
         let current_seat = self
             .play
             .as_ref()
@@ -9627,7 +9706,20 @@ impl Game {
             rustudio_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
             if let Some(s) = self.play.as_mut() {
                 s.client_joints.set_view(view);
-                s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));
+                let own_root = s
+                    .character
+                    .as_ref()
+                    .and_then(|c| s.map.s2c.get(&c.rig.root).copied())
+                    .or_else(|| {
+                        let cd = s.other_doc.as_ref()?;
+                        let &lp = s.map.s2c.get(&s.player)?;
+                        let Variant::Ref(model) = cd.prop(lp, "Character")? else { return None };
+                        cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
+                            Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                            _ => None,
+                        })
+                    });
+                s.client_joints.set_own_root(own_root);
                 s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);

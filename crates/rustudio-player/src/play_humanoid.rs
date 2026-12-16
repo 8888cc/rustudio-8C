@@ -363,7 +363,28 @@ impl Game {
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for idx in 0..client_count {
             self.swap_client(idx);
-            if self.play.as_ref().is_some_and(|s| !s.bg_stepped) {
+            let (bg_stepped, is_proxy) = self
+                .play
+                .as_ref()
+                .map_or((false, false), |s| (s.bg_stepped, s.network_proxy()));
+            if !bg_stepped {
+                continue;
+            }
+            // A host-side peer proxy has no LocalScripts or Animator tracks to
+            // step, but `replicate::update_streaming_batched` reads its
+            // `World::time` for streaming grace/pressure timers.
+            if is_proxy {
+                if phase == 0 {
+                    let started = self
+                        .play
+                        .as_mut()
+                        .is_some_and(|s| std::mem::replace(&mut s.clock_started, true));
+                    self.with_side(Side::Client, |rt, _, _| {
+                        if started {
+                            rt.advance_time(dt as f64);
+                        }
+                    });
+                }
                 continue;
             }
             let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
@@ -537,9 +558,15 @@ impl Game {
         }
         let Some((humanoid, model, swim_active)) = self.play.as_ref().and_then(|s| {
             let c = s.character.as_ref()?;
+            let cam_rel = s
+                .client
+                .as_ref()
+                .and_then(|cl| cl.world.as_ref())
+                .and_then(|w| w.play_peer.as_deref())
+                .map_or(s.camera_relative, |p| p.camera_yaw.is_some());
             let swim_active = c.state == State::Swimming
                 && c.dynamic.hum.v_swim.length_squared() >= rustudio_physics::humanoid::SWIM_ORIENT_MIN_SQ;
-            (s.camera_relative && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model, swim_active))
+            (cam_rel && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model, swim_active))
         }) else {
             return;
         };

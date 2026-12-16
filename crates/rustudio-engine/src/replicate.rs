@@ -2008,7 +2008,15 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
     }
     let elapsed = start.elapsed();
     map.frame_used += elapsed;
-    crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    let is_proxy = client.world_mut().is_some_and(|w| w.play_peer.is_some());
+    if is_proxy {
+        // Host-side peer proxy only mirrors hidden Animator slot properties to
+        // feed `Publisher::collect`; the Guest runs `anim_replicate::sync` and
+        // steps its own AnimationTracks.
+        map.anim_dirty.clear();
+    } else {
+        crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    }
     seat_occupants(client, &created);
     note_server_humanoids(client, &created);
     created
