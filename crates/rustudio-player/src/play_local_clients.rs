@@ -36,11 +36,20 @@ use crate::{
 
 use super::{apply_doc_edits, EditorEdit, PlayView, WorkerHost};
 
-/// Target step interval for focused / viewed / full-quality client threads (~120 Hz).
-const ACTIVE_CLIENT_STEP: Duration = Duration::from_millis(8);
-/// Minimum spacing between event-driven wake steps so back-to-back host publishes
-/// never busy-spin the client thread while still keeping wake latency < 1 ms.
-const MIN_WAKE_STEP: Duration = Duration::from_millis(1);
+/// Target step interval for focused / viewed / full-quality client threads (60 Hz),
+/// matching display/server cadence instead of spinning Lua/GC/snapshots at 125+ Hz.
+const ACTIVE_CLIENT_STEP: Duration = Duration::from_nanos(16_666_667);
+/// Minimum spacing between urgent input-driven wake steps so key/mouse
+/// presses stay responsive without busy-spinning on idle frames.
+const MIN_WAKE_STEP: Duration = Duration::from_millis(4);
+/// Minimum spacing before a live host physics/state wake triggers a full
+/// client step ahead of `next_step_at`.
+const LIVE_HOST_WAKE_MIN: Duration = Duration::from_millis(12);
+/// Budget for receive-only streaming packet draining between client steps.
+const STREAM_DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// Short sleep between consecutive receive-only drain passes when a large
+/// streaming burst still has unread messages queued.
+const STREAM_DRAIN_WAIT: Duration = Duration::from_millis(2);
 /// Target step interval for unfocused background multi-window client threads (~30 Hz).
 const BG_CLIENT_STEP: Duration = Duration::from_millis(33);
 /// Poll interval while waiting for the server's initial `WelcomeDoc`.
@@ -95,6 +104,27 @@ pub(super) struct ClientInputFrame {
     pub needs_snapshot: bool,
     pub full_quality: bool,
     pub audible: bool,
+}
+
+impl ClientInputFrame {
+    /// True only when this UI frame carries a fresh user interaction or edit
+    /// that warrants waking the client thread ahead of its regular 60 Hz tick.
+    fn has_urgent_input(&self, prev_phys: &PhysicalKeys) -> bool {
+        !self.key_taps.is_empty()
+            || self.phys != *prev_phys
+            || !self.events.clicks.is_empty()
+            || !self.events.ray_clicks.is_empty()
+            || !self.gui_events.is_empty()
+            || !self.mouse_buttons.is_empty()
+            || !self.touch_input.is_empty()
+            || !self.wheel.is_empty()
+            || self.mouse_moved
+            || !self.menu_events.is_empty()
+            || !self.settings.is_empty()
+            || self.reset
+            || self.leave
+            || !self.edits.is_empty()
+    }
 }
 
 pub(super) enum ClientCmd {
@@ -501,6 +531,7 @@ fn run_client_thread(
         hooks,
         end_test: None,
         local_peers: Vec::new(),
+        auto_step: None,
     };
     let mut guest = Guest::new_local(guest_link, name.clone(), cfg.avatar.clone());
     let mut source = SnapshotSource::default();
@@ -512,31 +543,54 @@ fn run_client_thread(
     let mut next_step_at = last_step;
 
     'outer: loop {
-        // Wait until next step deadline, an urgent UI command, or an event-driven
-        // `LocalWake` from `PeerLink::Local::send_update` / `send_welcome_doc`.
+        // Wait until next 60 Hz step deadline, an urgent user input, or a host
+        // packet wake. Streaming-only host packets are drained in place without
+        // firing redundant 125+ Hz Lua RenderStepped/Heartbeat/snapshot passes.
         let active_client =
             pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot);
         loop {
             let now = Instant::now();
-            let wait = if !joined {
+            let step_wait = if !joined {
                 JOIN_POLL
             } else {
                 next_step_at.saturating_duration_since(now)
             };
-            if wait.is_zero() {
+            if step_wait.is_zero() {
                 break;
             }
+            let wait = if joined && guest.has_pending_messages() {
+                step_wait.min(STREAM_DRAIN_WAIT)
+            } else {
+                step_wait
+            };
             match cmd_rx.recv_timeout(wait) {
                 Ok(ClientCmd::Wake) => {
                     if let Some(w) = wake.as_ref() {
                         w.clear();
                     }
-                    if !joined || (active_client && last_step.elapsed() >= MIN_WAKE_STEP) {
+                    if !joined {
                         break;
+                    }
+                    match guest.drain_pending_messages(&mut game, &mut host, STREAM_DRAIN_BUDGET) {
+                        Ok(live) => {
+                            if live && active_client && last_step.elapsed() >= LIVE_HOST_WAKE_MIN {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut mb) = mailbox.lock() {
+                                mb.log.extend(std::mem::take(&mut game.log));
+                                mb.disconnected = Some(err);
+                            }
+                            break 'outer;
+                        }
                     }
                 }
                 Ok(cmd) => {
-                    let urgent = matches!(cmd, ClientCmd::Input(_));
+                    let urgent = match &cmd {
+                        ClientCmd::Input(frame) => frame.has_urgent_input(&game.phys),
+                        _ => false,
+                    };
                     if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
                         break 'outer;
                     }
@@ -544,7 +598,27 @@ fn run_client_thread(
                         break;
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !joined || Instant::now() >= next_step_at {
+                        break;
+                    }
+                    if guest.has_pending_messages() {
+                        match guest.drain_pending_messages(&mut game, &mut host, STREAM_DRAIN_BUDGET) {
+                            Ok(live) => {
+                                if live && active_client && last_step.elapsed() >= LIVE_HOST_WAKE_MIN {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut mb) = mailbox.lock() {
+                                    mb.log.extend(std::mem::take(&mut game.log));
+                                    mb.disconnected = Some(err);
+                                }
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
         }
@@ -631,14 +705,17 @@ fn run_client_thread(
             }
         }
 
-        let interval = if guest.has_pending_messages() {
-            MIN_WAKE_STEP
-        } else if pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot) {
+        let interval = if pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot) {
             ACTIVE_CLIENT_STEP
         } else {
             BG_CLIENT_STEP
         };
-        next_step_at = step_start + interval;
+        let target = next_step_at + interval;
+        next_step_at = if target + interval < step_start {
+            step_start + interval
+        } else {
+            target
+        };
     }
 
     game.stop_play_now(&mut host);

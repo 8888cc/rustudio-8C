@@ -5816,6 +5816,9 @@ impl Game {
         {
             let _scope = rustudio_core::bench::scope("vp_scene_sync");
             self.scene.sync(&mut self.doc);
+            if self.scene.has_deferred_sync() {
+                ctx.request_repaint();
+            }
             self.vf_scene.set_viewport_frames(&self.doc, self.gui.viewport_frames());
             self.vf_scene.sync(&mut self.doc);
         }
@@ -6290,6 +6293,9 @@ impl Game {
                 // `ClientParts`, moving client objects), and per-client Lighting/Clouds render
                 // accurately instead of showing the Server DataModel's 3D scene.
                 self.scene.sync(&mut self.doc);
+                if self.scene.has_deferred_sync() {
+                    ctx.request_repaint();
+                }
                 self.sync_draws();
                 self.scene.terrain_dirty = false;
             }

@@ -1706,6 +1706,63 @@ impl Guest {
         self.link.in_flight() > 0
     }
 
+    /// Drains queued host updates within `budget` without running a full client
+    /// Lua `RenderStepped`/`Heartbeat` or snapshot-capture tick. Returns
+    /// `Ok(true)` if any delivered message carried live gameplay state
+    /// (character motion, property updates, simulation frames, or remotes)
+    /// rather than background streaming `Create`s alone.
+    pub(crate) fn drain_pending_messages(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        budget: Duration,
+    ) -> Result<bool, String> {
+        let _scope = rustudio_core::bench::scope("guest_drain_msgs");
+        game.server_front();
+        let res = self.drain_pending_messages_inner(game, host, budget);
+        game.shown_front();
+        res
+    }
+
+    fn msg_has_live_gameplay(msg: &HostMsg) -> bool {
+        match msg {
+            HostMsg::WelcomeDoc { .. } => true,
+            HostMsg::Update(frame) => {
+                frame.welcome.is_some()
+                    || frame.simulation.is_some()
+                    || !frame.calls.is_empty()
+                    || !frame.bodies.is_empty()
+                    || frame
+                        .changes
+                        .iter()
+                        .any(|c| !matches!(c, wire::Change::Create { .. }))
+            }
+        }
+    }
+
+    fn drain_pending_messages_inner(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        budget: Duration,
+    ) -> Result<bool, String> {
+        let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
+        let start = Instant::now();
+        let mut live = false;
+        for delivered in 0..recv_limit {
+            if delivered > 0 && game.play.is_some() && start.elapsed() >= budget {
+                break;
+            }
+            let Some(msg) = self.link.recv()? else { break };
+            live |= Self::msg_has_live_gameplay(&msg);
+            {
+                let _s = rustudio_core::bench::scope("guest_deliver_msg");
+                self.deliver_msg(game, host, msg)?;
+            }
+        }
+        Ok(live)
+    }
+
     /// Advances one guest frame using an already-captured `PlayKeyboard`.
     /// Returns `Ok(true)` once joined and stepped, `Ok(false)` while still
     /// waiting for the host's initial welcome.
@@ -1745,7 +1802,10 @@ impl Guest {
                 }
             }
             let Some(msg) = self.link.recv()? else { break };
-            self.deliver_msg(game, host, msg)?;
+            {
+                let _s = rustudio_core::bench::scope("guest_deliver_msg");
+                self.deliver_msg(game, host, msg)?;
+            }
         }
         if game.play.is_none() {
             return Ok(false);
@@ -2149,7 +2209,10 @@ impl Guest {
             }
             // Diff-gated ClientLinkSync (Studio solver path only).
             if studio_path() && !rustudio_physics::physics::client_link::off() {
-                let sync = self.collect_client_link_sync(game, char_root);
+                let sync = {
+                    let _s = rustudio_core::bench::scope("guest_client_link_sync");
+                    self.collect_client_link_sync(game, char_root)
+                };
                 let empty = sync.hidden.is_empty()
                     && sync.statics.is_empty()
                     && sync.proxies.is_empty()
