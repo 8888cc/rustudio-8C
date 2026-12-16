@@ -914,6 +914,16 @@ pub mod gpu_check {
             ))),
             surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
+        let quality = Some(crate::quality::Profile::at(1));
+        let slot = sample_slot(r.viewport_samples(&rs, quality, true));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let pending = r.pipelines_pending[slot].replace(receiver);
+        assert!(r.preparing_viewport(&rs, quality));
+        drop(sender);
+        assert!(!r.preparing_viewport(&rs, quality));
+        assert!(r.pipelines_pending[slot].is_none());
+        r.pipelines_pending[slot] = pending;
+
         let cam = Vec3::new(0.0, 20.0, 40.0);
         let view = Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, -cam.normalize(), Vec3::Y);
@@ -8438,6 +8448,45 @@ impl Renderer {
         })
     }
 
+    fn viewport_samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, low_detail: bool) -> u32 {
+        // Shading detail Low draws one sample a pixel, as Studio does at
+        // every quality level up to 16 (quality.rs samples(); a weak GPU's
+        // levels): 4x MSAA multiplied the raster, the see-through encode
+        // and decode (both per sample) and the resolve.
+        let manual = if low_detail { 1 } else { SAMPLES };
+        let mut samples = quality.map_or(manual, |profile| profile.samples());
+        if samples == 2 && !supports_two_samples(rs) {
+            samples = 1;
+        }
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+        {
+            samples = 1;
+        }
+        samples
+    }
+
+    pub fn preparing_viewport(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
+        if self.target.is_some() || self.pipelines_pending.iter().all(Option::is_none) {
+            return false;
+        }
+        let low_detail = rustudio_core::rustudio_settings::performance_value("detail") == "low";
+        let slot = sample_slot(self.viewport_samples(rs, quality, low_detail));
+        let Some(rx) = &self.pipelines_pending[slot] else { return false };
+        match rx.try_recv() {
+            Ok(pipelines) => self.pipelines[slot] = Some(pipelines),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pipelines_pending[slot] = None;
+        false
+    }
+
     fn pipelines(&self, samples: u32) -> &ViewportPipelines {
         self.pipelines[sample_slot(samples)].as_ref().expect("viewport pipelines made by ensure_pipelines")
     }
@@ -9487,26 +9536,8 @@ impl Renderer {
         if rustudio_core::profiler::active() {
             rustudio_core::profiler::counter("lights", rustudio_core::profiler::Cat::Render, frame.lights.len() as f64);
         }
-        // Shading detail Low draws one sample a pixel, as Studio does at
-        // every quality level up to 16 (quality.rs samples(); a weak GPU's
-        // levels): 4x MSAA multiplied the raster, the see-through encode
-        // and decode (both per sample) and the resolve.
         let low_detail = rustudio_core::rustudio_settings::performance_value("detail") == "low";
-        let manual = if low_detail { 1 } else { SAMPLES };
-        let mut samples = frame.quality.map_or(manual, |profile| profile.samples());
-        if samples == 2 && !supports_two_samples(rs) {
-            samples = 1;
-        }
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        if cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-        {
-            samples = 1;
-        }
+        let mut samples = self.viewport_samples(rs, frame.quality, low_detail);
         self.ensure_target(rs, size, samples);
         for p in self.highlight.iter_mut().flatten() {
             p.begin_frame();
