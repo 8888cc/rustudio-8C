@@ -1362,6 +1362,61 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         return 0;
                     }
                 }
+            } else if key == "Parent" && class == "SurfaceAppearance" {
+                let ty = ffi::lua_type(l, 3);
+                if ty == ffi::LUA_TUSERDATA {
+                    if let Some(new_parent) = arg_ref_unprotected(l, 3) {
+                        let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                            if !w.now.is_empty()
+                                || w.mode == RunMode::Edit
+                                || w.item_changed
+                                || (w.side == Side::Server && w.has_peer)
+                                || w.authority.next_gen_replication
+                                || w.destroyed.contains(&r)
+                                || w.listening.contains(&r)
+                                || w.listening.contains(&new_parent)
+                            {
+                                return false;
+                            }
+                            let d = w.d();
+                            let root = d.dom.root_ref();
+                            if new_parent == r || new_parent == root {
+                                return false;
+                            }
+                            let Some(inst) = d.dom.get_by_ref(r) else { return false };
+                            if !inst.children().is_empty() || inst.parent().is_some() {
+                                return false;
+                            }
+                            let Some(pinst) = d.dom.get_by_ref(new_parent) else { return false };
+                            // Fast unparented-to-unparented attach (e.g. cloning a
+                            // SurfaceAppearance onto a freshly cloned unparented MeshPart).
+                            if pinst.parent().is_some() || pinst.class == "Plugin" || w.destroyed.contains(&new_parent) {
+                                return false;
+                            }
+                            if matches!(
+                                pinst.class.as_str(),
+                                "StyleSheet" | "StyleRule" | "StyleLink" | "GlobalSettings" | "UserSettings" | "TextChannelWindow"
+                            ) {
+                                return false;
+                            }
+                            let indexed = Lua::rs_fast_app_ref::<SLOT_CHILD_INDEX, ChildIndex, _>(l, |ix| {
+                                !ix.by_parent.is_empty() && ix.by_parent.contains_key(&new_parent)
+                            })
+                            .unwrap_or(false);
+                            if indexed {
+                                return false;
+                            }
+                            let d = w.dm();
+                            d.dom.transfer_within(r, new_parent);
+                            d.mark_tree_detached();
+                            w.structure_changed = true;
+                            true
+                        });
+                        if done == Some(true) {
+                            return 0;
+                        }
+                    }
+                }
             } else if key == "Parent"
                 && matches!(
                     class.as_str(),
@@ -1797,6 +1852,38 @@ unsafe fn fast_namecall(
                             }
                         }
                     }
+                    ("FindFirstChildWhichIsA", 2) if ffi::lua_type(l, 2) == ffi::LUA_TSTRING => {
+                        let rt = route(inline_class, name, atom);
+                        if matches!(rt.disp, Disp::Method("FindFirstChildWhichIsA", _))
+                            && rt.method.core
+                            && rt.method.domains == 0
+                            && !rt.restricted
+                            && !rt.overridable
+                        {
+                            let mut len = 0usize;
+                            let p = ffi::lua_tolstring(l, 2, &mut len);
+                            if let Ok(want_cls) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
+                                let found = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                                    let d = w.d();
+                                    if d.dom.root_ref() == r {
+                                        return None;
+                                    }
+                                    let inst = d.dom.get_by_ref(r)?;
+                                    let found = inst.children().iter().copied().find(|c| {
+                                        d.dom.get_by_ref(*c).is_some_and(|ch| {
+                                            ch.class == want_cls || doc::is_a(ch.class.as_str(), want_cls)
+                                        })
+                                    });
+                                    Some(found.unwrap_or_else(Ref::none))
+                                }).flatten();
+                                if let Some(ch) = found {
+                                    if push_cached_inst_direct(l, 7, ch) {
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ("GetService" | "FindService", 2)
                         if inline_class == "DataModel" && ffi::lua_type(l, 2) == ffi::LUA_TSTRING =>
                     {
@@ -1909,7 +1996,7 @@ unsafe fn fast_namecall(
                             }
                         }
                     }
-                    ("SetAttribute", 3) if ffi::lua_type(l, 2) == ffi::LUA_TSTRING => {
+                    ("SetAttribute", 2 | 3) if ffi::lua_type(l, 2) == ffi::LUA_TSTRING => {
                         let rt = route(inline_class, name, atom);
                         if matches!(rt.disp, Disp::Method("SetAttribute", _))
                             && rt.method.core
@@ -1919,37 +2006,49 @@ unsafe fn fast_namecall(
                             let mut len = 0usize;
                             let p = ffi::lua_tolstring(l, 2, &mut len);
                             if let Ok(attr_name) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
-                                if check_attribute_name(attr_name).is_ok() {
-                                    let attr_var = match ffi::lua_type(l, 3) {
-                                        ffi::LUA_TNUMBER => Some(Variant::Float64(ffi::lua_tonumber(l, 3))),
-                                        ffi::LUA_TBOOLEAN => Some(Variant::Bool(ffi::lua_toboolean(l, 3) != 0)),
+                                if !attr_name.starts_with("RBX") && check_attribute_name(attr_name).is_ok() {
+                                    let val_ty = if n < 3 { ffi::LUA_TNIL } else { ffi::lua_type(l, 3) };
+                                    // `Some(None)` = remove attribute (nil), `Some(Some(v))` = set value, `None` = fallback.
+                                    let attr_opt: Option<Option<Variant>> = match val_ty {
+                                        ffi::LUA_TNIL => Some(None),
+                                        ffi::LUA_TNUMBER => Some(Some(Variant::Float64(ffi::lua_tonumber(l, 3)))),
+                                        ffi::LUA_TBOOLEAN => Some(Some(Variant::Bool(ffi::lua_toboolean(l, 3) != 0))),
+                                        ffi::LUA_TSTRING => {
+                                            let mut vlen = 0usize;
+                                            let vp = ffi::lua_tolstring(l, 3, &mut vlen);
+                                            let bytes = std::slice::from_raw_parts(vp as *const u8, vlen);
+                                            match std::str::from_utf8(bytes) {
+                                                Ok(s) => Some(Some(Variant::String(s.to_owned()))),
+                                                Err(_) => Some(Some(Variant::BinaryString(bytes.to_vec().into()))),
+                                            }
+                                        }
                                         ffi::LUA_TVECTOR => {
                                             let v = ffi::lua_tovector(l, 3);
-                                            Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(*v, *v.add(1), *v.add(2))))
+                                            Some(Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(*v, *v.add(1), *v.add(2)))))
                                         }
                                         ffi::LUA_TUSERDATA => {
                                             use crate::ltypes::*;
                                             match ffi::lua_userdatatag(l, 3) {
-                                                CFRAME_TAG => cframe_at(l, 3).map(|x| Variant::CFrame(x.to_cframe())),
-                                                COLOR3_TAG => color3_at(l, 3).map(|c| Variant::Color3(rbx_dom_weak::types::Color3::new(c.0[0], c.0[1], c.0[2]))),
-                                                VECTOR2_TAG => vector2_at(l, 3).map(|v| Variant::Vector2(rbx_dom_weak::types::Vector2::new(v.0.x, v.0.y))),
-                                                UDIM_TAG => udim_at(l, 3).map(|u| Variant::UDim(rbx_dom_weak::types::UDim::new(u.scale, u.offset))),
-                                                UDIM2_TAG => udim2_at(l, 3).map(|u| Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                                                CFRAME_TAG => cframe_at(l, 3).map(|x| Some(Variant::CFrame(x.to_cframe()))),
+                                                COLOR3_TAG => color3_at(l, 3).map(|c| Some(Variant::Color3(rbx_dom_weak::types::Color3::new(c.0[0], c.0[1], c.0[2])))),
+                                                VECTOR2_TAG => vector2_at(l, 3).map(|v| Some(Variant::Vector2(rbx_dom_weak::types::Vector2::new(v.0.x, v.0.y)))),
+                                                UDIM_TAG => udim_at(l, 3).map(|u| Some(Variant::UDim(rbx_dom_weak::types::UDim::new(u.scale, u.offset)))),
+                                                UDIM2_TAG => udim2_at(l, 3).map(|u| Some(Variant::UDim2(rbx_dom_weak::types::UDim2::new(
                                                     rbx_dom_weak::types::UDim::new(u.x.scale, u.x.offset),
                                                     rbx_dom_weak::types::UDim::new(u.y.scale, u.y.offset),
-                                                ))),
-                                                BRICKCOLOR_TAG => brickcolor_at(l, 3).map(|b| Variant::BrickColor(b.0)),
-                                                RECT_TAG => rect_at(l, 3).map(|rc| Variant::Rect(rbx_dom_weak::types::Rect::new(
+                                                )))),
+                                                BRICKCOLOR_TAG => brickcolor_at(l, 3).map(|b| Some(Variant::BrickColor(b.0))),
+                                                RECT_TAG => rect_at(l, 3).map(|rc| Some(Variant::Rect(rbx_dom_weak::types::Rect::new(
                                                     rbx_dom_weak::types::Vector2::new(rc.min.x, rc.min.y),
                                                     rbx_dom_weak::types::Vector2::new(rc.max.x, rc.max.y),
-                                                ))),
-                                                NUMBERRANGE_TAG => numberrange_at(l, 3).map(|nr| Variant::NumberRange(rbx_dom_weak::types::NumberRange::new(nr.min, nr.max))),
+                                                )))),
+                                                NUMBERRANGE_TAG => numberrange_at(l, 3).map(|nr| Some(Variant::NumberRange(rbx_dom_weak::types::NumberRange::new(nr.min, nr.max)))),
                                                 _ => None,
                                             }
                                         }
                                         _ => None,
                                     };
-                                    if let Some(var) = attr_var {
+                                    if let Some(attr_val) = attr_opt {
                                         let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
                                             if !w.now.is_empty()
                                                 || w.mode == RunMode::Edit
@@ -1962,25 +2061,141 @@ unsafe fn fast_namecall(
                                             }
                                             let key = rustudio_core::ukey!("Attributes");
                                             let Some(inst) = w.dm().dom.get_by_ref_mut(r) else { return false };
-                                            match inst.properties.get_mut(&key) {
-                                                Some(Variant::Attributes(attrs)) => {
-                                                    if attrs.get(attr_name) == Some(&var) {
-                                                        return true;
+                                            let changed = match attr_val {
+                                                None => match inst.properties.get(&key) {
+                                                    Some(Variant::Attributes(attrs)) if attrs.get(attr_name).is_some() => {
+                                                        if let Some(Variant::Attributes(attrs)) = inst.properties.get_mut(&key) {
+                                                            attrs.remove(attr_name);
+                                                        }
+                                                        true
                                                     }
-                                                    attrs.insert(attr_name.to_string(), var);
-                                                }
-                                                _ => {
-                                                    let mut attrs = rbx_dom_weak::types::Attributes::new();
-                                                    attrs.insert(attr_name.to_string(), var);
-                                                    inst.properties.insert(key, Variant::Attributes(attrs));
-                                                }
+                                                    _ => false,
+                                                },
+                                                Some(var) => match inst.properties.get(&key) {
+                                                    // (checked before `get_mut`, which unshares the map)
+                                                    Some(Variant::Attributes(attrs)) if attrs.get(attr_name) == Some(&var) => false,
+                                                    Some(Variant::Attributes(_)) => {
+                                                        if let Some(Variant::Attributes(attrs)) = inst.properties.get_mut(&key) {
+                                                            attrs.insert(attr_name.to_string(), var);
+                                                        }
+                                                        true
+                                                    }
+                                                    _ => {
+                                                        let mut attrs = rbx_dom_weak::types::Attributes::new();
+                                                        attrs.insert(attr_name.to_string(), var);
+                                                        inst.properties.insert(key, Variant::Attributes(attrs));
+                                                        true
+                                                    }
+                                                },
+                                            };
+                                            if changed {
+                                                w.dm().mark_prop(r, key);
+                                                w.record(RepOp::Attr(r, attr_name.to_string()));
                                             }
-                                            w.dm().mark_prop(r, key);
                                             true
                                         });
                                         if done == Some(true) {
                                             return -3;
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ("Clone", 1)
+                        if inline_class != "Terrain"
+                            && inline_class != "Humanoid"
+                            && inline_class != "DataModel"
+                            && inline_class != "RealtimeMedia"
+                            && !omitted_from_clone(inline_class.as_str())
+                            && !doc::is_service(inline_class.as_str())
+                            && !domains::world::part::bodies_kept() =>
+                    {
+                        let rt = route(inline_class, name, atom);
+                        let creatable = rustudio_core::api::get()
+                            .and_then(|a| a.classes.get(inline_class.as_str()))
+                            .is_none_or(|c| c.creatable);
+                        if creatable
+                            && matches!(rt.disp, Disp::Method("Clone", _))
+                            && rt.method.core
+                            && rt.method.domains == 0
+                            && !rt.restricted
+                        {
+                            let cloned = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                                if w.authority.server
+                                    || w.editable_budget.has_assets()
+                                    || w.raw_names.contains_key(&r)
+                                    || w.stub_written.contains(&r)
+                                    || domains::services::settings::in_settings_tree(w.d(), r)
+                                {
+                                    return None;
+                                }
+                                let arch_key = rustudio_core::ukey!("Archivable");
+                                let attrs_key = rustudio_core::ukey!("Attributes");
+                                {
+                                    let inst = w.d().dom.get_by_ref(r)?;
+                                    if !inst.children().is_empty() {
+                                        return None;
+                                    }
+                                    if matches!(inst.properties.get(&arch_key), Some(Variant::Bool(false))) {
+                                        return None;
+                                    }
+                                    if matches!(
+                                        inst.properties.get(&attrs_key),
+                                        Some(Variant::Attributes(a)) if a.iter().any(|(_, v)| matches!(v, Variant::Ref(_)))
+                                    ) {
+                                        return None;
+                                    }
+                                }
+                                let new_r = w.dm().dom.clone_leaf_within(r)?;
+                                w.structure_changed = true;
+                                Some(new_r)
+                            })
+                            .flatten();
+                            if let Some(new_r) = cloned {
+                                if ffi::lua_mainthread(l) != l {
+                                    let lua = Lua::get_or_init_from_ptr(l);
+                                    let _ = lua.with_current_state(l, || {
+                                        let _ = domains::assets_cloud::scene::track_instance(lua, new_r);
+                                    });
+                                }
+                                let slot = Lua::rs_fast_app_mut::<SLOT_CACHE, Cache, _>(l, |c| {
+                                    c.next_slot += 1;
+                                    let slot = c.next_slot;
+                                    c.slots.insert(new_r, slot);
+                                    c.fresh.push(new_r);
+                                    slot
+                                });
+                                if let Some(slot) = slot {
+                                    if ffi::lua_type(l, ffi::lua_upvalueindex(7)) == ffi::LUA_TTABLE
+                                        && ffi::lua_checkstack(l, 2) != 0
+                                    {
+                                        let ud = ffi::lua_newuserdatataggedwithmetatable(
+                                            l,
+                                            std::mem::size_of::<LInst>(),
+                                            crate::ltypes::INST_TAG,
+                                        ) as *mut LInst;
+                                        ud.write_unaligned(LInst(new_r, inline_class));
+                                        ffi::lua_pushvalue(l, -1);
+                                        ffi::lua_rawseti(l, ffi::lua_upvalueindex(7), slot as _);
+                                        return 1;
+                                    }
+                                }
+                                let lua = Lua::get_or_init_from_ptr(l);
+                                if let Ok(v) = inst_value(lua, new_r) {
+                                    let pushed = lua.exec_raw_lua(|raw| {
+                                        let cur = raw.state();
+                                        if raw.push_value(&v).is_ok() {
+                                            if cur != l {
+                                                ffi::lua_xmove(cur, l, 1);
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if pushed {
+                                        return 1;
                                     }
                                 }
                             }

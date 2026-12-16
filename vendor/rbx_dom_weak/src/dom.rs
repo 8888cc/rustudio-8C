@@ -89,6 +89,9 @@ struct WeakDomInner {
 #[derive(Debug, Clone)]
 pub struct WeakDom {
     inner: Arc<WeakDomInner>,
+    // Only the snapshot source subscribes. A departure can change a sibling's
+    // slot even if that sibling has no journal mark of its own.
+    departures: Option<Vec<(Ref, usize)>>,
 }
 
 impl WeakDom {
@@ -163,6 +166,7 @@ impl WeakDom {
         }
 
         WeakDom {
+            departures: None,
             inner: Arc::new(WeakDomInner {
                 instances,
                 root_ref,
@@ -173,11 +177,43 @@ impl WeakDom {
         }
     }
 
-    /// Applies records from a later revision of a clone of this DOM. Each
-    /// supplied instance carries its final ordered children. A moved or new
-    /// instance's destination parent must also be supplied. Explicitly
-    /// deleted roots remove their old descendants, except supplied survivors.
-    /// Returns the referents of the instances that were removed.
+    /// Subscribe to changes in sibling positions. A missing batch calls for
+    /// a keyframe. Bulk detaches use a full parent record instead of slots.
+    pub fn take_departures(&mut self) -> Option<Vec<(Ref, usize)>> {
+        self.departures.replace(Vec::new())
+    }
+
+    fn note_departure(&mut self, parent: Ref, index: usize) {
+        if let Some(changes) = &mut self.departures {
+            if changes.len() >= 65_536 {
+                self.departures = None;
+            } else {
+                changes.push((parent, index));
+            }
+        }
+    }
+
+    /// Applies final child slots, not a replay of mutations (whose order is
+    /// lost when a journal coalesces repeated moves of the same child).
+    pub fn apply_child_slots(&mut self, slots: &[(Ref, usize, usize, Ref)]) {
+        if slots.is_empty() {
+            return;
+        }
+        let instances = &mut self.inner_mut().instances;
+        for &(parent, len, at, child) in slots {
+            let Some(p) = instances.get_mut(&parent) else { continue };
+            p.children.resize(len, Ref::none());
+            if at < len {
+                p.children[at] = child;
+                if let Some(c) = instances.get_mut(&child) {
+                    c.child_index = at as u32;
+                }
+            }
+        }
+    }
+
+    /// Supplied parents carry their full order; other changed parents receive
+    /// final slots separately. Deleted roots exclude surviving descendants.
     pub fn apply_snapshot_tree(&mut self, records: AHashMap<Ref, Instance>, deleted: &[Ref]) -> Vec<Ref> {
         let uid_key = unique_id_key();
         let mut removed = AHashSet::new();
@@ -193,28 +229,8 @@ impl WeakDom {
             }
         }
 
-        // A parent with a supplied record already has its final order. Other
-        // old parents only lose children. Scan each such child list once.
-        let mut departing = AHashSet::new();
-        let mut old_parents = AHashSet::new();
-        for r in removed.iter().chain(records.keys()) {
-            let Some(old) = self.inner.instances.get(r) else { continue };
-            if old.parent.is_some()
-                && !records.contains_key(&old.parent)
-                && !removed.contains(&old.parent)
-                && records.get(r).is_none_or(|new| new.parent != old.parent)
-            {
-                departing.insert(*r);
-                old_parents.insert(old.parent);
-            }
-        }
         let inner = self.inner_mut();
         inner.props_shared_dirty = true;
-        for parent in old_parents {
-            if let Some(i) = inner.instances.get_mut(&parent) {
-                i.children.retain(|r| !departing.contains(r));
-            }
-        }
         if !removed.is_empty() {
             inner.remove_revision = inner.remove_revision.wrapping_add(1);
         }
@@ -238,6 +254,7 @@ impl WeakDom {
     /// Construct a new `WeakDom` described by the given [`InstanceBuilder`].
     pub fn new(builder: InstanceBuilder) -> WeakDom {
         let mut dom = WeakDom {
+            departures: None,
             inner: Arc::new(WeakDomInner {
                 instances: RefMap::default(),
                 root_ref: builder.referent,
@@ -322,6 +339,7 @@ impl WeakDom {
         let instances: RefMap<Instance> = instances.into_iter().collect();
 
         WeakDom {
+            departures: None,
             inner: Arc::new(WeakDomInner {
                 instances,
                 root_ref,
@@ -482,12 +500,26 @@ impl WeakDom {
             parent: Ref,
             queue: Option<&mut VecDeque<(Ref, InstanceBuilder)>>,
         ) {
+            let child_index = if parent.is_some() {
+                let p = dom
+                    .inner_mut()
+                    .instances
+                    .get_mut(&parent)
+                    .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"));
+                let idx = p.children.len() as u32;
+                p.children.push(builder.referent);
+                idx
+            } else {
+                0
+            };
+
             dom.inner_insert(
                 builder.referent,
                 Instance {
                     referent: builder.referent,
                     children: Vec::with_capacity(builder.children.len()),
                     parent,
+                    child_index,
                     name: builder.name,
                     class: builder.class,
                     properties: match builder.shared {
@@ -499,15 +531,6 @@ impl WeakDom {
                     },
                 },
             );
-
-            if parent.is_some() {
-                dom.inner_mut()
-                    .instances
-                    .get_mut(&parent)
-                    .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"))
-                    .children
-                    .push(builder.referent);
-            }
 
             if let Some(queue) = queue {
                 for child in builder.children {
@@ -543,49 +566,63 @@ impl WeakDom {
     /// conversion, `UniqueId` checks, and per-call ChaCha12 RNG (`Ref::new()`).
     #[inline]
     pub fn insert_leaf(&mut self, parent_ref: Ref, class: crate::Ustr, name: String) -> Ref {
-        thread_local! {
-            static FAST_REF_STATE: std::cell::Cell<(u64, u64)> = std::cell::Cell::new((0, 0));
-        }
-        let referent = FAST_REF_STATE.with(|c| {
-            let (mut hi, mut lo) = c.get();
-            if hi == 0 {
-                // Seed per-thread high 64 bits once from Ref::new() so refs stay
-                // globally collision-free across threads, DOMs, and loaded files.
-                let seed = Ref::new();
-                let bits: u128 = unsafe { std::mem::transmute(seed) };
-                hi = ((bits >> 64) as u64) | 1;
-                lo = 1;
-            } else {
-                lo = lo.wrapping_add(1);
-                if lo == 0 {
-                    hi = hi.wrapping_add(1).max(1);
-                }
-            }
-            c.set((hi, lo));
-            Ref::some(((hi as u128) << 64) | (lo as u128))
-        });
+        let referent = next_fast_ref();
         let inner = self.inner_mut();
         inner.props_shared_dirty = true;
+        let child_index = if parent_ref.is_some() {
+            let p = inner
+                .instances
+                .get_mut(&parent_ref)
+                .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"));
+            let idx = p.children.len() as u32;
+            p.children.push(referent);
+            idx
+        } else {
+            0
+        };
         inner.instances.insert(
             referent,
             Instance {
                 referent,
                 children: Vec::new(),
                 parent: parent_ref,
+                child_index,
                 name,
                 class,
                 properties: crate::PropMap::default(),
             },
         );
-        if parent_ref.is_some() {
-            inner
-                .instances
-                .get_mut(&parent_ref)
-                .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"))
-                .children
-                .push(referent);
-        }
         referent
+    }
+
+    /// rustudio: fast leaf clone for a 0-child instance with no non-null `Ref`
+    /// properties. Clones `PropMap` directly (preserving COW template sharing)
+    /// and skips `CloneContext`, `InstanceBuilder`, `VecDeque`, and `Ref`
+    /// rewriting. Returns `None` if `referent` is missing, has children, or
+    /// holds a non-null `Ref` property.
+    #[inline]
+    pub fn clone_leaf_within(&mut self, referent: Ref) -> Option<Ref> {
+        let (class, name, properties) = {
+            let inst = self.inner.instances.get(&referent)?;
+            if !inst.children.is_empty() || inst.properties.has_non_none_ref() {
+                return None;
+            }
+            (inst.class, inst.name.clone(), inst.properties.clone())
+        };
+        let new_ref = crate::new_ref();
+        self.inner_insert(
+            new_ref,
+            Instance {
+                referent: new_ref,
+                children: Vec::new(),
+                parent: Ref::none(),
+                child_index: 0,
+                name,
+                class,
+                properties,
+            },
+        );
+        Some(new_ref)
     }
 
     /// Destroy the instance with the given referent.
@@ -600,19 +637,21 @@ impl WeakDom {
             panic!("cannot destroy the root instance of a WeakDom");
         }
 
-        let parent_ref = self
-            .inner
-            .instances
-            .get(&referent)
-            .unwrap_or_else(|| panic!("cannot destroy an instance that does not exist"))
-            .parent;
+        let (parent_ref, hint) = {
+            let i = self
+                .inner
+                .instances
+                .get(&referent)
+                .unwrap_or_else(|| panic!("cannot destroy an instance that does not exist"));
+            (i.parent, i.child_index)
+        };
 
+        if parent_ref.is_some() {
+            let at = remove_child_indexed(&mut self.inner_mut().instances, parent_ref, referent, hint);
+            self.note_departure(parent_ref, at);
+        }
         let inner = self.inner_mut();
         inner.remove_revision = inner.remove_revision.wrapping_add(1);
-        if parent_ref.is_some() {
-            let parent = inner.instances.get_mut(&parent_ref).unwrap();
-            remove_child(&mut parent.children, referent);
-        }
 
         let uid_key = unique_id_key();
         let mut to_remove = VecDeque::new();
@@ -641,6 +680,7 @@ impl WeakDom {
     /// rustudio: detaches up to `count` leading children, preserving the
     /// order of the remaining children.
     pub fn detach_children_prefix(&mut self, referent: Ref, count: usize) -> Vec<Ref> {
+        self.note_departure(referent, usize::MAX);
         let inner = self.inner_mut();
         let children = match inner.instances.get_mut(&referent) {
             Some(instance) if count >= instance.children.len() => std::mem::take(&mut instance.children),
@@ -657,6 +697,7 @@ impl WeakDom {
 
     /// Detaches matching direct children in one pass, preserving sibling order.
     pub fn detach_matching_children(&mut self, parent: Ref, mut matches: impl FnMut(Ref) -> bool) {
+        self.note_departure(parent, usize::MAX);
         let inner = self.inner_mut();
         let Some(instance) = inner.instances.get_mut(&parent) else {
             return;
@@ -717,9 +758,10 @@ impl WeakDom {
         // If we care about panic tolerance in the future, doing this first is
         // important to ensure this link is the one severed first.
         let parent_ref = instance.parent;
+        let old_hint = instance.child_index;
         if parent_ref.is_some() {
-            let parent = self.inner_mut().instances.get_mut(&parent_ref).unwrap();
-            remove_child(&mut parent.children, referent);
+            let at = remove_child_indexed(&mut self.inner_mut().instances, parent_ref, referent, old_hint);
+            self.note_departure(parent_ref, at);
         }
 
         // We'll start tracking all of the instances that we're moving in a
@@ -731,6 +773,7 @@ impl WeakDom {
         // Instance was released.
         // Bye-bye, instance!
         instance.parent = dest_parent_ref;
+        instance.child_index = 0;
         dest.inner_insert(referent, instance);
 
         // Transfer all of the descendants of the moving instance breadth-first.
@@ -743,10 +786,17 @@ impl WeakDom {
 
         // Finally, notify the new parent instance that their adoption is
         // complete. Enjoy!
-        let dest_parent = dest.inner_mut().instances.get_mut(&dest_parent_ref).unwrap_or_else(|| {
-            panic!("cannot move an instance into an instance that does not exist")
-        });
-        dest_parent.children.push(referent);
+        let new_idx = {
+            let dest_parent = dest.inner_mut().instances.get_mut(&dest_parent_ref).unwrap_or_else(|| {
+                panic!("cannot move an instance into an instance that does not exist")
+            });
+            let idx = dest_parent.children.len() as u32;
+            dest_parent.children.push(referent);
+            idx
+        };
+        if let Some(inst) = dest.inner_mut().instances.get_mut(&referent) {
+            inst.child_index = new_idx;
+        }
     }
 
     /// Move the instance with the given referent to a new parent within the
@@ -768,28 +818,38 @@ impl WeakDom {
         }
 
         let inner = self.inner_mut();
-        let instance = inner
-            .instances
-            .get_mut(&referent)
-            .unwrap_or_else(|| panic!("cannot move an instance that does not exist"));
-
-        // Tell the instance who its new parent is.
-        let parent_ref = instance.parent;
-        instance.parent = dest_parent_ref;
+        let (parent_ref, old_hint) = {
+            let instance = inner
+                .instances
+                .get_mut(&referent)
+                .unwrap_or_else(|| panic!("cannot move an instance that does not exist"));
+            let p = instance.parent;
+            let h = instance.child_index;
+            instance.parent = dest_parent_ref;
+            (p, h)
+        };
 
         // Remove the instance's referent from its parent's list of children.
         if parent_ref.is_some() {
-            let parent = inner.instances.get_mut(&parent_ref).unwrap();
-            remove_child(&mut parent.children, referent);
+            let at = remove_child_indexed(&mut inner.instances, parent_ref, referent, old_hint);
+            self.note_departure(parent_ref, at);
         }
 
+        let inner = self.inner_mut();
         // Add the instance's referent to its new parent's list of children.
-        if dest_parent_ref.is_some() {
+        let new_idx = if dest_parent_ref.is_some() {
             let dest_parent = inner
                 .instances
                 .get_mut(&dest_parent_ref)
                 .unwrap_or_else(|| panic!("cannot move into an instance that does not exist"));
+            let idx = dest_parent.children.len() as u32;
             dest_parent.children.push(referent);
+            idx
+        } else {
+            0
+        };
+        if let Some(instance) = inner.instances.get_mut(&referent) {
+            instance.child_index = new_idx;
         }
     }
 
@@ -957,6 +1017,7 @@ impl<'a> Iterator for WeakDomDescendants<'a> {
 impl Default for WeakDom {
     fn default() -> WeakDom {
         WeakDom {
+            departures: None,
             inner: Arc::new(WeakDomInner {
                 instances: RefMap::default(),
                 root_ref: Ref::none(),
@@ -1514,16 +1575,81 @@ mod test {
     }
 }
 
-/// rustudio: removes `referent` from a child list matching Roblox's container
-/// behavior: when the parent has more than 20 children, swap-remove puts the
-/// last child into the removed slot; at 20 or fewer children, shift-remove
-/// preserves order (measured in Studio 0.747; adapted from roblox-engine-emulator).
-fn remove_child(children: &mut Vec<Ref>, referent: Ref) {
-    if let Some(i) = children.iter().rposition(|&child| child == referent) {
-        if children.len() > 20 {
-            children.swap_remove(i);
+#[inline]
+fn next_fast_ref() -> Ref {
+    thread_local! {
+        static FAST_REF_STATE: std::cell::Cell<(u64, u64)> = std::cell::Cell::new((0, 0));
+    }
+    FAST_REF_STATE.with(|c| {
+        let (mut hi, mut lo) = c.get();
+        if hi == 0 {
+            // Seed per-thread high 64 bits once from Ref::new() so refs stay
+            // globally collision-free across threads, DOMs, and loaded files.
+            let seed = Ref::new();
+            let bits: u128 = unsafe { std::mem::transmute(seed) };
+            hi = ((bits >> 64) as u64) | 1;
+            lo = 1;
         } else {
-            children.remove(i);
+            lo = lo.wrapping_add(1);
+            if lo == 0 {
+                hi = hi.wrapping_add(1).max(1);
+            }
+        }
+        c.set((hi, lo));
+        Ref::some(((hi as u128) << 64) | (lo as u128))
+    })
+}
+
+/// Refreshes `child_index` hints for a small parent (`<= 20` children) after a
+/// shift-removing operation.
+fn refresh_child_indices(instances: &mut RefMap<Instance>, parent_ref: Ref) {
+    let mut buf = [Ref::none(); 20];
+    let n = {
+        let Some(p) = instances.get(&parent_ref) else { return };
+        if p.children.len() > 20 {
+            return;
+        }
+        let n = p.children.len();
+        buf[..n].copy_from_slice(&p.children);
+        n
+    };
+    for (idx, &r) in buf[..n].iter().enumerate() {
+        if let Some(inst) = instances.get_mut(&r) {
+            inst.child_index = idx as u32;
         }
     }
+}
+
+/// rustudio: removes `referent` from `parent_ref`'s child list matching Roblox's
+/// container behavior: when the parent has more than 20 children, swap-remove
+/// puts the last child into the removed slot; at 20 or fewer children,
+/// shift-remove preserves order. Uses `hint` (`Instance::child_index`) for O(1)
+/// lookup on large containers, verifying before removal and falling back to a
+/// reverse linear scan if stale.
+fn remove_child_indexed(instances: &mut RefMap<Instance>, parent_ref: Ref, referent: Ref, hint: u32) -> usize {
+    let (swapped, changed) = {
+        let Some(parent) = instances.get_mut(&parent_ref) else { return usize::MAX };
+        let i = if parent.children.get(hint as usize) == Some(&referent) {
+            hint as usize
+        } else if let Some(pos) = parent.children.iter().rposition(|&child| child == referent) {
+            pos
+        } else {
+            return usize::MAX;
+        };
+        if parent.children.len() > 20 {
+            parent.children.swap_remove(i);
+            (parent.children.get(i).copied().map(|r| (r, i as u32)), i)
+        } else {
+            parent.children.remove(i);
+            (None, usize::MAX)
+        }
+    };
+    if let Some((r, new_idx)) = swapped {
+        if let Some(inst) = instances.get_mut(&r) {
+            inst.child_index = new_idx;
+        }
+    } else if changed == usize::MAX {
+        refresh_child_indices(instances, parent_ref);
+    }
+    changed
 }

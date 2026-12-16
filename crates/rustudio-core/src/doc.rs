@@ -2147,6 +2147,15 @@ impl Document {
         self.push_mark(mark);
     }
 
+    /// Notes a tree move that stayed entirely outside the DataModel (unparented
+    /// to unparented, non-Camera): bumps document revisions without flooding
+    /// `RenderSnapshot`, `Scene`, `Query`, or `Styles` with invisible marks.
+    pub fn mark_tree_detached(&mut self) {
+        self.revision += 1;
+        self.tree_revision += 1;
+        self.structure_revision += 1;
+    }
+
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
         self.revision += 1;
@@ -2398,6 +2407,22 @@ impl Document {
         let out = match j.graph_pos.load(Relaxed).checked_sub(1) {
             Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
             _ => Marks::All,
+        };
+        j.graph_pos.store(end + 1, Relaxed);
+        out
+    }
+
+    /// Visits the unread joint-graph marks without cloning `j.marks` into a
+    /// `Vec`. Returns `None` when the reader must rebuild from scratch
+    /// (`Marks::All`), else `Some(slice)` borrowed from the journal.
+    #[inline]
+    pub fn take_graph_marks_slice(&self) -> Option<&[Mark]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let j = &self.journal;
+        let end = j.base + j.marks.len() as u64;
+        let out = match j.graph_pos.load(Relaxed).checked_sub(1) {
+            Some(pos) if pos >= j.base => Some(&j.marks[(pos - j.base) as usize..]),
+            _ => None,
         };
         j.graph_pos.store(end + 1, Relaxed);
         out
