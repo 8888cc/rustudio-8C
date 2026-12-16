@@ -334,6 +334,7 @@ pub fn available_on_target(name: &str) -> bool {
                 | "list_plugins"
                 | "profile_diff"
                 | "send_input"
+                | "shot_path"
                 | "open_place"
                 | "save_place"
                 | "upload_asset"
