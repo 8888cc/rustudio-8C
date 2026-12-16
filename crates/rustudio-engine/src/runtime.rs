@@ -217,6 +217,16 @@ pub struct PeerHumanoidState {
     pub health: Option<f32>,
 }
 
+/// One client-authored character linear velocity write with optional
+/// read-modify-write base velocity and causal Humanoid state context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeerVelWrite {
+    pub vel: glam::Vec3,
+    pub base: Option<glam::Vec3>,
+    pub observed_state: Option<rustudio_core::body::State>,
+    pub observed_sim_gen: u64,
+}
+
 /// calls run exactly once, in the connected player's process.
 #[derive(Default)]
 pub struct PlayPeer {
@@ -256,10 +266,13 @@ pub struct PlayPeer {
     pub collision_group: Option<String>,
     /// One-shot client character root `CFrame` write (teleport / PivotTo).
     pub root_pose: Option<rustudio_core::math::Xform>,
-    /// One-shot client character `AssemblyLinearVelocity` write.
-    pub linear_velocity: Option<glam::Vec3>,
+    /// Queued client character `AssemblyLinearVelocity` writes (absolute or
+    /// read-modify-write relative to the client's observed velocity/state).
+    pub linear_velocity_writes: Vec<PeerVelWrite>,
     /// One-shot client character `AssemblyAngularVelocity` write.
     pub angular_velocity: Option<glam::Vec3>,
+    /// Host character state transition generation mirrored into `simulation::Frame`.
+    pub state_sim_gen: u64,
     /// Client-created or client-edited character movers.
     pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
     /// Active `VehicleSeat` driving input `(wire_seat_ref, throttle_float, steer_float)`.
@@ -277,7 +290,7 @@ pub struct PlayPeer {
 #[derive(Default)]
 pub struct GuestWrites {
     pub poses: HashMap<Ref, Xform>,
-    pub linear: Vec<(Ref, Vec3)>,
+    pub linear: Vec<(Ref, Vec3, Option<Vec3>)>,
     pub angular: Vec<(Ref, Vec3, bool)>,
 }
 
@@ -556,6 +569,12 @@ side {
     pub velocities: rustc_hash::FxHashMap<Ref, Vec3>,
     /// Velocities scripts asked for.
     pub velocity_requests: Vec<(Ref, Vec3)>,
+    /// First `AssemblyLinearVelocity` / `Velocity` value read per part this frame
+    /// on a guest VM (used to distinguish `+=` read-modify-write from pure assignment).
+    pub velocity_reads: rustc_hash::FxHashMap<Ref, Vec3>,
+    /// Per-part base velocity recorded for this frame's `velocity_requests` on a guest VM
+    /// (`Some(base)` for read-modify-write / `ApplyImpulse`, `None` for pure assignment).
+    pub velocity_write_bases: rustc_hash::FxHashMap<Ref, Option<Vec3>>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -2339,6 +2358,8 @@ impl World {
             errored_script: None,
             velocities: Default::default(),
             velocity_requests: Vec::new(),
+            velocity_reads: Default::default(),
+            velocity_write_bases: Default::default(),
             died: Vec::new(),
             walking: Default::default(),
             load_character: Vec::new(),
@@ -5950,11 +5971,12 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 )));
             }
             "AssemblyLinearVelocity" => {
-                let v = world(lua)?
-                    .velocities
-                    .get(&r)
-                    .copied()
-                    .unwrap_or(Vec3::ZERO);
+                let mut w = world(lua)?;
+                let v = w.velocities.get(&r).copied().unwrap_or(Vec3::ZERO);
+                if w.guest_writes.is_some() {
+                    w.velocity_reads.entry(r).or_insert(v);
+                }
+                drop(w);
                 return Ok(Some(LVector3(v).into_value()));
             }
             "Velocity" => {
@@ -5976,6 +5998,12 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 } else {
                     v
                 };
+                {
+                    let mut w = world(lua)?;
+                    if w.guest_writes.is_some() {
+                        w.velocity_reads.entry(r).or_insert(pt_v);
+                    }
+                }
                 return Ok(Some(LVector3(pt_v).into_value()));
             }
             _ => {}
@@ -8642,6 +8670,13 @@ fn newindex_routed(
                 let v =
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
+                if w.guest_writes.is_some() {
+                    if let Some(base) = w.velocity_reads.remove(&r) {
+                        w.velocity_write_bases.entry(r).or_insert(Some(base));
+                    } else {
+                        w.velocity_write_bases.insert(r, None);
+                    }
+                }
                 w.velocities.insert(r, v.0);
                 w.velocity_requests.push((r, v.0));
                 return Ok(());
@@ -11670,6 +11705,9 @@ fn call_method_routed(
             let mass = (s.x * s.y * s.z * mech::PART_DENSITY).max(1e-4);
             let mut w = world(lua)?;
             let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
+            if w.guest_writes.is_some() {
+                w.velocity_write_bases.entry(this).or_insert(Some(v));
+            }
             w.velocity_requests.push((this, v + imp.0 / mass));
             none()
         }

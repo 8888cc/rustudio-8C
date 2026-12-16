@@ -1051,10 +1051,11 @@ impl Peer {
                         peer.root_anchored = None;
                         peer.collision_group = None;
                         peer.root_pose = None;
-                        peer.linear_velocity = None;
+                        peer.linear_velocity_writes.clear();
                         peer.angular_velocity = None;
                         peer.movers.clear();
                         peer.vehicle_input = ctrl.state.vehicle_input.filter(|(_, tf, sf)| tf.is_finite() && sf.is_finite());
+                        s.game.jump |= ctrl.impulse.jump;
                         continue;
                     }
                     peer.workspace_gravity = ctrl.state.workspace_gravity.filter(|g| g.is_finite());
@@ -1109,8 +1110,20 @@ impl Peer {
                     }
                     if let Some(lv) = imp.linear_velocity {
                         let v = Vec3::from_array(lv);
+                        let base = imp.linear_velocity_base.map(Vec3::from_array).filter(|b| b.is_finite());
                         if v.is_finite() {
-                            peer.linear_velocity = Some(v);
+                            if base.is_none() {
+                                // Pure absolute velocity assignment supersedes earlier queued writes.
+                                peer.linear_velocity_writes.clear();
+                            }
+                            if peer.linear_velocity_writes.len() < 32 {
+                                peer.linear_velocity_writes.push(rustudio_engine::runtime::PeerVelWrite {
+                                    vel: v,
+                                    base,
+                                    observed_state: imp.linear_velocity_state,
+                                    observed_sim_gen: imp.observed_sim_gen,
+                                });
+                            }
                         }
                     }
                     if let Some(av) = imp.angular_velocity {
@@ -1863,6 +1876,8 @@ impl Guest {
         };
         let mut char_root_pose: Option<Xform> = None;
         let mut char_lin_vel: Option<[f32; 3]> = None;
+        let mut char_lin_vel_base: Option<[f32; 3]> = None;
+        let char_lin_vel_state: Option<State>;
         let mut char_ang_vel: Option<[f32; 3]> = None;
         {
             let s = game.play.as_mut().unwrap();
@@ -1878,6 +1893,9 @@ impl Guest {
                 .as_mut()
                 .and_then(|c| c.world.as_mut())
                 .ok_or("missing Play client")?;
+            char_lin_vel_state = char_hum
+                .and_then(|h| w.humanoid_states.get(&h).copied())
+                .and_then(State::from_name);
             if let Some(pending) = &mut w.guest_touch_interest {
                 if !pending.is_empty() {
                     let mut ids = pending.drain(..).filter_map(|r| s.map.c2s.get(&r).copied());
@@ -1889,12 +1907,20 @@ impl Guest {
                 }
             }
             if !w.velocity_requests.is_empty() {
-                if let Some((_, v)) = w.velocity_requests.iter().rev().find(|(r, _)| is_char_part(*r)) {
+                if let Some((r, v)) = w.velocity_requests.iter().rev().find(|(r, _)| is_char_part(*r)) {
                     if v.is_finite() {
                         char_lin_vel = Some(v.to_array());
+                        char_lin_vel_base = w
+                            .velocity_write_bases
+                            .get(r)
+                            .copied()
+                            .flatten()
+                            .filter(|b| b.is_finite())
+                            .map(|b| b.to_array());
                     }
                 }
                 w.velocity_requests.retain(|(r, _)| !is_char_part(*r));
+                w.velocity_write_bases.retain(|r, _| !is_char_part(*r));
             }
             let spins = rustudio_physics::physics::live::take_spin_sets_of(doc_id, |r| is_char_part(r));
             if let Some((_, av)) = spins.last() {
@@ -1909,10 +1935,11 @@ impl Guest {
                     }
                 }
                 let mut other_lin = Vec::new();
-                for (r, v) in writes.linear.drain(..) {
+                for (r, v, base) in writes.linear.drain(..) {
                     if is_char_part(r) {
                         if v.is_finite() {
                             char_lin_vel = Some(v.to_array());
+                            char_lin_vel_base = base.filter(|b| b.is_finite()).map(|b| b.to_array());
                         }
                     } else {
                         other_lin.push((r, v));
@@ -2073,6 +2100,9 @@ impl Guest {
                     sit_on: s.game.sit_on.take().and_then(|r| s.map.c2s.get(&r).copied()),
                     root_pose: char_root_pose,
                     linear_velocity: char_lin_vel,
+                    linear_velocity_base: char_lin_vel_base,
+                    linear_velocity_state: char_lin_vel.and(char_lin_vel_state),
+                    observed_sim_gen: if char_lin_vel.is_some() { self.simulation.state_sim_gen } else { 0 },
                     angular_velocity: char_ang_vel,
                 };
                 let state = wire::CharacterState {
@@ -4173,5 +4203,190 @@ mod parallel_solo_parity_tests {
             .as_ref()
             .is_some_and(|s| !s.map.streaming_backpressure());
         assert!(backpressure_cleared, "streaming_backpressure must clear once guest drains");
+    }
+
+    /// Regression test for high-speed `PostSimulation` downward velocity scripts
+    /// (`root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)` guarded by
+    /// `humanoid:GetState() == Running`) when the guest ticks faster than the
+    /// host in parallel Play Solo: stale `Running` packets arriving after takeoff
+    /// must not clobber upward jump velocity or rewind horizontal acceleration.
+    #[test]
+    fn parallel_solo_high_speed_post_simulation_downward_vel_does_not_kill_jump() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 120
+                hum.UseJumpPower = false
+                hum.JumpHeight = 7.2
+                hum:MoveTo(root.Position + Vector3.new(400, 0, 0))
+                RunService.PostSimulation:Connect(function(dt)
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                        if hum.WalkSpeed >= 50 and root.AssemblyLinearVelocity.Magnitude > 10 then
+                            root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)
+                        end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        // Accelerate to full speed with guest running 2x per host step (mirroring
+        // ~120 Hz LocalClientWorker vs 60 Hz PlayWorker).
+        let dt = 1.0 / 60.0;
+        let guest_dt = 1.0 / 120.0;
+        for _ in 0..35 {
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        let vx_before = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity").x;
+        assert!(
+            vx_before > 90.0,
+            "stale PostSimulation velocity writes must not block horizontal acceleration at WalkSpeed=120: vx={vx_before:.2}"
+        );
+
+        // Trigger jump on guest, then simulate 1-frame async pipeline lag: host steps
+        // takeoff, guest runs 2 stale `Running` PostSimulation ticks BEFORE host's
+        // Jumping state update is published to guest!
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.Jump = true
+                "#,
+            ),
+            None
+        );
+        // Guest sends jump=true, host steps takeoff WITHOUT publishing yet:
+        pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(dt, &mut (), &kb, false);
+        // Release Jump on guest, run 2 more guest ticks with stale `Running` state
+        // before host's takeoff update reaches guest:
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.Jump = false
+                "#,
+            ),
+            None
+        );
+        pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        // Now publish host's delayed update and keep stepping while tracking peak apex.
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let mut max_y = pair.host_root_pos().y;
+        for _ in 0..45 {
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            max_y = max_y.max(pair.host_root_pos().y);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        }
+        assert!(
+            max_y - y0 >= 5.5,
+            "stale Running PostSimulation write must not kill jump at high speed (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
+            max_y - y0
+        );
+    }
+
+    #[test]
+    fn parallel_solo_explicit_absolute_velocity_zero_still_applies() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local c = game.Players.LocalPlayer.Character
+                c.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+                c.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(40, 50, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..3 {
+            pair.step(&kb);
+        }
+        let v_air = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity");
+        assert!(v_air.x > 20.0 && v_air.y > 10.0, "expected mid-air velocity before zeroing: {v_air:?}");
+        // Read velocity first, then explicitly assign Vector3.zero (teleport/reset pattern).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+                local _ = root.AssemblyLinearVelocity.Magnitude
+                root.AssemblyLinearVelocity = Vector3.zero
+                "#,
+            ),
+            None
+        );
+        // Step 1: guest ticks and sends CharacterControl; step 2: host receives and applies it.
+        pair.step(&kb);
+        pair.step(&kb);
+        let v_zero = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity");
+        assert!(
+            v_zero.x.abs() < 2.0 && v_zero.y < 2.0,
+            "explicit Vector3.zero assignment must still zero live velocity: {v_zero:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_server_owned_character_can_jump() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local plr = game.Players:GetPlayers()[1]
+                plr.Character.HumanoidRootPart:SetNetworkOwner(nil)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            pair.step(&kb);
+        }
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.Jump = true
+                "#,
+            ),
+            None
+        );
+        let mut max_y = y0;
+        for _ in 0..30 {
+            pair.step(&kb);
+            max_y = max_y.max(pair.host_root_pos().y);
+        }
+        assert!(
+            max_y - y0 >= 4.5,
+            "server-owned character must still honor guest jump request (y0={y0:.2}, max_y={max_y:.2})"
+        );
     }
 }

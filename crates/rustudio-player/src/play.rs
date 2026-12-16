@@ -125,6 +125,9 @@ pub struct Character {
     /// starts touching it, not whoever stands on it).
     seat_seen: HashSet<Ref>,
     pub state: State,
+    /// Monotonic counter incremented whenever `state` transitions, echoed back
+    /// by parallel/networked guests so stale pre-jump velocity writes are fenced.
+    pub state_sim_gen: u64,
     /// A jump was asked for this step (Humanoid.Jump set by the controls).
     pub jump_request: bool,
     landed_for: f32,
@@ -401,11 +404,11 @@ struct PlayFrameInput {
     earlier: StepResult,
 }
 
-struct PlayKeys {
+pub(crate) struct PlayKeys {
     focused: bool,
     keys: HashSet<String>,
-    began: Vec<(String, bool)>,
-    ended: Vec<(String, bool)>,
+    pub(crate) began: Vec<(String, bool)>,
+    pub(crate) ended: Vec<(String, bool)>,
     perf_stats_toggle: bool,
 }
 
@@ -6069,6 +6072,7 @@ impl Game {
             touch_pairs: Default::default(),
             seat_seen: HashSet::new(),
             state: State::Freefall,
+            state_sim_gen: 0,
             jump_request: false,
             landed_for: 0.0,
             last_speed: -1.0,
@@ -7682,7 +7686,7 @@ impl Game {
         }
     }
 
-    fn capture_play_keys(&mut self, keyboard: &PlayKeyboard) -> PlayKeys {
+    pub(crate) fn capture_play_keys(&mut self, keyboard: &PlayKeyboard) -> PlayKeys {
         // Keys: character movement and UserInputService (client side).
         // A focused TextBox has the keys: the character doesn't hear them, but
         // UserInputService still does, with gameProcessedEvent true (chat typing).
@@ -7705,7 +7709,7 @@ impl Game {
             || focused_client.is_none()
             || self.play.as_ref().is_some_and(|s| s.game.menu_open);
         let typing = blocked || textbox;
-        let raw_keys: HashSet<String> = if blocked {
+        let mut raw_keys: HashSet<String> = if blocked {
             HashSet::new()
         } else {
             let mut k: HashSet<String> = self
@@ -7736,9 +7740,11 @@ impl Game {
                 .map(|k| (k.clone(), textbox))
                 .collect();
             let mut e: Vec<String> = s.keys_prev.difference(&raw_keys).cloned().collect();
-            // A tap that came and went between two frames: began and ended now
-            // (processed when a TextBox had the keys as it was pressed, the
-            // Enter that submits it included).
+            // A tap that came and went between two frames: unprocessed gameplay
+            // taps (e.g. a quick Space press) are held for this frame so
+            // `InputBegan` reaches `PlayerModule:OnRenderStepped` before
+            // `InputEnded` fires on the next frame; Escape and processed/TextBox
+            // taps still fire Begin+End in the same frame.
             let taps = std::mem::take(&mut s.game.key_taps);
             {
                 // (Escape only arrives here in no-UI runs, processed, and gets
@@ -7747,14 +7753,20 @@ impl Game {
                     if blocked && k != egui::Key::Escape {
                         continue;
                     }
-                    let Some(k) = key_name(k, all_keys) else { continue };
-                    let k = k.to_string();
-                    if !raw_keys.contains(&k)
-                        && !s.keys_prev.contains(&k)
-                        && !b.iter().any(|(n, _)| *n == k)
+                    let Some(name) = key_name(k, all_keys) else { continue };
+                    let name = name.to_string();
+                    if !raw_keys.contains(&name)
+                        && !s.keys_prev.contains(&name)
+                        && !b.iter().any(|(n, _)| *n == name)
                     {
-                        b.push((k.clone(), processed));
-                        e.push(k);
+                        if !processed && !typing && k != egui::Key::Escape {
+                            raw_keys.insert(name.clone());
+                            keys.insert(name.clone());
+                            b.push((name, false));
+                        } else {
+                            b.push((name.clone(), processed));
+                            e.push(name);
+                        }
                     }
                 }
             }
@@ -9386,6 +9398,11 @@ impl Game {
         };
         if peer_proxy {
             let server_doc_id = self.doc.id;
+            let char_state_sim_gen = self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .map_or(0, |c| c.state_sim_gen);
             if let Some(s) = self.play.as_mut() {
                 let hums: Vec<HumPhaseEvents> = phase.hum_events.iter().filter(|e| e.server_seated()).cloned().collect();
                 if !hums.is_empty() || !phase.npc_events.is_empty() {
@@ -9397,6 +9414,9 @@ impl Game {
                 if let Some(mut w) = rt.world_mut() {
                     let world = &mut *w;
                     mirror_motion(&map.s2c, &mut world.velocities, &mut world.humanoid_states);
+                    if let Some(peer) = world.play_peer.as_deref_mut() {
+                        peer.state_sim_gen = char_state_sim_gen;
+                    }
                     rustudio_physics::physics::live::mirror(server_doc_id, world.d().id, &map.s2c);
                 }
                 phase.fire_touches(rt, Some(&map.s2c));
@@ -9762,6 +9782,7 @@ impl Game {
             }
             if let Some(mut w) = rt.world_mut() {
                 w.velocities = client_velocities;
+                w.velocity_reads.clear();
                 let _s = rustudio_core::bench::scope("p6b_mirror");
                 // The event map above contains only contact and character
                 // refs. A spinning loose body need not have either event.
@@ -10193,7 +10214,11 @@ impl Game {
                         if let Some(cd) = &s.other_doc {
                             use rustudio_physics::physics::live;
                             let mapped = |r| s.map.c2s.contains_key(&r) && !s.client_sim.delegated(r);
-                            writes.linear.extend(w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)));
+                            for (r, v) in w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)) {
+                                let base = w.velocity_write_bases.get(&r).copied().flatten();
+                                writes.linear.push((r, v, base));
+                            }
+                            w.velocity_write_bases.clear();
                             writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, true)));
                         }

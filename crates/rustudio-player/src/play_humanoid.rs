@@ -476,26 +476,70 @@ impl Game {
         }
         // Peer-sent one-shot character velocity writes and client movers.
         let peer_movers = if !char_server_owned {
-            if let Some(peer) = s
+            let (host_state, host_sim_gen) = s
+                .character
+                .as_ref()
+                .map_or((State::Freefall, 0), |c| (c.state, c.state_sim_gen));
+            let (vel_writes, ang_vel, movers) = if let Some(peer) = s
                 .client
                 .as_mut()
                 .and_then(|c| c.world.as_mut())
                 .and_then(|w| w.play_peer.as_deref_mut())
             {
-                if let Some(v) = peer.linear_velocity.take() {
-                    s.physics.set_humanoid_velocity(model, Some(v), None);
-                }
-                if let Some(w) = peer.angular_velocity.take() {
-                    s.physics.set_humanoid_velocity(model, None, Some(w));
-                }
-                if peer.movers.is_empty() {
+                let vw = std::mem::take(&mut peer.linear_velocity_writes);
+                let av = peer.angular_velocity.take();
+                let mv = if peer.movers.is_empty() {
                     None
                 } else {
                     Some(peer.movers.clone())
-                }
+                };
+                (vw, av, mv)
             } else {
-                None
+                (Vec::new(), None, None)
+            };
+            if !vel_writes.is_empty() {
+                let mut v_live = s.physics.humanoid_com_velocity(model).unwrap_or(Vec3::ZERO);
+                let mut changed = false;
+                for vw in vel_writes {
+                    if let Some(base) = vw.base.filter(|b| !(vw.vel == Vec3::ZERO && b.length_squared() > 1e-4)) {
+                        let mut dv = vw.vel - base;
+                        // Causal fence: ignore downward vertical velocity deltas written
+                        // by a client script that still observed `Running` before the host's
+                        // `Jumping`/`Freefall` transition reached the guest.
+                        if vw.observed_sim_gen < host_sim_gen
+                            && vw.observed_state == Some(State::Running)
+                            && matches!(host_state, State::Jumping | State::Freefall)
+                            && dv.y < 0.0
+                        {
+                            dv.y = 0.0;
+                        }
+                        // Preserve untouched axes from live host velocity rather than
+                        // rewinding horizontal speed/turning to a stale guest snapshot.
+                        if dv.x.abs() > 1e-4 {
+                            v_live.x += dv.x;
+                            changed = true;
+                        }
+                        if dv.y.abs() > 1e-4 {
+                            v_live.y += dv.y;
+                            changed = true;
+                        }
+                        if dv.z.abs() > 1e-4 {
+                            v_live.z += dv.z;
+                            changed = true;
+                        }
+                    } else {
+                        v_live = vw.vel;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    s.physics.set_humanoid_velocity(model, Some(v_live), None);
+                }
             }
+            if let Some(w) = ang_vel {
+                s.physics.set_humanoid_velocity(model, None, Some(w));
+            }
+            movers
         } else {
             if let Some(peer) = s
                 .client
@@ -503,7 +547,7 @@ impl Game {
                 .and_then(|c| c.world.as_mut())
                 .and_then(|w| w.play_peer.as_deref_mut())
             {
-                peer.linear_velocity = None;
+                peer.linear_velocity_writes.clear();
                 peer.angular_velocity = None;
             }
             None
@@ -1224,6 +1268,7 @@ impl Game {
             }
             if let Some((_, to)) = change {
                 ch.state = to;
+                ch.state_sim_gen = ch.state_sim_gen.wrapping_add(1);
                 hd.hum.state = to;
                 ch.ladder_wait = 0;
                 ch.last_speed = -1.0;
@@ -1353,6 +1398,7 @@ impl Game {
         }
         if let Some((_, to)) = change {
             ch.state = to;
+            ch.state_sim_gen = ch.state_sim_gen.wrapping_add(1);
             ch.ladder_wait = 0;
             // A new state's first speed is always told (Studio fires
             // Running(0) in the frame Landed → Running: feel/traces/studio.log).

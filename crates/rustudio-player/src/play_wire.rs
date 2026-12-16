@@ -98,6 +98,16 @@ pub(super) struct CharacterImpulse {
     pub sit_on: Option<Ref>,
     pub root_pose: Option<Xform>,
     pub linear_velocity: Option<[f32; 3]>,
+    /// Base velocity read before a read-modify-write (`+=` / `ApplyImpulse`),
+    /// or `None` for a pure absolute `AssemblyLinearVelocity` assignment.
+    #[serde(default)]
+    pub linear_velocity_base: Option<[f32; 3]>,
+    /// Client-observed `Humanoid:GetState()` when `linear_velocity` was written.
+    #[serde(default)]
+    pub linear_velocity_state: Option<State>,
+    /// Latest host `state_sim_gen` observed by the guest when `linear_velocity` was written.
+    #[serde(default)]
+    pub observed_sim_gen: u64,
     pub angular_velocity: Option<[f32; 3]>,
 }
 

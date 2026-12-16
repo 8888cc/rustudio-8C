@@ -173,6 +173,7 @@ pub(super) struct LocalClientWorker {
 struct PendingClientInput {
     keyboard: PlayKeyboard,
     carried_taps: (bool, bool),
+    has_unconsumed_phys: bool,
     is_focused: bool,
     needs_snapshot: bool,
     full_quality: bool,
@@ -186,6 +187,7 @@ impl PendingClientInput {
         Self {
             keyboard: PlayKeyboard::unfocused(),
             carried_taps: (false, false),
+            has_unconsumed_phys: false,
             is_focused: cfg.is_focused,
             needs_snapshot: cfg.needs_snapshot,
             full_quality: cfg.default_full_quality,
@@ -215,7 +217,20 @@ impl PendingClientInput {
         self.carried_taps.0 |= taps.0;
         self.carried_taps.1 |= taps.1;
         self.keyboard = frame.keyboard;
+        // If multiple UI input frames coalesce before one client step, preserve
+        // any key pressed in an earlier unconsumed frame and released in this one
+        // as a key tap so short Space jumps are never dropped.
+        if self.has_unconsumed_phys {
+            if let Some(s) = game.play.as_mut() {
+                for k in game.phys.iter() {
+                    if !frame.phys.down(k) {
+                        s.game.key_taps.push((k, false));
+                    }
+                }
+            }
+        }
         game.phys = frame.phys;
+        self.has_unconsumed_phys = true;
         if frame.viewport != Rect::NOTHING {
             game.viewport_rect = frame.viewport;
         }
@@ -276,6 +291,7 @@ impl PendingClientInput {
     }
 
     fn take_keyboard(&mut self) -> PlayKeyboard {
+        self.has_unconsumed_phys = false;
         let mut kb = std::mem::replace(&mut self.keyboard, PlayKeyboard::unfocused());
         // Preserve held state by keeping a copy of non-edge flags for subsequent
         // frames until the next UI Input arrives.
@@ -695,4 +711,106 @@ fn handle_cmd(
         ClientCmd::Shutdown => return true,
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> ClientInitCfg {
+        ClientInitCfg {
+            viewport_rect: Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0)),
+            native_safe_insets: [0.0; 4],
+            device: None,
+            input_flip: InputFlip::default(),
+            controller_on: false,
+            keep_game_settings: false,
+            multi_window: false,
+            default_full_quality: true,
+            needs_snapshot: true,
+            is_focused: true,
+            audible: false,
+            avatar: None,
+            account: crate::account::Account::new(),
+            place_path: None,
+        }
+    }
+
+    fn input_frame(phys: PhysicalKeys) -> ClientInputFrame {
+        ClientInputFrame {
+            keyboard: PlayKeyboard::focused(),
+            phys,
+            viewport: Rect::NOTHING,
+            native_safe_insets: [0.0; 4],
+            device: None,
+            input_flip: InputFlip::default(),
+            controller_on: false,
+            frame_no: 1,
+            profile_lua: false,
+            events: PlayInput::default(),
+            gui_events: Vec::new(),
+            gui_layout: None,
+            mouse_delta: glam::Vec2::ZERO,
+            mouse_moved: false,
+            mouse_move_processed: false,
+            mouse_buttons: Vec::new(),
+            touch_input: Vec::new(),
+            wheel: Vec::new(),
+            wheel_processed: false,
+            menu_open: false,
+            menu_events: Vec::new(),
+            settings: Vec::new(),
+            reset: false,
+            leave: false,
+            key_taps: Vec::new(),
+            active: true,
+            edits: Vec::new(),
+            is_focused: true,
+            needs_snapshot: true,
+            full_quality: true,
+            audible: false,
+        }
+    }
+
+    #[test]
+    fn coalesced_space_press_and_release_preserves_tap_for_render_step() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let mut pending = PendingClientInput::new(&test_cfg());
+
+        // Frame 1: Space pressed (held in phys, not in key_taps).
+        let mut phys1 = PhysicalKeys::default();
+        phys1.ingest_events(&[egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        pending.apply_frame(&mut game, input_frame(phys1));
+
+        // Frame 2 arrives before client ticks: Space released.
+        pending.apply_frame(&mut game, input_frame(PhysicalKeys::default()));
+
+        let kb = pending.take_keyboard();
+        let keys_n = game.capture_play_keys(&kb);
+        assert!(
+            keys_n.began.iter().any(|(k, p)| k == "Space" && !p),
+            "coalesced Space tap must emit InputBegan on frame N: {:?}",
+            keys_n.began
+        );
+        assert!(
+            !keys_n.ended.iter().any(|(k, _)| k == "Space"),
+            "unprocessed Space tap must not fire InputEnded before RenderStepped on frame N: {:?}",
+            keys_n.ended
+        );
+
+        // Next frame with no keys down fires InputEnded naturally.
+        let keys_n1 = game.capture_play_keys(&kb);
+        assert!(
+            keys_n1.ended.iter().any(|(k, _)| k == "Space"),
+            "Space tap must emit InputEnded on frame N+1: {:?}",
+            keys_n1.ended
+        );
+    }
 }
