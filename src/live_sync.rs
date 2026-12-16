@@ -140,6 +140,20 @@ pub fn plan(
                 moves.push(r);
                 continue;
             }
+            // DataModel services and NotCreatable classes cannot be
+            // instantiated via NewObjectItem; sending them resets the Team
+            // Create session (DisconnectReceivePacketError / 0x104).
+            if !rustudio_core::doc::is_creatable_class(inst.class.as_str()) {
+                out.unsynced.push((
+                    r,
+                    format!(
+                        "{}: class {} is not creatable in Team Create",
+                        path(doc, r),
+                        inst.class
+                    ),
+                ));
+                continue;
+            }
             // A referent the server already uses would take it from that
             // instance (the session's allocator should never hand one out).
             let id = loop {
@@ -1301,6 +1315,37 @@ mod tests {
         assert!(plan.ops.is_empty(), "{:?}", plan.ops);
         assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
     }
+
+    #[test]
+    fn nested_non_creatable_and_service_classes_are_rejected_without_creating_children() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let bad_pkg = live.new_inst(InstanceBuilder::new("Packages").with_name("Packages"));
+        let child = live.doc.dom.insert(
+            bad_pkg,
+            InstanceBuilder::new("ModuleScript").with_name("GoodSignal"),
+        );
+        let good = live.new_inst(InstanceBuilder::new("Folder").with_name("ValidFolder"));
+        live.set_parent(bad_pkg, server);
+        live.set_parent(good, server);
+
+        let plan = live.plan();
+        assert!(
+            plan.unsynced.iter().any(|(r, m)| *r == bad_pkg && m.contains("not creatable")),
+            "expected Packages to be reported unsynced: {:?}",
+            plan.unsynced
+        );
+        assert!(
+            plan.ops.iter().all(|op| !matches!(op, LiveOp::Create { reference, .. } if *reference == bad_pkg || *reference == child)),
+            "neither Packages nor its child may be sent as Create: {:?}",
+            plan.ops
+        );
+        assert!(
+            plan.ops.iter().any(|op| matches!(op, LiveOp::Create { reference, class, .. } if *reference == good && class == "Folder")),
+            "valid sibling Folder should still be created: {:?}",
+            plan.ops
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1793,4 +1838,5 @@ mod studio_parity_tests {
             &Variant::CFrame(rbx_types::CFrame::identity()),
         ));
     }
+
 }

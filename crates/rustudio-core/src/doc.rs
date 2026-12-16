@@ -709,6 +709,19 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     })
 }
 
+/// Whether `class` is a known, instantiable Roblox class (present in the
+/// reflection database and carrying neither `NotCreatable` nor `Service`).
+///
+/// Services and `NotCreatable` classes exist only when created by the engine
+/// (such as top-level `DataModel` services or `StarterPlayerScripts`) and
+/// cannot be instantiated via `Instance.new` or Team Create `NewObjectItem`.
+pub fn is_creatable_class(class: &str) -> bool {
+    use rbx_reflection::ClassTag;
+    db().classes.get(class).is_some_and(|c| {
+        !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service)
+    })
+}
+
 /// Reflection database sanitized for `rbx_binary` serialization.
 ///
 /// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken

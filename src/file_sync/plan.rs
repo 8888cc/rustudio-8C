@@ -287,7 +287,16 @@ fn walk(doc: &Document, s: &Snap, r: Ref, parent_in: bool, scope: &Scope, known:
                         continue;
                     }
                 }
-                let snap = if opts.code_only { code_only_copy(c) } else { clone_snap(c) };
+                if c.dom.is_none() && !rustudio_core::doc::is_creatable_class(&c.class) {
+                    p.notes.push(format!(
+                        "{}: class {} is not creatable and cannot be created",
+                        child_path(doc, r, &c.name),
+                        c.class
+                    ));
+                    continue;
+                }
+                let mut snap = if opts.code_only { code_only_copy(c) } else { clone_snap(c) };
+                prune_uncreatable(&mut snap, &child_path(doc, r, &c.name), &mut p.notes);
                 p.steps.push(Step::Create { parent: r, snap: Box::new(snap), replace, file: c_file });
             }
         }
@@ -306,6 +315,26 @@ fn walk(doc: &Document, s: &Snap, r: Ref, parent_in: bool, scope: &Scope, known:
             p.steps.push(Step::Delete { r: k, why: Why::Unknown, file: None });
         }
     }
+}
+
+/// Drops non-creatable descendants from a newly planned snapshot subtree so
+/// invalid `$className` / `.model.json` entries cannot reach the document or
+/// Team Create server, recording a note for each skipped node.
+fn prune_uncreatable(s: &mut Snap, base_path: &str, notes: &mut Vec<String>) {
+    if s.dom.is_some() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(s.children.len());
+    for mut c in std::mem::take(&mut s.children) {
+        let cp = format!("{base_path}.{}", c.name);
+        if c.dom.is_none() && !rustudio_core::doc::is_creatable_class(&c.class) {
+            notes.push(format!("{cp}: class {} is not creatable and cannot be created", c.class));
+            continue;
+        }
+        prune_uncreatable(&mut c, &cp, notes);
+        kept.push(c);
+    }
+    s.children = kept;
 }
 
 fn child_path(doc: &Document, parent: Ref, name: &str) -> String {
