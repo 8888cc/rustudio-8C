@@ -2643,3 +2643,77 @@ fn multi_client_disconnect_and_stop_retire_solver_mirrors() {
     game.stop_play_now(&mut ());
     assert!(!published(ids[1]));
 }
+
+/// When OS focus leaves the active Play client window (e.g. taking an OS
+/// screenshot), input & keys must still clear, while quality stays high for
+/// the active client and background clients continue to use preview quality.
+#[test]
+fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+
+    {
+        let s = game.play.as_mut().unwrap();
+        s.multi_window = true;
+        s.focused_client = Some(0);
+        s.client_windows = vec![
+            crate::play::ClientWindowState::new(1, "Player1".into()),
+            crate::play::ClientWindowState::new(2, "Player2".into()),
+        ];
+    }
+
+    // Active client stays high quality even when OS focus is false;
+    // non-active background client stays low quality unless pinned HQ.
+    assert!(game.client_window_high_quality(0, false, false));
+    assert!(!game.client_window_high_quality(1, false, false));
+    assert!(game.client_window_high_quality(1, false, true));
+
+    // When focus moves to Server, neither client is active.
+    game.play.as_mut().unwrap().focused_client = None;
+    assert!(!game.client_window_high_quality(0, false, false));
+    game.play.as_mut().unwrap().focused_client = Some(0);
+
+    // Rendering the active client while OS-unfocused still clears held keys & pending keyboard.
+    let ctx = egui::Context::default();
+    let started = rustudio_core::sim_clock::now();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let raw_focused = egui::RawInput {
+        focused: true,
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: Some(egui::Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw_focused, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+        });
+    });
+    out.textures_delta.clear();
+    assert!(game.play.as_ref().unwrap().client_windows[0].phys.iter().any(|k| k == egui::Key::W));
+    assert!(game.play.as_ref().unwrap().client_windows[0].pending_keyboard.is_some());
+
+    let raw_unfocused = egui::RawInput {
+        focused: false,
+        screen_rect: Some(screen),
+        events: vec![egui::Event::WindowFocused(false)],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw_unfocused, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, false, true);
+        });
+    });
+    out.textures_delta.clear();
+    let win0 = &game.play.as_ref().unwrap().client_windows[0];
+    assert!(win0.phys.iter().next().is_none(), "unfocused window must release physical keys");
+    assert!(win0.pending_keyboard.is_none(), "unfocused window must clear pending keyboard");
+    game.stop_play_now(&mut ());
+}

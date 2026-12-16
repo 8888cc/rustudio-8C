@@ -7977,9 +7977,7 @@ impl Game {
             active,
         )) = focused_payload
         {
-            if let Some(kb) = kb {
-                *keyboard = kb;
-            }
+            *keyboard = kb.unwrap_or_else(PlayKeyboard::unfocused);
             self.phys = phys;
             self.swap_client(idx);
             let pointer = events.pointer.map(|pointer| self.resolve_play_pointer(pointer));

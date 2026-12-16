@@ -5879,6 +5879,17 @@ impl Game {
         self.render_client_window_opts(ui, idx, started, dt, true, false);
     }
 
+    /// Whether Client window `idx` should render at full quality & resolution
+    /// rather than lightweight background preview quality (`Profile::at(3)` at
+    /// 0.75x scale / 24 Hz). Keeping the active Play client (`focused_client`)
+    /// at full quality when OS focus leaves the window (e.g. OS screenshot
+    /// overlays) avoids dropping the viewport to low quality while capturing.
+    pub(crate) fn client_window_high_quality(&self, idx: usize, focused: bool, full_quality: bool) -> bool {
+        focused
+            || full_quality
+            || self.play.as_ref().is_some_and(|s| s.focused_client == Some(idx))
+    }
+
     /// Renders one Client window with explicit `window_focused` and `in_app`
     /// flags. In `in_app` mode, focus is tracked per `egui::Window` inside the
     /// main app and root viewport presents are never skipped.
@@ -6160,14 +6171,17 @@ impl Game {
         }
 
         // 2. Render 3D scene from this Client's camera into its own display slot.
-        // The focused Client window (or any Client pinned to Full Quality) renders
-        // every frame at full quality; unfocused Client windows render at lightweight
-        // 1x quality on a time-based ~24 Hz cadence (at most one background 3D
-        // viewport per frame) and skip both GUI rebuild and swapchain present on
-        // unchanged in-between frames (in dedicated single-tab OS windows) so
-        // multi-client sessions stay smooth at 60–144+ FPS.
+        // The active/focused Client window (or any Client pinned to Full Quality)
+        // renders every frame at full quality — including while OS focus
+        // temporarily leaves the window (e.g. an OS screenshot overlay or
+        // Alt-Tab), whereas keyboard/mouse capture stays gated on `focused`.
+        // Background Client windows render at lightweight preview quality on a
+        // time-based ~24 Hz cadence (at most one background 3D viewport per
+        // frame) and skip both GUI rebuild and swapchain present on unchanged
+        // in-between frames (in dedicated single-tab OS windows) so multi-client
+        // sessions stay smooth at 60–144+ FPS.
         const BG_VIEWPORT_INTERVAL_S: f32 = 1.0 / 24.0;
-        let hi_q = focused || full_quality;
+        let hi_q = self.client_window_high_quality(idx, focused, full_quality);
         let saved_cam = std::mem::replace(&mut self.cam, client_cam);
         let cached_tex = self.renderer.as_ref().and_then(|r| r.extra_viewport_texture(slot));
         let frame_no = self.frame_no;

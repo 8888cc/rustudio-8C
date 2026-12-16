@@ -7337,7 +7337,14 @@ impl RustudioApp {
                     s.focused_client = main_drawn.first().copied();
                 }
             } else {
-                s.focused_client = None;
+                // Keep the active client when OS focus leaves all Rustudio
+                // viewports (e.g. an OS screenshot overlay or another app) so
+                // the active Play viewport stays at full quality and doesn't
+                // flicker to low-res preview. Keyboard/mouse capture and cursor
+                // grab remain gated on OS window focus.
+                s.focused_client = s
+                    .focused_client
+                    .filter(|&i| s.client_windows.get(i).is_some_and(|w| w.open));
             }
         }
     }
@@ -9527,6 +9534,60 @@ mod dock_tabs_tests {
             assert_eq!(s.focused_client, None);
             assert_eq!(s.inspected_client, None);
         }
+        app.ed.stop_play();
+    }
+
+    #[test]
+    fn os_unfocus_preserves_active_play_client_for_screenshots() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.start_play_multi(2);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 2;
+            s.client_windows = vec![
+                ClientWindowState::new(1, "Player1".to_string()),
+                ClientWindowState::new(2, "Player2".to_string()),
+            ];
+            s.focused_client = Some(0);
+        }
+
+        // Simulate OS focus leaving all Rustudio windows (e.g. OS screenshot overlay).
+        ctx.begin_pass(egui::RawInput { focused: false, ..Default::default() });
+        app.ed.ui.play_client_popped_focused = None;
+        app.ed.ui.play_client_main_drawn = vec![0];
+        app.ed.ui.play_server_drawn = false;
+        app.reconcile_play_client_focus(&ctx);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(
+            app.ed.game.play.as_ref().unwrap().focused_client,
+            Some(0),
+            "losing OS focus must keep the active Play client so quality does not drop during screenshots"
+        );
+
+        // If the active client window was closed while unfocused, clear focus.
+        app.ed.game.play.as_mut().unwrap().client_windows[0].open = false;
+        ctx.begin_pass(egui::RawInput { focused: false, ..Default::default() });
+        app.reconcile_play_client_focus(&ctx);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(app.ed.game.play.as_ref().unwrap().focused_client, None);
+
+        // Clicking Server while main window IS focused still switches focus to Server.
+        app.ed.game.play.as_mut().unwrap().client_windows[0].open = true;
+        app.ed.game.play.as_mut().unwrap().focused_client = Some(0);
+        ctx.begin_pass(egui::RawInput { focused: true, ..Default::default() });
+        app.ed.ui.play_client_popped_focused = None;
+        app.ed.ui.play_client_main_drawn.clear();
+        app.ed.ui.play_server_drawn = true;
+        app.ed.ui.play_server_clicked = true;
+        app.reconcile_play_client_focus(&ctx);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(app.ed.game.play.as_ref().unwrap().focused_client, None);
+
         app.ed.stop_play();
     }
 }
