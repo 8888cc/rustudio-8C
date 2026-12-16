@@ -294,18 +294,13 @@ fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
     let radius = 1.0 / size.x + 1.0 / size.y;
     let bias = offset * (radius / max(length(offset), 1e-8));
     // Studio 0.750 GlassTransparentFS reads normalized G-buffer depth
-    // scaled by 500 studs. Beyond that limit the ray stays unshifted,
-    // even against the sky (zero in our reversed-Z depth texture).
-    var behind = 500.0;
-    for (var side = -1; side <= 1; side += 2) {
-        let test_uv = clamp(refracted + f32(side) * bias, vec2<f32>(0.0), vec2<f32>(1.0));
-        let pixel = clamp(vec2<i32>(test_uv * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-        // Reversed-Z infinite-far depth (near / view_z) -> linear view_z (matching projected.w).
-        let z = textureLoad(glass_depth, pixel, 0).r;
-        if (z > 0.0) {
-            behind = min(behind, g.ssao.z / z);
-        }
-    }
+    // scaled by 500 studs. A single center tap is sufficient to reject
+    // refraction through foreground geometry; sampling two extra offset
+    // depth positions per glass fragment is disproportionately expensive
+    // on mobile GPUs, especially for large transparent surfaces.
+    let pixel = clamp(vec2<i32>(refracted * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+    let z = textureLoad(glass_depth, pixel, 0).r;
+    let behind = select(500.0, g.ssao.z / max(z, 1e-8), z > 0.0);
     let s = textureSampleLevel(glass_scene, sky_sampler, uv + offset * clamp(behind - projected.w, 0.0, 1.0), 0.0);
     return vec4<f32>(scene_dec(s.rgb), s.a);
 }
