@@ -1946,8 +1946,18 @@ impl Scene {
                 continue;
             };
 
+            let humanoid_unchanged = if is_humanoid_affected_part(new_doc, ni) {
+                let old_had_hum = sp
+                    .deps
+                    .iter()
+                    .any(|d| old_doc.class_of(*d).is_some_and(|c| c == "Humanoid"));
+                old_had_hum == parent_has_hum
+            } else {
+                true
+            };
             let same_identity = oi.class == ni.class
                 && oi.name == ni.name
+                && humanoid_unchanged
                 && children_unchanged(oi, ni)
                 && deps_unchanged(&sp.deps);
             let fast_identical = same_identity
@@ -2075,29 +2085,51 @@ impl Scene {
 impl Scene {
 
     fn insert(&mut self, p: ScenePart) {
-        for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
-            for d in deps {
-                let o = owners.entry(*d).or_default();
-                if !o.contains(&p.r) {
-                    o.push(p.r);
-                }
-            }
-        }
+        let r = p.r;
         let b = bound_of(&p);
-        match self.index.get(&p.r) {
-            Some(&i) => {
+        match self.index.get(&r).copied() {
+            Some(i) => {
                 if glass_alpha(self.parts[i].draw.alpha) != glass_alpha(p.draw.alpha) {
                     self.glass_generation = self.glass_generation.wrapping_add(1);
                 }
+                let old = std::mem::replace(&mut self.parts[i], p);
+                for &d in &old.deps {
+                    if !self.parts[i].deps.contains(&d) {
+                        detach_owner(&mut self.owners, d, r);
+                    }
+                }
+                for &d in &old.motion_deps {
+                    if !self.parts[i].motion_deps.contains(&d) {
+                        detach_owner(&mut self.motion_owners, d, r);
+                    }
+                }
+                for (deps, owners) in [
+                    (&self.parts[i].deps, &mut self.owners),
+                    (&self.parts[i].motion_deps, &mut self.motion_owners),
+                ] {
+                    for &d in deps {
+                        let o = owners.entry(d).or_default();
+                        if !o.contains(&r) {
+                            o.push(r);
+                        }
+                    }
+                }
                 let old_b = self.bounds[i];
-                self.parts[i] = p;
                 self.bounds[i] = b;
                 self.update_y_bounds(old_b, b);
                 self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             }
             None => {
+                for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
+                    for &d in deps {
+                        let o = owners.entry(d).or_default();
+                        if !o.contains(&r) {
+                            o.push(r);
+                        }
+                    }
+                }
                 let i = self.parts.len();
-                self.index.insert(p.r, i);
+                self.index.insert(r, i);
                 self.parts.push(p);
                 self.bounds.push(b);
                 self.extend_y_bounds(b);
@@ -2112,7 +2144,13 @@ impl Scene {
         };
         // A swap changes the indices held by the effects glass list.
         self.glass_generation = self.glass_generation.wrapping_add(1);
-        self.parts.swap_remove(i);
+        let removed = self.parts.swap_remove(i);
+        for &d in &removed.deps {
+            detach_owner(&mut self.owners, d, r);
+        }
+        for &d in &removed.motion_deps {
+            detach_owner(&mut self.motion_owners, d, r);
+        }
         let old_b = self.bounds.swap_remove(i);
         if let Some((cur_lo, cur_hi)) = self.y_bounds.get() {
             if self.y_bounds_valid.get()
@@ -2332,6 +2370,11 @@ fn affects_parent_draw(class: &str) -> bool {
                         // (a per-frame tint re-reads no textures or meshes).
                         if ns == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
+                        } else if doc.class_of(r).is_some_and(|c| c == "Humanoid") {
+                            // Humanoid properties (Health, MoveDirection, FloorMaterial,
+                            // Jump, WalkSpeed, …) change every frame in Play and do not
+                            // affect part_draw_with_ctx; only Humanoid presence/parenting
+                            // (Mark::Tree) changes limb meshes and character material.
                         } else {
                             why[1] += o.len() as u64;
                             full.extend(o.iter().copied().filter(|p| !motion.is_some_and(|m| m.contains(p))));
@@ -2354,24 +2397,34 @@ fn affects_parent_draw(class: &str) -> bool {
                             full.extend(o.iter().copied());
                         }
                     }
-                    // A new decal / mesh / clothing item changes its parent part
-                    // or the body parts beside it.
+                    // A new decal / mesh / clothing / humanoid / character-mesh
+                    // changes its parent part or the body parts beside it.
                     if let Some(inst) = doc.dom.get_by_ref(r) {
                         let parent = inst.parent();
                         let cls = inst.class.as_str();
                         if self.index.contains_key(&parent) && Self::affects_parent_draw(cls) {
                             full.insert(parent);
                         }
-                        let clothing = matches!(cls, "Shirt" | "Pants" | "ShirtGraphic");
-                        if clothing {
-                            for c in doc
-                                .dom
-                                .get_by_ref(parent)
-                                .map(|i| i.children().to_vec())
-                                .unwrap_or_default()
-                            {
-                                if self.index.contains_key(&c) {
-                                    full.insert(c);
+                        let sibling_kind = match cls {
+                            "Humanoid" => 1u8,
+                            "CharacterMesh" => 2u8,
+                            "Shirt" | "Pants" | "ShirtGraphic" => 3u8,
+                            _ => 0u8,
+                        };
+                        if sibling_kind != 0 {
+                            if let Some(parent_inst) = doc.dom.get_by_ref(parent) {
+                                for &c in parent_inst.children() {
+                                    if !self.index.contains_key(&c) {
+                                        continue;
+                                    }
+                                    let affected = doc.dom.get_by_ref(c).is_some_and(|ch| match sibling_kind {
+                                        1 => is_humanoid_affected_part(doc, ch),
+                                        2 => ch.class == "Part" && is_r6_limb_name(&ch.name),
+                                        _ => rustudio_core::assets::clothing_role(&ch.name).is_some(),
+                                    });
+                                    if affected {
+                                        full.insert(c);
+                                    }
                                 }
                             }
                         }
@@ -2738,6 +2791,33 @@ fn color_of_ref(v: Option<&Variant>) -> Option<[u8; 3]> {
     }
 }
 
+fn detach_owner(owners: &mut rustc_hash::FxHashMap<Ref, Vec<Ref>>, dep: Ref, part: Ref) {
+    if let Some(list) = owners.get_mut(&dep) {
+        if let Some(pos) = list.iter().position(|&x| x == part) {
+            list.swap_remove(pos);
+        }
+        if list.is_empty() {
+            owners.remove(&dep);
+        }
+    }
+}
+
+#[inline]
+fn is_r6_limb_name(name: &str) -> bool {
+    matches!(name, "Torso" | "Left Arm" | "Right Arm" | "Left Leg" | "Right Leg")
+}
+
+#[inline]
+fn is_humanoid_affected_part(doc: &Document, inst: &Instance) -> bool {
+    rustudio_core::assets::clothing_role(&inst.name).is_some()
+        || inst.name == "Head"
+        || (inst.class == "MeshPart"
+            && inst
+                .children()
+                .iter()
+                .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "FaceControls")))
+}
+
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     part_draw_with_ctx(doc, inst, None, None)
 }
@@ -2829,6 +2909,7 @@ fn part_draw_with_ctx(
     // Guard the parent sibling scan behind character-part name/FaceControls
     // checks (and reuse `parent_has_humanoid` from `Scene::rebuild` when
     // available) so plain Parts in large 10k-part Folders never go O(N^2).
+    let mut deps = Vec::new();
     let has_clothing_role = rustudio_core::assets::clothing_role(&inst.name).is_some();
     let is_head_name = inst.name == "Head";
     let has_face_controls = class == "MeshPart"
@@ -2836,14 +2917,19 @@ fn part_draw_with_ctx(
             .children()
             .iter()
             .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "FaceControls"));
-    let in_humanoid = if has_clothing_role || is_head_name || has_face_controls {
-        parent_has_humanoid.unwrap_or_else(|| {
-            doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
-                m.children()
-                    .iter()
-                    .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
-            })
-        })
+    let in_humanoid = if (has_clothing_role || is_head_name || has_face_controls)
+        && parent_has_humanoid != Some(false)
+    {
+        let mut found = false;
+        if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
+            for &c in m.children() {
+                if doc.dom.get_by_ref(c).is_some_and(|ch| ch.class == "Humanoid") {
+                    deps.push(c);
+                    found = true;
+                }
+            }
+        }
+        found
     } else {
         false
     };
@@ -2884,7 +2970,6 @@ fn part_draw_with_ctx(
     // CylinderMesh) carry their part's Decals on the stretched shape: Pirate
     // Island's rear sail is a 0.47-stud part whose Brick mesh is scaled to 37 studs.
     let mut legacy_shape = false;
-    let mut deps = Vec::new();
 
     // A SpecialMesh child changes the drawn shape; file meshes become placeholders.
     let (sa_texture, mut decals) = surface_details(doc, inst);
@@ -3008,7 +3093,7 @@ fn part_draw_with_ctx(
     // origin. Studio 0.747: the Boy torso on Torso
     // boxes of 2×2×1, 2.93×2.93×1.46, 4×2×1 and 2×4×1 follows the box each
     // time; a game's 1.46× rig drew the package at 1× with floating hands.
-    if class == "Part" {
+    if class == "Part" && in_humanoid {
         let body_part = match inst.name.as_str() {
             "Torso" => Some(1),
             "Left Arm" => Some(2),
@@ -3058,10 +3143,7 @@ fn part_draw_with_ctx(
         "Right Leg" => Some("rightleg"),
         _ => None,
     };
-    if class == "Part" && mesh_asset.is_none() && builtin.is_some()
-        && doc.dom.get_by_ref(inst.parent()).is_some_and(|model| {
-            model.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-        })
+    if class == "Part" && in_humanoid && mesh_asset.is_none() && builtin.is_some()
         && !inst.children().iter().any(|c| {
             doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "FileMesh" | "BlockMesh" | "CylinderMesh"))
         })
@@ -4616,5 +4698,312 @@ mod tests {
         assert!(lo3 <= -11.0 && hi3 < 400.0, "expected hi3 < 400, got {hi3}");
         assert_eq!(scene.bvh_rebuild_count(), 0);
         let _ = (p_low, p_mid);
+    }
+
+    /// Helper: builds an R6 character model with the 5 limb Parts and Head
+    /// (with default Plastic material so SmoothPlastic override + surfaces
+    /// are also exercised) plus optional Humanoid and CharacterMesh children.
+    fn build_r6_model(doc: &mut Document, parent: Ref, with_humanoid: bool, with_char_meshes: bool) -> (Ref, Option<Ref>, [Ref; 5], Ref) {
+        use rbx_dom_weak::types::{Enum, Vector3};
+        let model = doc.insert(parent, InstanceBuilder::new("Model").with_name("R6Rig"));
+        let hum = with_humanoid.then(|| doc.insert(model, InstanceBuilder::new("Humanoid")));
+        let limb_names = ["Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"];
+        let mut limbs = [Ref::none(); 5];
+        for (i, name) in limb_names.iter().enumerate() {
+            let sz = if i == 0 { Vector3::new(2.0, 2.0, 1.0) } else { Vector3::new(1.0, 2.0, 1.0) };
+            limbs[i] = doc.insert(
+                model,
+                InstanceBuilder::new("Part")
+                    .with_name(*name)
+                    .with_property("Size", sz)
+                    .with_property("Material", Enum::from_u32(256)),
+            );
+        }
+        let head = doc.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("Size", Vector3::new(2.0, 1.0, 1.0))
+                .with_property("Material", Enum::from_u32(256)),
+        );
+        if with_char_meshes {
+            for (bp, id) in [(1u32, 376169183i64), (2, 279174949), (3, 279174886), (4, 376169298), (5, 376169374)] {
+                doc.insert(
+                    model,
+                    InstanceBuilder::new("CharacterMesh")
+                        .with_property("BodyPart", Enum::from_u32(bp))
+                        .with_property("MeshId", id),
+                );
+            }
+        }
+        (model, hum, limbs, head)
+    }
+
+    #[test]
+    fn removing_and_restoring_humanoid_updates_r6_limb_meshes_and_materials() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let has_builtin_meshes = studio_avatar_mesh("meshes/torso.mesh").is_some();
+
+        // 1. Default R6 rig (studio avatar meshes when available + SmoothPlastic/surfaces).
+        let (_model, hum, limbs, head) = build_r6_model(&mut doc, ws, true, false);
+        let hum = hum.unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+
+        for &r in &limbs {
+            let p = scene.get(r).unwrap();
+            assert_eq!(p.draw.material_id, 272);
+            assert_eq!(p.draw.surfaces, 0);
+            assert!(p.deps.contains(&hum));
+            if has_builtin_meshes {
+                assert!(p.mesh_asset.is_some(), "expected R6 avatar mesh while Humanoid present");
+                assert!(p.draw.placeholder);
+            }
+        }
+        assert_eq!(scene.get(head).unwrap().draw.material_id, 272);
+
+        // Removing the Humanoid must restore all limbs to plain parts.
+        assert_eq!(doc.remove(&[hum]), 1);
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs {
+            assert!(c.changed.contains(&r), "limb {r:?} missing from changes.changed on Humanoid remove");
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_none());
+            assert!(!p.draw.placeholder);
+            assert_eq!(p.draw.material_id, 256);
+            assert_ne!(p.draw.surfaces, 0);
+            assert!(!p.deps.contains(&hum));
+        }
+        assert!(c.changed.contains(&head));
+        assert_eq!(scene.get(head).unwrap().draw.material_id, 256);
+        assert!(!scene.owners.contains_key(&hum), "stale Humanoid owners must be cleaned up");
+
+        // Undo restores the Humanoid and must restore R6 limb meshes + SmoothPlastic.
+        assert!(doc.undo().is_some());
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs {
+            assert!(c.changed.contains(&r), "limb {r:?} missing from changes.changed on Humanoid undo");
+            let p = scene.get(r).unwrap();
+            assert_eq!(p.draw.material_id, 272);
+            assert_eq!(p.draw.surfaces, 0);
+            assert!(p.deps.contains(&hum));
+            if has_builtin_meshes {
+                assert!(p.mesh_asset.is_some());
+                assert!(p.draw.placeholder);
+            }
+        }
+        assert!(c.changed.contains(&head));
+
+        // Redo removes the Humanoid again and restores regular parts.
+        assert!(doc.redo().is_some());
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs {
+            assert!(c.changed.contains(&r));
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_none());
+            assert_eq!(p.draw.material_id, 256);
+            assert_ne!(p.draw.surfaces, 0);
+        }
+    }
+
+    #[test]
+    fn removing_and_adding_humanoid_toggles_character_mesh_r6_limbs() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let (model, hum, limbs, _head) = build_r6_model(&mut doc, ws, true, true);
+        let hum = hum.unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+
+        for &r in &limbs {
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_some(), "expected CharacterMesh while Humanoid present");
+            assert!(p.draw.placeholder);
+            assert_eq!(p.draw.material_id, 272);
+        }
+
+        // Destroying Humanoid permanently (Play-style removal, not in limbo either)
+        // must revert CharacterMesh limbs to plain parts.
+        doc.dom.destroy(hum);
+        doc.mark_tree(hum);
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs {
+            assert!(c.changed.contains(&r));
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_none(), "CharacterMesh must not apply without Humanoid");
+            assert!(!p.draw.placeholder);
+            assert_eq!(p.draw.material_id, 256);
+            assert_ne!(p.draw.surfaces, 0);
+        }
+
+        // Inserting a brand-new Humanoid into the Model restores the CharacterMeshes.
+        let hum2 = doc.insert(model, InstanceBuilder::new("Humanoid"));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs {
+            assert!(c.changed.contains(&r));
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_some(), "expected CharacterMesh restored after Humanoid insert");
+            assert!(p.draw.placeholder);
+            assert_eq!(p.draw.material_id, 272);
+            assert!(p.deps.contains(&hum2));
+        }
+    }
+
+    #[test]
+    fn reparenting_humanoid_between_r6_models_updates_both_and_cleans_old_owners() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let (_model_a, hum, limbs_a, _head_a) = build_r6_model(&mut doc, ws, true, true);
+        let (model_b, _, limbs_b, _head_b) = build_r6_model(&mut doc, ws, false, true);
+        let hum = hum.unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+
+        for &r in &limbs_a {
+            assert!(scene.get(r).unwrap().mesh_asset.is_some());
+        }
+        for &r in &limbs_b {
+            assert!(scene.get(r).unwrap().mesh_asset.is_none());
+        }
+
+        // Reparent Humanoid from Model A to Model B in one operation.
+        assert_eq!(doc.reparent(&[hum], model_b), 1);
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs_a {
+            assert!(c.changed.contains(&r), "Model A limb {r:?} must revert on reparent out");
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_none());
+            assert_eq!(p.draw.material_id, 256);
+            assert!(!p.deps.contains(&hum));
+        }
+        for &r in &limbs_b {
+            assert!(c.changed.contains(&r), "Model B limb {r:?} must upgrade on reparent in");
+            let p = scene.get(r).unwrap();
+            assert!(p.mesh_asset.is_some());
+            assert_eq!(p.draw.material_id, 272);
+            assert!(p.deps.contains(&hum));
+        }
+
+        // Subsequent removal of Humanoid from Model B must NOT touch Model A's limbs
+        // (verifying stale `owners` entries were cleaned up).
+        assert_eq!(doc.remove(&[hum]), 1);
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        for &r in &limbs_b {
+            assert!(c.changed.contains(&r));
+            assert!(scene.get(r).unwrap().mesh_asset.is_none());
+        }
+        for &r in &limbs_a {
+            assert!(!c.changed.contains(&r), "stale Model A limb {r:?} was needlessly re-read");
+        }
+    }
+
+    #[test]
+    fn humanoid_runtime_property_writes_do_not_reread_limbs() {
+        use rbx_dom_weak::types::{Enum, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let (_model, hum, limbs, _head) = build_r6_model(&mut doc, ws, true, true);
+        let hum = hum.unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+
+        doc.set_prop_live(hum, rbx_dom_weak::ustr("MoveDirection"), Variant::Vector3(Vector3::new(1.0, 0.0, 0.0)));
+        doc.set_prop_live(hum, rbx_dom_weak::ustr("Health"), Variant::Float32(75.0));
+        doc.set_prop_live(hum, rbx_dom_weak::ustr("Jump"), Variant::Bool(true));
+        doc.set_prop_live(hum, rbx_dom_weak::ustr("WalkSpeed"), Variant::Float32(20.0));
+        doc.set_prop_live(hum, rbx_dom_weak::ustr("FloorMaterial"), Variant::Enum(Enum::from_u32(256)));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(
+            c.changed.is_empty() && c.restyled.is_empty(),
+            "Humanoid prop writes must not re-read limbs: changed={:?} restyled={:?}",
+            c.changed,
+            c.restyled,
+        );
+        for &r in &limbs {
+            assert!(scene.get(r).unwrap().mesh_asset.is_some());
+        }
+    }
+
+    #[test]
+    fn inserting_character_mesh_into_humanoid_model_updates_sibling_limb() {
+        use rbx_dom_weak::types::Enum;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let (model, _hum, limbs, _head) = build_r6_model(&mut doc, ws, true, false);
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+
+        let cm = doc.insert(
+            model,
+            InstanceBuilder::new("CharacterMesh")
+                .with_property("BodyPart", Enum::from_u32(1))
+                .with_property("MeshId", 376169183i64),
+        );
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.changed.contains(&limbs[0]));
+        assert_eq!(
+            scene.get(limbs[0]).unwrap().mesh_asset.as_ref().map(|m| m.id.as_str()),
+            Some("rbxassetid://376169183"),
+        );
+
+        assert_eq!(doc.remove(&[cm]), 1);
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.changed.contains(&limbs[0]));
+        assert_ne!(
+            scene.get(limbs[0]).unwrap().mesh_asset.as_ref().map(|m| m.id.as_str()),
+            Some("rbxassetid://376169183"),
+        );
+    }
+
+    #[test]
+    fn rekey_and_diff_detects_added_and_removed_humanoid() {
+        let mut old_doc = Document::new_place();
+        let ws = old_doc.workspace().unwrap();
+        let (model, _hum, limbs, _head) = build_r6_model(&mut old_doc, ws, false, true);
+        let mut scene = Scene::default();
+        scene.sync(&mut old_doc);
+        scene.take_changes();
+        assert!(scene.get(limbs[0]).unwrap().mesh_asset.is_none());
+
+        // Clone old_doc -> new_doc and add a Humanoid in new_doc.
+        let (mut new_doc, old_to_new) = old_doc.clone_for_play_mapped("play".into());
+        let new_model = old_to_new[&model];
+        let new_torso = old_to_new[&limbs[0]];
+        let new_hum = new_doc.insert(new_model, InstanceBuilder::new("Humanoid"));
+
+        let res = scene.rekey_and_diff(&old_doc, &mut new_doc, &old_to_new).expect("rekey succeeded");
+        assert!(res.changed_any);
+        let c = scene.take_changes();
+        assert!(c.changed.contains(&new_torso), "added Humanoid must mark torso changed in rekey_and_diff");
+        assert!(scene.get(new_torso).unwrap().mesh_asset.is_some());
+
+        // Now clone new_doc -> third_doc and reparent the Humanoid out to Workspace.
+        let (mut third_doc, map2) = new_doc.clone_for_play_mapped("edit".into());
+        let third_ws = third_doc.workspace().unwrap();
+        let third_hum = map2[&new_hum];
+        let third_torso = map2[&new_torso];
+        assert_eq!(third_doc.reparent(&[third_hum], third_ws), 1);
+
+        let res2 = scene.rekey_and_diff(&new_doc, &mut third_doc, &map2).expect("rekey succeeded");
+        assert!(res2.changed_any);
+        let c2 = scene.take_changes();
+        assert!(c2.changed.contains(&third_torso), "reparented-out Humanoid must mark torso changed in rekey_and_diff");
+        assert!(scene.get(third_torso).unwrap().mesh_asset.is_none());
     }
 }
