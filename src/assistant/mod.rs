@@ -6,6 +6,7 @@
 //! session, and executes tool calls against Rustudio's live editor & Luau VM.
 
 pub mod byok;
+pub mod skills;
 pub mod tools;
 pub mod ui;
 
@@ -636,6 +637,8 @@ pub struct Assistant {
     pending_turn_after_tools: Option<(String, usize)>,
     pub(crate) pending_retry: Option<PendingRetry>,
     last_quota_fetch: Option<Instant>,
+    pub skills_cache: Vec<skills::Skill>,
+    pub skills_disabled_cache: std::collections::BTreeSet<String>,
 }
 
 impl Default for Assistant {
@@ -676,7 +679,17 @@ impl Default for Assistant {
             pending_turn_after_tools: None,
             pending_retry: None,
             last_quota_fetch: None,
+            skills_cache: Vec::new(),
+            skills_disabled_cache: std::collections::BTreeSet::new(),
         }
+    }
+}
+
+impl Assistant {
+    /// Refreshes the cached local skills list and disabled set from disk.
+    pub fn refresh_skills_cache(&mut self) {
+        self.skills_cache = skills::list();
+        self.skills_disabled_cache = skills::disabled();
     }
 }
 
