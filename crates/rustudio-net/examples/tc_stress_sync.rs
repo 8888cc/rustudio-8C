@@ -73,7 +73,7 @@ fn join_with_retry(universe: u64, place: u64, account: Option<u64>, initial_wait
         }
         match join_once(universe, place, account) {
             Ok(live) => return Ok(live),
-            Err(e) if e.contains("1099511628033") || e.contains("DisconnectBadhash") => {
+            Err(e) if e.contains("1099511628033") || e.contains("bad hash") => {
                 eprintln!("  join attempt {} refused (0x101), retrying...", attempt + 1);
                 last = e;
             }

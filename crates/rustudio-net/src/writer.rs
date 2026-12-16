@@ -634,7 +634,7 @@ fn new_object(
 ) -> Result<(Vec<u8>, Skipped), String> {
     if !rustudio_core::doc::is_creatable_class(class) {
         return Err(format!(
-            "Class {class} is not creatable and cannot be sent in NewObjectItem"
+            "Class {class} is not creatable and cannot be sent as a replicated instance"
         ));
     }
     let (ci, cls) = schema

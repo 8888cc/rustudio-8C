@@ -714,7 +714,7 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
 ///
 /// Services and `NotCreatable` classes exist only when created by the engine
 /// (such as top-level `DataModel` services or `StarterPlayerScripts`) and
-/// cannot be instantiated via `Instance.new` or Team Create `NewObjectItem`.
+/// cannot be instantiated via `Instance.new` or Team Create replication.
 pub fn is_creatable_class(class: &str) -> bool {
     use rbx_reflection::ClassTag;
     db().classes.get(class).is_some_and(|c| {

@@ -150,7 +150,7 @@ pub struct ControlNotice {
     pub reason: u64,
 }
 
-/// Human-readable name for a Roblox disconnect `StateReason` (application error
+/// Human-readable description for a disconnect reason code (application error
 /// `0x100_0000_0000 | code` or raw low-16-bit code).
 pub fn disconnect_reason_name(reason: u64) -> Option<&'static str> {
     let code = if reason >> 32 == 0x100 {
@@ -161,14 +161,14 @@ pub fn disconnect_reason_name(reason: u64) -> Option<&'static str> {
         return None;
     };
     Some(match code {
-        0x101 => "DisconnectBadhash",
-        0x102 => "DisconnectVersion",
-        0x103 => "DisconnectProtocolMismatch",
-        0x104 => "DisconnectReceivePacketError",
-        0x105 => "DisconnectReceivePacketStreamError",
-        0x106 => "DisconnectSendPacketError",
-        0x109 => "DisconnectErrorProcessingTicket",
-        0x114 => "DisconnectDuplicatePlayer",
+        0x101 => "bad hash",
+        0x102 => "version mismatch",
+        0x103 => "protocol mismatch",
+        0x104 => "receive packet error",
+        0x105 => "receive packet stream error",
+        0x106 => "send packet error",
+        0x109 => "error processing ticket",
+        0x114 => "duplicate player",
         _ => return None,
     })
 }
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn control_notice_decodes_disconnect_state_reason() {
+    fn control_notice_decodes_disconnect_reason() {
         let raw = [0x01, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04];
         let notice = decode_control_notice(&raw).unwrap();
         assert_eq!(notice.kind, 1);
@@ -238,10 +238,10 @@ mod tests {
         assert_eq!(notice.reason, 1099511628036);
         assert_eq!(
             disconnect_reason_name(notice.reason),
-            Some("DisconnectReceivePacketError")
+            Some("receive packet error")
         );
-        assert_eq!(disconnect_reason_name(0x100_0000_0101), Some("DisconnectBadhash"));
-        assert_eq!(disconnect_reason_name(0x100_0000_0114), Some("DisconnectDuplicatePlayer"));
+        assert_eq!(disconnect_reason_name(0x100_0000_0101), Some("bad hash"));
+        assert_eq!(disconnect_reason_name(0x100_0000_0114), Some("duplicate player"));
 
         // QUIC-varint encoded channel + reason notice.
         let mut varint_notice = vec![0x03];
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(parsed.reason, 0x100_0000_0105);
         assert_eq!(
             disconnect_reason_name(parsed.reason),
-            Some("DisconnectReceivePacketStreamError")
+            Some("receive packet stream error")
         );
     }
 }

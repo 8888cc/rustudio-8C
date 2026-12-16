@@ -140,9 +140,9 @@ pub fn plan(
                 moves.push(r);
                 continue;
             }
-            // DataModel services and NotCreatable classes cannot be
-            // instantiated via NewObjectItem; sending them resets the Team
-            // Create session (DisconnectReceivePacketError / 0x104).
+            // DataModel services and NotCreatable classes cannot be created
+            // over live replication; sending them resets the Team Create
+            // session (receive packet error / 0x104).
             if !rustudio_core::doc::is_creatable_class(inst.class.as_str()) {
                 out.unsynced.push((
                     r,
