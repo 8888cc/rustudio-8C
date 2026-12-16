@@ -2952,7 +2952,7 @@ mod parallel_solo_parity_tests {
         // 1. Guest-local Material override on a replicated floor part.
         assert_eq!(
             pair.guest_game
-                .run_luau(Side::Client, "workspace.Baseplate.Material = Enum.Material.Ice"),
+                .run_luau(Side::Client, "workspace.SpawnLocation.Material = Enum.Material.Ice"),
             None
         );
         for _ in 0..15 {
