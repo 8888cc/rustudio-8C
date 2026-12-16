@@ -8958,7 +8958,7 @@ impl Renderer {
         pass.font_texture_update = Some(font_texture_update);
         let encoder = self
             .post_encoder
-            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+            .get_or_insert_with(|| begin_post_encoder(rs));
         pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
         if self.pixel_probe.is_recording() {
             self.pixel_probe.tap_tex(
@@ -9002,7 +9002,7 @@ impl Renderer {
         });
         let encoder = self
             .post_encoder
-            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+            .get_or_insert_with(|| begin_post_encoder(rs));
         pass.draw(
             &rs.device,
             &rs.queue,
@@ -9042,7 +9042,7 @@ impl Renderer {
         let mut encoder = self
             .post_encoder
             .take()
-            .unwrap_or_else(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+            .unwrap_or_else(|| begin_post_encoder(rs));
         if let Some(target) = self.target.as_ref() {
             // (its uniforms are written to the queue here, and land before
             // the submit that carries these commands)
@@ -12329,6 +12329,7 @@ impl Renderer {
         // with the main thread's GUI/FX/post preparation (~1.0–1.5 ms earlier
         // GPU finish at 144 Hz). Mobile/GL/inline keep coalesced `finish`.
         let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
+        crate::gpu_timing::end_scene_encoder(&mut encoder);
         static HOLD_SUBMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let hold = *HOLD_SUBMIT.get_or_init(|| std::env::var("RUSTUDIO_HOLD_SCENE_SUBMIT").ok().as_deref() == Some("1"));
         if !hold && !self.tight && !crate::render_thread::is_inline() && self.caps.backend != wgpu::Backend::Gl {
@@ -12341,6 +12342,14 @@ impl Renderer {
         draw_top::end_frame();
         self.texture_id
     }
+}
+
+fn begin_post_encoder(rs: &egui_wgpu::RenderState) -> wgpu::CommandEncoder {
+    let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("viewport post"),
+    });
+    crate::gpu_timing::begin(&rs.device, &rs.queue, &mut enc);
+    enc
 }
 
 const BUILTIN_MESHES: usize = 5;
