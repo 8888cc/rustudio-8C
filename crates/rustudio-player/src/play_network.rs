@@ -3286,17 +3286,19 @@ mod parallel_solo_parity_tests {
         let mut pair = LocalSoloPair::new(|doc| {
             let ws = doc.workspace().unwrap();
             let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            // Keep the ball above the sensor until the guest is ready. A collision at
+            // spawn gives the character sideways velocity that survives the teleport.
             doc.dom.insert(
                 ws,
                 InstanceBuilder::new("Part")
                     .with_name("KillBall")
-                    .with_property("Anchored", false)
+                    .with_property("Anchored", true)
                     .with_property("CanCollide", true)
                     .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
                     .with_property(
                         "CFrame",
                         rbx_dom_weak::types::CFrame::new(
-                            rbx_dom_weak::types::Vector3::new(0.0, 14.0, 0.0),
+                            rbx_dom_weak::types::Vector3::new(508.0, 54.0, 0.0),
                             rbx_dom_weak::types::CFrame::identity().orientation,
                         ),
                     ),
@@ -3359,17 +3361,7 @@ mod parallel_solo_parity_tests {
             pair.step(&kb);
         }
         // Drop KillBall straight through ClientOnlySensor (at x=488..512, y=40..52) on the Host.
-        assert_eq!(
-            pair.host.run_luau(
-                Side::Server,
-                r#"
-                local ball = workspace.KillBall
-                ball.CFrame = CFrame.new(508, 54, 0)
-                ball.AssemblyLinearVelocity = Vector3.zero
-                "#,
-            ),
-            None
-        );
+        assert_eq!(pair.host.run_luau(Side::Server, "workspace.KillBall.Anchored = false"), None);
         for _ in 0..35 {
             pair.step(&kb);
         }
