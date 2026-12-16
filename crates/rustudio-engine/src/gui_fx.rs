@@ -1389,6 +1389,11 @@ impl Walk<'_, '_> {
                     .get(&m.texture_id)
                     .is_some_and(|id| self.gui.images_cpu.contains_key(id))
                 && !self.gui.canvas_group_cpu.contains_key(&m.texture_id)
+                && !self
+                    .gui
+                    .shadow_lut
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.id() == m.texture_id)
         });
         if has_gpu_only_tex {
             if let Some(old) = self.gui.canvas_groups.remove(&r) {
