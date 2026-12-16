@@ -178,6 +178,132 @@ fn rounded_n_radii(rect: Rect, radii: [f32; 4], n: usize) -> Vec<Pos2> {
     pts
 }
 
+const SHADOW_LUT_SIZE: usize = 256;
+const SHADOW_CORNER_SEGS: usize = 12;
+
+/// Rational approximation of `erf(x)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
+pub(super) fn erff(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+/// Standard normal CDF `Phi(z) = 0.5 * (1 + erf(z / sqrt(2)))`.
+fn gaussian_cdf(z: f32) -> f32 {
+    0.5 * (1.0 + erff(z * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// Builds the 256×1 premultiplied RGBA8 1D Gaussian CDF lookup image over
+/// `[-3σ, +3σ]`, normalized so texel `0` is `0` and texel `255` is `255`.
+pub(super) fn build_shadow_lut_image() -> egui::ColorImage {
+    let phi_min = gaussian_cdf(-3.0);
+    let phi_max = gaussian_cdf(3.0);
+    let inv_span = 1.0 / (phi_max - phi_min);
+    let mut pixels = Vec::with_capacity(SHADOW_LUT_SIZE);
+    for i in 0..SHADOW_LUT_SIZE {
+        let u = i as f32 / (SHADOW_LUT_SIZE - 1) as f32;
+        let p = ((gaussian_cdf(6.0 * (u - 0.5)) - phi_min) * inv_span).clamp(0.0, 1.0);
+        let v = (p * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixels.push(Color32::from_rgba_premultiplied(v, v, v, v));
+    }
+    egui::ColorImage::new([SHADOW_LUT_SIZE, 1], pixels)
+}
+
+/// Maps logical shadow fade `u ∈ [0, 1]` to exact texel-center UV in the 256×1 LUT.
+pub(super) fn shadow_lut_uv(u: f32) -> Pos2 {
+    let u = u.clamp(0.0, 1.0);
+    Pos2::new(
+        (0.5 + u * (SHADOW_LUT_SIZE - 1) as f32) / SHADOW_LUT_SIZE as f32,
+        0.5,
+    )
+}
+
+/// Finite-box 2D Gaussian peak attenuation when `BlurRadius` is large relative
+/// to the caster dimensions (`σ = 0.5 * blur`). Returns `1.0` for small blurs
+/// and smoothly decays toward `0` as `blur` grows past the frame size.
+pub(super) fn shadow_attenuation(w: f32, h: f32, blur: f32) -> f32 {
+    if blur <= 0.0 || !blur.is_finite() {
+        return 1.0;
+    }
+    let s2 = 0.5 * blur * std::f32::consts::SQRT_2;
+    let (lo, hi) = (w.min(h), w.max(h));
+    (erff(lo / (2.0 * s2)) * erff(hi / s2)).clamp(0.0, 1.0)
+}
+
+/// Appends the tessellated blur band connecting `inner_pts` (`uv_inner`) to
+/// `outer_pts` (`uv_outer`), skipping degenerate zero-area triangles when the
+/// inner outline collapses onto a center point or medial segment.
+fn append_shadow_band(
+    mesh: &mut Mesh,
+    inner_pts: &[Pos2],
+    outer_pts: &[Pos2],
+    uv_inner: Pos2,
+    uv_outer: Pos2,
+    col: Color32,
+) {
+    let n = inner_pts.len().min(outer_pts.len());
+    if n < 3 {
+        return;
+    }
+    let v_in = mesh.vertices.len() as u32;
+    for &p in &inner_pts[..n] {
+        mesh.vertices.push(Vertex { pos: p, uv: uv_inner, color: col });
+    }
+    let v_out = mesh.vertices.len() as u32;
+    for &p in &outer_pts[..n] {
+        mesh.vertices.push(Vertex { pos: p, uv: uv_outer, color: col });
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let iu = i as u32;
+        let ju = j as u32;
+        if (outer_pts[j] - outer_pts[i]).length_sq() > 1e-10 {
+            mesh.indices.extend_from_slice(&[v_in + iu, v_out + iu, v_out + ju]);
+        }
+        if (inner_pts[j] - inner_pts[i]).length_sq() > 1e-10 {
+            mesh.indices.extend_from_slice(&[v_in + iu, v_out + ju, v_in + ju]);
+        }
+    }
+}
+
+/// Appends a convex fan fill of `pts` around `center` at uniform `uv` and `col`.
+fn append_uniform_fan(mesh: &mut Mesh, center: Pos2, pts: &[Pos2], uv: Pos2, col: Color32) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let vc = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: center, uv, color: col });
+    let v0 = vc + 1;
+    for &p in pts {
+        mesh.vertices.push(Vertex { pos: p, uv, color: col });
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if (pts[j] - pts[i]).length_sq() > 1e-10 {
+            mesh.indices.extend_from_slice(&[vc, v0 + i as u32, v0 + j as u32]);
+        }
+    }
+}
+
+/// Builds a solid axis-aligned quad covering `rect` with explicit `tex`, `uv`, and `col`.
+fn uniform_rect_mesh(rect: Rect, tex: egui::TextureId, uv: Pos2, col: Color32) -> Mesh {
+    let mut m = Mesh::with_texture(tex);
+    m.vertices.extend_from_slice(&[
+        Vertex { pos: rect.left_top(), uv, color: col },
+        Vertex { pos: rect.right_top(), uv, color: col },
+        Vertex { pos: rect.right_bottom(), uv, color: col },
+        Vertex { pos: rect.left_bottom(), uv, color: col },
+    ]);
+    m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    m
+}
+
 /// CSS/Roblox cubic corner smoothing when growing/shrinking a shadow corner by `spread`.
 fn shadow_corner_radius(r: f32, spread: f32) -> f32 {
     if spread >= 0.0 {
@@ -469,10 +595,28 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Lazily creates and returns the shared 256×1 Gaussian CDF LUT texture for `UIShadow`.
+    fn shadow_lut_tex(&mut self) -> egui::TextureId {
+        if let Some((handle, _)) = &self.gui.shadow_lut {
+            return handle.id();
+        }
+        let img = build_shadow_lut_image();
+        let cpu_img = Arc::new(img.clone());
+        let handle = self.ctx.load_texture(
+            "ui-shadow-gaussian-lut",
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.gui.shadow_lut = Some((handle, cpu_img));
+        id
+    }
+
     /// Outer drop shadows (`UIShadow`, Enabled, Mode Shape, Inset false), drawn
-    /// behind the host's background in ZIndex order. Supports per-corner radii,
-    /// `Offset`, `Spread`, `BlurRadius` (clamped 0..=1000), `ShowBehindParent`
-    /// knockout (with Offset), and child `UIGradient`.
+    /// behind the host's background in ZIndex order. Uses two concentric
+    /// rounded-rectangle outlines at `±1.5 * BlurRadius` (`±3σ`, `σ = 0.5 * BlurRadius`)
+    /// sampling a 1D Gaussian CDF lookup texture, with per-corner radii, `Offset`,
+    /// `Spread`, `ShowBehindParent` knockout, and child `UIGradient`.
     pub(super) fn shadow(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down) {
         let d = self.input.doc;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -489,10 +633,10 @@ impl Walk<'_, '_> {
         }
         shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
         let short = rect.width().min(rect.height());
-        let parent_hole = rounded_n_radii(rect, corner, 6);
+        let mut parent_hole: Option<Vec<Pos2>> = None;
         for sh in shadows {
-            let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
-            if a <= 0.0 {
+            let a_prop = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
+            if a_prop <= 0.0 {
                 continue;
             }
             let c = color(d, sh, "Color", [0.0, 0.0, 0.0]);
@@ -507,83 +651,74 @@ impl Walk<'_, '_> {
             if base.width() <= 0.0 || base.height() <= 0.0 {
                 continue;
             }
+            let outset = 1.5 * blur;
+            let outer_rect = base.expand(outset);
+            if me.aff.is_id() && !outer_rect.intersects(me.clip) {
+                continue;
+            }
+            let a_eff = a_prop * shadow_attenuation(base.width(), base.height(), blur);
+            if a_eff <= 0.0 {
+                continue;
+            }
             let show_behind = boolp(d, sh, "ShowBehindParent", true);
             let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, base));
             let spread_min = spread.x.min(spread.y);
             let base_radii = corner.map(|r| shadow_corner_radius(r, spread_min));
-            let half = blur * 0.5;
-            let fade = |e: f32| -> f32 {
-                if half <= 0.0 {
-                    return if e <= 0.0 { 1.0 } else { 0.0 };
+            let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a_eff) };
+
+            let mut mesh = if blur <= 0.0 {
+                let pts = rounded_n_radii(base, base_radii, SHADOW_CORNER_SEGS);
+                let mut m = Mesh::default();
+                append_uniform_fan(&mut m, base.center(), &pts, egui::epaint::WHITE_UV, base_col);
+                m
+            } else {
+                let lut_tex = self.shadow_lut_tex();
+                let mut m = Mesh::with_texture(lut_tex);
+                let min_half = 0.5 * base.width().min(base.height());
+                let inset_actual = outset.min(min_half);
+                let outer_radii = base_radii.map(|rad| (rad + outset).max(0.0));
+                let inner_rect = collapse_inverted(base.shrink(inset_actual));
+                let inner_radii = base_radii.map(|rad| (rad - inset_actual).max(0.0));
+                let outer_pts = rounded_n_radii(outer_rect, outer_radii, SHADOW_CORNER_SEGS);
+                let inner_pts = rounded_n_radii(inner_rect, inner_radii, SHADOW_CORNER_SEGS);
+                let u_inner = (0.5 + inset_actual / (3.0 * blur)).clamp(0.0, 1.0);
+                let uv_inner = shadow_lut_uv(u_inner);
+                let uv_outer = shadow_lut_uv(0.0);
+                if inner_rect.width() > 1e-4 && inner_rect.height() > 1e-4 {
+                    append_uniform_fan(&mut m, inner_rect.center(), &inner_pts, uv_inner, base_col);
                 }
-                let t = ((e + half) / (2.0 * half)).clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
+                append_shadow_band(&mut m, &inner_pts, &outer_pts, uv_inner, uv_outer, base_col);
+                m
             };
-            let start = -half;
-            let end = half;
-            let ring = |e: f32| {
-                let r = base.expand(e);
-                let rr = base_radii.map(|rad| (rad + e).max(0.0));
-                rounded_n_radii(r, rr, 6)
-            };
-            let paint_ring = |_p: Pos2, e: f32| -> Color32 {
-                let fa = fade(e);
-                if grad.is_some() {
-                    let av = (fa * 255.0).round().clamp(0.0, 255.0) as u8;
-                    Color32::from_rgba_premultiplied(av, av, av, av)
-                } else {
-                    rgba(ct, a * fa)
-                }
-            };
-            let mut mesh = Mesh::default();
-            let inner_rect = base.expand(start);
-            if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-                mesh.append(fill_mesh(&ring(start), &|p| paint_ring(p, start)));
-            }
-            if end > start {
-                let steps = 8;
-                let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
-                    .map(|k| {
-                        let e = start + (end - start) * k as f32 / steps as f32;
-                        (ring(e), e)
-                    })
-                    .collect();
-                let n = polys[0].0.len() as u32;
-                let v0 = mesh.vertices.len() as u32;
-                for (pts, e) in &polys {
-                    for p in pts {
-                        mesh.vertices.push(Vertex { pos: *p, uv: egui::epaint::WHITE_UV, color: paint_ring(*p, *e) });
-                    }
-                }
-                for k in 0..steps as u32 {
-                    let (ia, ib) = (v0 + k * n, v0 + (k + 1) * n);
-                    for i in 0..n {
-                        let j = (i + 1) % n;
-                        mesh.indices.extend_from_slice(&[ia + i, ib + i, ib + j, ia + i, ib + j, ia + j]);
-                    }
-                }
-            }
+
             if !show_behind {
-                mesh = subtract_convex_from_mesh(mesh, &parent_hole);
+                let hole = parent_hole.get_or_insert_with(|| rounded_n_radii(rect, corner, SHADOW_CORNER_SEGS));
+                mesh = subtract_convex_from_mesh(mesh, hole);
             }
             if let Some(gr) = &grad {
                 let col_fn = |p: Pos2| {
                     let (gc, gt) = gr.at(p);
-                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
+                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a_eff * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
             }
-            if !mesh.vertices.is_empty() {
+            if !mesh.indices.is_empty() {
                 self.push_item(Shape::Mesh(mesh.into()), me);
             }
         }
     }
 
     /// Inner shadows (`UIShadow`, Enabled, Mode Shape, Inset true), drawn inside
-    /// the host's rounded rectangle over its background/content.
+    /// the host's rounded rectangle over its background/content. Mirrors the outer
+    /// `±1.5 * BlurRadius` Gaussian CDF band (`u_inset = 1 - u_outer`) and clips to
+    /// the host rounded rectangle so large blurs stay circular at the center with
+    /// no diagonal creases.
     pub(super) fn shadow_inset(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down) {
         let d = self.input.doc;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        if me.aff.is_id() && !rect.intersects(me.clip) {
             return;
         }
         let mut shadows: Vec<Ref> = children(d, host)
@@ -598,8 +733,8 @@ impl Walk<'_, '_> {
         shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
         let short = rect.width().min(rect.height());
         for sh in shadows {
-            let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
-            if a <= 0.0 {
+            let a_prop = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
+            if a_prop <= 0.0 {
                 continue;
             }
             let c = color(d, sh, "Color", [0.0, 0.0, 0.0]);
@@ -614,71 +749,58 @@ impl Walk<'_, '_> {
             let hole_rect = rect.translate(offset).shrink2(spread);
             let spread_max = spread.x.max(spread.y);
             let hole_radii = corner.map(|r| shadow_corner_radius(r, -spread_max));
-            let half = blur * 0.5;
-            let solid_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a) };
-            let mut mesh = Mesh::default();
-            if hole_rect.width() <= 0.0 || hole_rect.height() <= 0.0 {
-                mesh.append(fill_rounded_aa_mesh_radii(rect, corner, 0.0, None, egui::TextureId::default(), &|_| solid_col, false));
+            let collapsed_hole = hole_rect.width() <= 0.0 || hole_rect.height() <= 0.0;
+            let a_eff = if collapsed_hole {
+                a_prop
             } else {
-                // Full shadow outside `hole_rect.expand(half)`, clipped to `rect`.
-                let outer_hole_r = hole_rect.expand(half);
-                let outer_hole_rad = hole_radii.map(|rad| (rad + half).max(0.0));
-                let outer_hole_pts = rounded_n_radii(outer_hole_r, outer_hole_rad, 6);
-                let base_quad = fill_mesh(
-                    &[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()],
-                    &|_| solid_col,
-                );
-                mesh.append(subtract_convex_from_mesh(base_quad, &outer_hole_pts));
-                // Smooth transition rings from `e = +half` (full shadow) inward to `e = -half` (0).
-                if half > 0.0 {
-                    let steps = 8;
-                    let fade_in = |e: f32| -> f32 {
-                        let t = ((e + half) / (2.0 * half)).clamp(0.0, 1.0);
-                        t * t * (3.0 - 2.0 * t)
-                    };
-                    let ring = |e: f32| {
-                        let r = collapse_inverted(hole_rect.expand(e));
-                        let rr = hole_radii.map(|rad| (rad + e).max(0.0));
-                        rounded_n_radii(r, rr, 6)
-                    };
-                    let polys: Vec<(Vec<Pos2>, Color32)> = (0..=steps)
-                        .map(|k| {
-                            let e = -half + (2.0 * half) * k as f32 / steps as f32;
-                            let fa = fade_in(e);
-                            let col = if grad.is_some() {
-                                let av = (fa * 255.0).round().clamp(0.0, 255.0) as u8;
-                                Color32::from_rgba_premultiplied(av, av, av, av)
-                            } else {
-                                rgba(ct, a * fa)
-                            };
-                            (ring(e), col)
-                        })
-                        .collect();
-                    let n = polys[0].0.len() as u32;
-                    let v0 = mesh.vertices.len() as u32;
-                    for (pts, col) in &polys {
-                        for p in pts {
-                            mesh.vertices.push(Vertex { pos: *p, uv: egui::epaint::WHITE_UV, color: *col });
-                        }
-                    }
-                    for k in 0..steps as u32 {
-                        let (ia, ib) = (v0 + k * n, v0 + (k + 1) * n);
-                        for i in 0..n {
-                            let j = (i + 1) % n;
-                            mesh.indices.extend_from_slice(&[ia + i, ib + i, ib + j, ia + i, ib + j, ia + j]);
-                        }
-                    }
-                }
-                mesh = clip_mesh_rounded(mesh, rect, corner);
+                a_prop * shadow_attenuation(hole_rect.width(), hole_rect.height(), blur)
+            };
+            if a_eff <= 0.0 {
+                continue;
             }
+            let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a_eff) };
+
+            let mut mesh = if collapsed_hole {
+                fill_rounded_aa_mesh_radii(rect, corner, 0.0, None, egui::TextureId::default(), &|_| base_col, false)
+            } else if blur <= 0.0 {
+                let hole_pts = rounded_n_radii(hole_rect, hole_radii, SHADOW_CORNER_SEGS);
+                let base_quad = uniform_rect_mesh(rect, egui::TextureId::default(), egui::epaint::WHITE_UV, base_col);
+                let m = subtract_convex_from_mesh(base_quad, &hole_pts);
+                clip_mesh_rounded(m, rect, corner)
+            } else {
+                let lut_tex = self.shadow_lut_tex();
+                let mut m = Mesh::with_texture(lut_tex);
+                let outset = 1.5 * blur;
+                let min_half = 0.5 * hole_rect.width().min(hole_rect.height());
+                let inset_actual = outset.min(min_half);
+                let outer_rect = hole_rect.expand(outset);
+                let outer_radii = hole_radii.map(|rad| (rad + outset).max(0.0));
+                let inner_rect = collapse_inverted(hole_rect.shrink(inset_actual));
+                let inner_radii = hole_radii.map(|rad| (rad - inset_actual).max(0.0));
+                let outer_pts = rounded_n_radii(outer_rect, outer_radii, SHADOW_CORNER_SEGS);
+                let inner_pts = rounded_n_radii(inner_rect, inner_radii, SHADOW_CORNER_SEGS);
+                let u_inner = (0.5 - inset_actual / (3.0 * blur)).clamp(0.0, 1.0);
+                let uv_inner = shadow_lut_uv(u_inner);
+                let uv_outer = shadow_lut_uv(1.0);
+
+                // Solid shadow outside `outer_pts` (visible when `Offset`/`Spread` shifts `hole_rect`).
+                let base_quad = uniform_rect_mesh(rect, lut_tex, uv_outer, base_col);
+                let ext = subtract_convex_from_mesh(base_quad, &outer_pts);
+                if !ext.indices.is_empty() {
+                    m.append(ext);
+                }
+                append_shadow_band(&mut m, &inner_pts, &outer_pts, uv_inner, uv_outer, base_col);
+                clip_mesh_rounded(m, rect, corner)
+            };
+
             if let Some(gr) = &grad {
                 let col_fn = |p: Pos2| {
                     let (gc, gt) = gr.at(p);
-                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
+                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a_eff * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
             }
-            if !mesh.vertices.is_empty() {
+            if !mesh.indices.is_empty() {
                 self.push_item(Shape::Mesh(mesh.into()), me);
             }
         }
@@ -1279,6 +1401,8 @@ impl Walk<'_, '_> {
                 } else {
                     None
                 }
+            } else if let Some((_, img)) = self.gui.shadow_lut.as_ref().filter(|(h, _)| h.id() == m.texture_id) {
+                Some(img.as_ref())
             } else {
                 self.gui
                     .tex_to_id
@@ -1287,6 +1411,7 @@ impl Walk<'_, '_> {
                     .or_else(|| self.gui.canvas_group_cpu.get(&m.texture_id))
                     .map(|arc| arc.as_ref())
             };
+
             rasterize_mesh_premul(m, rect.min, sx, sy, bw, bh, img_ref, &mut pixels);
         }
 
@@ -1618,5 +1743,33 @@ mod blur_tests {
             let frame = d.insert(parent, InstanceBuilder::new("Frame"));
             assert_eq!(blur_supported(&d, frame), class == "Frame");
         }
+    }
+
+    #[test]
+    fn shadow_gaussian_lut_and_attenuation() {
+        assert!((erff(0.0)).abs() < 1e-6);
+        assert!((erff(std::f32::consts::FRAC_1_SQRT_2) - 0.682_689_5).abs() < 1e-5);
+        assert!((erff(-1.0) + erff(1.0)).abs() < 1e-6);
+
+        let img = build_shadow_lut_image();
+        assert_eq!(img.size, [SHADOW_LUT_SIZE, 1]);
+        assert_eq!(img.pixels[0].a(), 0);
+        assert_eq!(img.pixels[SHADOW_LUT_SIZE - 1].a(), 255);
+        // Symmetric around midpoint u = 0.5 -> ~127/128.
+        let mid = (img.pixels[127].a() as f32 + img.pixels[128].a() as f32) * 0.5;
+        assert!((mid - 127.5).abs() <= 1.0, "midpoint={mid}");
+        for i in 1..SHADOW_LUT_SIZE {
+            assert!(img.pixels[i].a() >= img.pixels[i - 1].a(), "monotone at {i}");
+            assert_eq!(img.pixels[i].r(), img.pixels[i].a(), "premultiplied white at {i}");
+        }
+
+        // Small blur: unattenuated (1.0).
+        assert!((shadow_attenuation(100.0, 100.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!((shadow_attenuation(100.0, 100.0, 10.0) - 1.0).abs() < 1e-4);
+        // 100x100 with BlurRadius=100 (sigma=50): erf(1/sqrt2) * erf(sqrt2) ≈ 0.6516.
+        let k = shadow_attenuation(100.0, 100.0, 100.0);
+        assert!((k - 0.6516).abs() < 0.002, "k={k}");
+        // Huge blur on tiny box decays toward 0.
+        assert!(shadow_attenuation(10.0, 10.0, 200.0) < 0.05);
     }
 }

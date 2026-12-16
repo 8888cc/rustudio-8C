@@ -997,6 +997,10 @@ pub struct Gui {
     canvas_groups: HashMap<Ref, TextureHandle>,
     /// CPU pixel mirrors of composited `CanvasGroup` textures (for nested CPU `CanvasGroup`s).
     canvas_group_cpu: HashMap<egui::TextureId, Arc<egui::ColorImage>>,
+    /// Cached 256×1 premultiplied 1D Gaussian CDF lookup texture for `UIShadow`
+    /// (plus CPU pixel mirror for CPU `CanvasGroup` rasterization).
+    shadow_lut: Option<(TextureHandle, Arc<egui::ColorImage>)>,
+
     /// Persistent GPU offscreen render targets for ScreenGui `CanvasGroup` instances.
     gpu_canvas_groups: HashMap<Ref, canvas_gpu::GpuCanvasTarget>,
     /// Reverse lookup `TextureId -> CanvasGroup Ref` for bottom-up GPU pass scheduling.
