@@ -2618,6 +2618,7 @@ mod tests {
                 bar_scale: Some(1.25),
                 panel_pos: Some([120.0, 200.0]),
                 panel_scale: Some(1.15),
+                launcher_pos: Some([24.0, 24.0]),
             };
             save_virtual_keyboard_to_path(&path, &cfg);
             let loaded = load_virtual_keyboard_from_path(&path);
