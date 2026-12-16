@@ -5045,7 +5045,7 @@ impl Game {
                     drop_at(&mut ops, at);
                 }
                 if let Some(server) = server {
-                    let immediate_len = ops.len();
+                    let had_backlog = map.backlog() > 0;
                     if streaming {
                         let _sc = rustudio_core::bench::scope("rep_stream_update");
                         replicate::update_streaming_batched(server, rt, map, player, physics, &mut ops, requests, streaming_batch_id);
@@ -5054,10 +5054,9 @@ impl Game {
                         replicate::apply_budgeted(server, rt, map, ops);
                     } else if streaming
                         && rt.world_mut().is_some_and(|w| w.realtime)
-                        && (map.backlog() > 0 || ops.len().saturating_sub(immediate_len) > 64)
+                        && (had_backlog || map.stream_backlog() > 64)
                     {
-                        let deferred = ops.split_off(immediate_len);
-                        replicate::apply_immediate_with_deferred(server, rt, map, ops, deferred);
+                        replicate::apply_immediate_with_deferred(server, rt, map, ops, Vec::new());
                     } else {
                         replicate::apply(server, rt, map, ops);
                     }
@@ -5115,7 +5114,7 @@ impl Game {
                     drop_at(&mut c_ops, at);
                 }
                 if let Some(server) = server {
-                    let immediate_len = c_ops.len();
+                    let had_backlog = map.backlog() > 0;
                     if streaming {
                         let _sc = rustudio_core::bench::scope("rep_stream_update");
                         replicate::update_streaming_batched(server, rt, map, player, physics, &mut c_ops, c_reqs, streaming_batch_id);
@@ -5124,10 +5123,9 @@ impl Game {
                         replicate::apply_budgeted(server, rt, map, c_ops);
                     } else if streaming
                         && rt.world_mut().is_some_and(|w| w.realtime)
-                        && (map.backlog() > 0 || c_ops.len().saturating_sub(immediate_len) > 64)
+                        && (had_backlog || map.stream_backlog() > 64)
                     {
-                        let deferred = c_ops.split_off(immediate_len);
-                        replicate::apply_immediate_with_deferred(server, rt, map, c_ops, deferred);
+                        replicate::apply_immediate_with_deferred(server, rt, map, c_ops, Vec::new());
                     } else {
                         replicate::apply(server, rt, map, c_ops);
                     }

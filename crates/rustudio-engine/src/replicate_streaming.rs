@@ -172,6 +172,10 @@ pub struct Streaming {
     extra_foci: FxHashMap<Ref, Option<CellKey>>,
     removed_foci: Vec<CellKey>,
     evaluated_cell: Option<CellKey>,
+    min_evaluated_cell: Option<CellKey>,
+    last_full_select: f64,
+    #[cfg(test)]
+    full_select_count: usize,
     character: Ref,
     next_step: f64,
     memory_check_at: f64,
@@ -1076,6 +1080,10 @@ impl Streaming {
             extra_foci: FxHashMap::default(),
             removed_foci: Vec::new(),
             evaluated_cell: None,
+            min_evaluated_cell: None,
+            last_full_select: f64::NEG_INFINITY,
+            #[cfg(test)]
+            full_select_count: 0,
             character: Ref::none(),
             next_step: 0.0,
             memory_check_at: 0.0,
@@ -1314,6 +1322,106 @@ impl Streaming {
         Some((min, end.map(|c| c.saturating_add(self.min_rings - 1))))
     }
 
+    fn pause_area_missing(
+        &self,
+        idx: &StreamingIndex,
+        d: &Document,
+        mapped: &rustudio_core::RefMap,
+        lo: CellKey,
+        hi: CellKey,
+    ) -> bool {
+        let inside = |key: CellKey| (0..3).all(|i| lo[i] <= key[i] && key[i] <= hi[i]);
+        let missing = |r: &Ref| {
+            !mapped.contains_key(r) && crate::replicate::replicated_for(d, *r, Some(self.player))
+        };
+        let missing_parts = if cell_count(lo, hi) > idx.cells.len() as i64 {
+            idx.cells.iter().any(|(&key, parts)| inside(key) && parts.iter().any(missing))
+        } else {
+            cells(lo, hi).any(|key| idx.cells.get(&key).is_some_and(|parts| parts.iter().any(missing)))
+        };
+        missing_parts
+            || idx.large.iter().any(|r| {
+                let (a, b) = idx.parts[r].cells();
+                (0..3).all(|i| a[i] <= hi[i] && lo[i] <= b[i]) && missing(r)
+            })
+            || idx.terrain.as_ref().is_some_and(|terrain| {
+                let a = lo.map(|c| c.div_euclid(2));
+                let b = hi.map(|c| c.div_euclid(2));
+                let pending = |key| self.terrain_stand_in.is_some() || !self.terrain_loaded.contains(&key);
+                if cell_count(a, b) > terrain.chunk_count() as i64 {
+                    terrain.chunk_keys().any(|k| (0..3).all(|i| a[i] <= k[i] && k[i] <= b[i]) && pending(k))
+                } else {
+                    cells(a, b).any(|k| terrain.contains_chunk(k) && pending(k))
+                }
+            })
+    }
+
+    pub fn pause_area(&self) -> Option<(CellKey, CellKey)> {
+        self.pause_area
+    }
+
+    /// Collects unmapped server refs (and their unmapped Workspace ancestor
+    /// chain) currently required to clear `GameplayPaused` in `pause_area`.
+    pub fn collect_pause_missing(&self, d: &Document, mapped: &rustudio_core::RefMap) -> FxHashSet<Ref> {
+        let mut out = FxHashSet::default();
+        let Some((lo, hi)) = self.pause_area else {
+            return out;
+        };
+        let idx = self.index.lock().unwrap();
+        let inside = |key: CellKey| (0..3).all(|i| lo[i] <= key[i] && key[i] <= hi[i]);
+        let mut push_with_ancestors = |r: Ref| {
+            if mapped.contains_key(&r) || !crate::replicate::replicated_for(d, r, Some(self.player)) {
+                return;
+            }
+            let mut cur = r;
+            while cur.is_some() && !mapped.contains_key(&cur) && out.insert(cur) {
+                cur = d.dom.get_by_ref(cur).map_or(Ref::none(), |i| i.parent());
+                if cur == self.workspace {
+                    break;
+                }
+            }
+        };
+        if cell_count(lo, hi) > idx.cells.len() as i64 {
+            for (&key, parts) in &idx.cells {
+                if inside(key) {
+                    for &r in parts {
+                        push_with_ancestors(r);
+                    }
+                }
+            }
+        } else {
+            for key in cells(lo, hi) {
+                if let Some(parts) = idx.cells.get(&key) {
+                    for &r in parts {
+                        push_with_ancestors(r);
+                    }
+                }
+            }
+        }
+        for &r in &idx.large {
+            let (a, b) = idx.parts[&r].cells();
+            if (0..3).all(|i| a[i] <= hi[i] && lo[i] <= b[i]) {
+                push_with_ancestors(r);
+            }
+        }
+        out
+    }
+
+    /// Re-evaluates `paused` against the already-computed `pause_area` after
+    /// streaming arrivals have landed in `mapped`, so `GameplayPaused` clears
+    /// on the same tick that required `StreamingMinRadius` parts arrive.
+    pub fn refresh_pause_after_delivery(&mut self, d: &Document, mapped: &rustudio_core::RefMap) {
+        if !self.paused || !self.initial_stream_delivered() {
+            return;
+        }
+        let Some((lo, hi)) = self.pause_area else {
+            self.paused = false;
+            return;
+        };
+        let idx = self.index.lock().unwrap();
+        self.paused = self.pause_area_missing(&idx, d, mapped, lo, hi);
+    }
+
     /// Selection only queues arrivals. Until the corresponding client
     /// mappings exist, a delayed or partially drained region isn't ready.
     /// Check when entering a region and while waiting, not on idle frames.
@@ -1338,28 +1446,7 @@ impl Streaming {
             self.paused = false;
             return;
         };
-        let inside = |key: CellKey| (0..3).all(|i| lo[i] <= key[i] && key[i] <= hi[i]);
-        let missing = |r: &Ref| {
-            !mapped.contains_key(r) && crate::replicate::replicated_for(d, *r, Some(self.player))
-        };
-        let missing_parts = if cell_count(lo, hi) > idx.cells.len() as i64 {
-            idx.cells.iter().any(|(&key, parts)| inside(key) && parts.iter().any(missing))
-        } else {
-            cells(lo, hi).any(|key| idx.cells.get(&key).is_some_and(|parts| parts.iter().any(missing)))
-        };
-        self.paused = missing_parts || idx.large.iter().any(|r| {
-            let (a, b) = idx.parts[r].cells();
-            (0..3).all(|i| a[i] <= hi[i] && lo[i] <= b[i]) && missing(r)
-        }) || idx.terrain.as_ref().is_some_and(|terrain| {
-            let a = lo.map(|c| c.div_euclid(2));
-            let b = hi.map(|c| c.div_euclid(2));
-            let pending = |key| self.terrain_stand_in.is_some() || !self.terrain_loaded.contains(&key);
-            if cell_count(a, b) > terrain.chunk_count() as i64 {
-                terrain.chunk_keys().any(|k| (0..3).all(|i| a[i] <= k[i] && k[i] <= b[i]) && pending(k))
-            } else {
-                cells(a, b).any(|k| terrain.contains_chunk(k) && pending(k))
-            }
-        });
+        self.paused = self.pause_area_missing(idx, d, mapped, lo, hi);
     }
 
     #[cfg(test)]
@@ -1872,9 +1959,19 @@ impl Streaming {
             || new_phase
             || terrain_changed
             || request_changed;
-        if !invalidated && !(moved && jumped) {
-            if time < self.next_step {
-                return incremental;
+        let full_due = time >= self.next_step;
+        let full_jump = moved && jumped && time >= self.last_full_select + INTERVAL;
+        if !invalidated && !full_jump {
+            if !full_due {
+                // High-speed movement (>64 studs/frame): throttle full O(Workspace)
+                // target-radius sweeps to `INTERVAL` while still queueing any
+                // unmapped `StreamingMinRadius` parts immediately on cell crossing.
+                let min_added = if moved && self.min_evaluated_cell != region {
+                    self.select_min_radius_fast(&idx, d, region, mapped)
+                } else {
+                    false
+                };
+                return incremental || min_added;
             }
             if !moved && !self.focus_dirty {
                 if self.outside_until.is_empty() && self.terrain_outside_until.is_empty() {
@@ -1893,7 +1990,9 @@ impl Streaming {
         }
         let _scope = rustudio_core::bench::scope("rep_stream_interest");
         self.next_step = time + INTERVAL;
+        self.last_full_select = time;
         self.evaluated_cell = region;
+        self.min_evaluated_cell = region;
         self.focus_dirty = false;
         let min = radius(d, self.workspace, "StreamingMinRadius", 64.0);
         let target = if target_started && !self.low_memory {
@@ -1960,6 +2059,10 @@ impl Streaming {
             || next.len() != self.selected.len();
         self.selection_scratch = std::mem::replace(&mut self.selected, next);
         if dirty {
+            #[cfg(test)]
+            {
+                self.full_select_count += 1;
+            }
             self.select(&idx, previous);
         }
         let terrain = idx.terrain.clone();
@@ -2100,16 +2203,115 @@ impl Streaming {
         })
     }
 
+    /// Fast O(min-radius cells) arrival pass used when crossing streaming cells
+    /// faster than `INTERVAL` so `StreamingMinRadius` parts reach the client
+    /// immediately without running a full O(Workspace) `select()` every tick.
+    fn select_min_radius_fast(
+        &mut self,
+        idx: &StreamingIndex,
+        d: &Document,
+        region: Option<CellKey>,
+        mapped: &rustudio_core::RefMap,
+    ) -> bool {
+        self.min_evaluated_cell = region;
+        let Some(center) = region else {
+            return false;
+        };
+        let min = radius(d, self.workspace, "StreamingMinRadius", 64.0);
+        let mut nearby = FxHashMap::default();
+        idx.nearby(center, min, &mut nearby);
+        if nearby.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        let n = idx.nodes.len();
+        if self.visible.len() < n {
+            self.visible.resize(n, false);
+            self.whole.resize(n, false);
+            self.priority.resize(n, f32::INFINITY);
+        }
+        let mut chain = Vec::new();
+        for (r, dist) in nearby {
+            self.selected
+                .entry(r)
+                .and_modify(|cur| *cur = cur.min(dist))
+                .or_insert(dist);
+            self.outside_until.remove(&r);
+            let Some(&node_idx) = idx.indices.get(&r) else { continue };
+            if mapped.contains_key(&r) {
+                self.visible[node_idx] = true;
+                self.priority[node_idx] = self.priority[node_idx].min(dist);
+                continue;
+            }
+            chain.clear();
+            let mut cur = Some(node_idx);
+            let mut atomic_root = None;
+            while let Some(i) = cur {
+                if self.visible[i] && idx.nodes[i].mode.is_none() {
+                    break;
+                }
+                chain.push(i);
+                if matches!(idx.nodes[i].mode, Some(1..=3)) {
+                    atomic_root = Some(i);
+                }
+                if self.visible[i] {
+                    break;
+                }
+                cur = idx.nodes[i].parent;
+            }
+            for &i in chain.iter().rev() {
+                let was = self.visible[i];
+                self.visible[i] = true;
+                self.priority[i] = self.priority[i].min(dist);
+                if !was {
+                    self.pending_arrivals.insert(i);
+                    added = true;
+                }
+            }
+            if let Some(root) = atomic_root {
+                self.whole[root] = true;
+                let mut stack = vec![root];
+                while let Some(i) = stack.pop() {
+                    let was = self.visible[i];
+                    self.visible[i] = true;
+                    self.whole[i] = true;
+                    self.priority[i] = self.priority[i].min(dist);
+                    if !was {
+                        self.pending_arrivals.insert(i);
+                        added = true;
+                    }
+                    let mut child = idx.nodes[i].first_child;
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = idx.nodes[c].next_sibling;
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    /// Splits newly eligible Workspace arrivals into `(urgent, normal)`:
+    /// - `urgent`: parts/containers within `StreamingMinRadius` (or active
+    ///   `RequestStreamAroundAsync` calls, character, or persistent models)
+    ///   that must arrive ahead of distant `StreamingTargetRadius` parts.
+    /// - `normal`: background `StreamingTargetRadius` arrivals.
     pub fn take_arrivals_unseen(
         &mut self,
+        d: &Document,
         mapped: &rustudio_core::RefMap,
         queued: &FxHashSet<Ref>,
-    ) -> Vec<Ref> {
+    ) -> (Vec<Ref>, Vec<Ref>) {
         if self.pending_arrivals.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
+        let min = radius(d, self.workspace, "StreamingMinRadius", 64.0);
+        let min_rings_dist = (min / CELL).floor() * CELL;
+        let min_sq = min_rings_dist * min_rings_dist + 1.0;
+        let has_active_requests = !self.requests.is_empty();
         let idx = self.index.lock().unwrap();
-        let mut order = Vec::new();
+        let mut urgent = Vec::new();
+        let mut normal = Vec::new();
         let pending = std::mem::take(&mut self.pending_arrivals);
         for index in pending {
             let Some(node) = idx.nodes.get(index) else { continue };
@@ -2122,11 +2324,24 @@ impl Streaming {
             }
             let Some(parent) = node.parent else { continue };
             if mapped.contains_key(&idx.nodes[parent].id) {
-                order.push((self.priority[index], node.id));
+                let prio = self.priority[index];
+                let is_urgent = prio <= min_sq
+                    || has_active_requests
+                    || node.id == self.character
+                    || matches!(node.mode, Some(2 | 3));
+                if is_urgent {
+                    urgent.push((prio, node.id));
+                } else {
+                    normal.push((prio, node.id));
+                }
             }
         }
-        order.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        order.into_iter().map(|(_, r)| r).collect()
+        urgent.sort_unstable_by(|(a, _), (b, _)| a.total_cmp(b));
+        normal.sort_unstable_by(|(a, _), (b, _)| a.total_cmp(b));
+        (
+            urgent.into_iter().map(|(_, r)| r).collect(),
+            normal.into_iter().map(|(_, r)| r).collect(),
+        )
     }
 }
 
@@ -2788,5 +3003,63 @@ mod tests {
         assert!(peer.allowed(initial));
         assert!(peer.allowed(last_near));
         assert!(!peer.allowed(last_far));
+    }
+
+    #[test]
+    fn rapid_high_speed_cell_crossings_throttle_full_select_while_delivering_min_radius() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let ws_props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        ws_props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+        ws_props.insert(ustr("StreamingTargetRadius"), Variant::Int32(1024));
+        let part_at = |x| {
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                Variant::CFrame(CFrame::new(
+                    Vector3::new(x, 0.0, 0.0),
+                    CFrame::identity().orientation,
+                )),
+            )
+        };
+        let mut parts = Vec::new();
+        for step in 0..10 {
+            let x = step as f32 * 128.0;
+            parts.push(doc.dom.insert(ws, part_at(x)));
+        }
+        let shared = StreamingIndex::shared(&doc);
+        let mut peer = Streaming::with_index(Arc::clone(&shared), &doc);
+        peer.player = Ref::new();
+        peer.memory_check_at = f64::INFINITY;
+        let mapped: rustudio_core::RefMap = [(ws, ws)].into_iter().collect();
+
+        // Initial join + target phase at t=1.0 and t=1.2.
+        peer.spawn_focus = Some(Vec3::ZERO);
+        peer.step(&doc, 1.0, Vec::new(), &mapped, None, None);
+        peer.step(&doc, 1.2, Vec::new(), &mapped, None, None);
+        let base_full = peer.full_select_count;
+
+        // Cross >1 cell every 8 ms for 5 frames (total 40 ms < INTERVAL = 100 ms):
+        // full select() should run at most once on the first jump, while each new
+        // cell's min-radius part still becomes allowed and queued as urgent.
+        let mut queued = FxHashSet::default();
+        for i in 1..=5 {
+            let x = (i as f32) * 256.0;
+            peer.spawn_focus = Some(Vec3::new(x, 0.0, 0.0));
+            peer.step(&doc, 1.35 + (i as f64) * 0.008, Vec::new(), &mapped, None, None);
+            let (urgent, normal) = peer.take_arrivals_unseen(&doc, &mapped, &queued);
+            queued.extend(urgent.iter().copied());
+            queued.extend(normal.iter().copied());
+            let idx = (i * 2).min(parts.len() - 1);
+            assert!(
+                peer.allowed(parts[idx]),
+                "min-radius part at step {i} (x={x}) must be visible immediately"
+            );
+        }
+        assert!(
+            peer.full_select_count <= base_full + 1,
+            "rapid 8ms crossings should throttle full select() to <=1 per INTERVAL, got {} -> {}",
+            base_full,
+            peer.full_select_count
+        );
     }
 }

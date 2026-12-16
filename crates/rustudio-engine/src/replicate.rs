@@ -380,17 +380,33 @@ pub struct RepMap {
     streaming: Option<Streaming>,
     host_stream: Option<Box<peer::Host>>,
     guest_stream: Option<Box<peer::Guest>>,
-    /// Server changes not yet applied to the client, oldest first.
+    /// Live server changes not yet applied to the client, oldest first.
+    /// Always drains ahead of Workspace streaming arrivals so character motion,
+    /// property edits, and reliable remotes never suffer head-of-line blocking.
     queue: VecDeque<Pending>,
-    /// Ops enqueued so far (each op's sequence number).
+    /// Urgent Workspace streaming arrivals (`StreamingMinRadius`, active
+    /// `RequestStreamAroundAsync` calls, `GameplayPaused` recovery, persistent
+    /// models), drained after `queue` and ahead of background `stream_queue`.
+    stream_urgent: VecDeque<Pending>,
+    /// Background `StreamingTargetRadius` Workspace streaming arrivals, drained
+    /// within a tight per-tick streaming budget and paused under peer backpressure.
+    stream_queue: VecDeque<Pending>,
+    /// Ops enqueued so far across all lanes (monotonic sequence number).
     seq: u64,
     /// Prop / Attr / Tag / CFrame ops waiting in the queue (a newer one adds
     /// nothing: the value is read from the server when the op is applied).
     queued_props: rustc_hash::FxHashSet<(Ref, RepKey)>,
-    /// Streaming arrival refs already waiting in `queue` (prevents repeated
-    /// `update_streaming` steps from re-enqueuing tens of thousands of
-    /// duplicate `RepOp::Parent` ops while the backlog drains).
+    /// Streaming arrival refs already waiting in `stream_urgent` / `stream_queue`
+    /// (prevents repeated `update_streaming` steps from re-enqueuing duplicates).
     queued_arrivals: rustc_hash::FxHashSet<Ref>,
+    /// Pause area already promoted from `stream_queue` into `stream_urgent`.
+    promoted_pause_area: Option<([i32; 3], [i32; 3])>,
+    /// True when the local in-process peer has unread `HostMsg::Update`s queued,
+    /// pausing background `stream_queue` arrivals until the guest catches up.
+    streaming_backpressure: bool,
+    /// True on a Guest `RepMap` attached to a `StreamingEnabled` mirror so
+    /// passive Workspace subtrees take `arrive()`'s direct-insertion fast path.
+    guest_direct_streaming: bool,
     /// Server → client reliable remote calls waiting for the replication sent
     /// before them (and any simulated server→client lag).
     held: VecDeque<(u64, f64, RemoteMsg)>,
@@ -454,8 +470,17 @@ struct Pending {
     kind: PendingKind,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueLane {
+    Live,
+    StreamUrgent,
+    StreamNormal,
+}
+
 enum PendingKind {
     Op(RepOp),
+    /// Background or min-radius Workspace streaming arrival for server ref `r`.
+    StreamArrive(Ref),
     /// A big new subtree arriving in pieces: the server children of `s`
     /// from index `next` on are still to come (Studio streams new
     /// instances over several packets, parents first).
@@ -491,6 +516,42 @@ impl RepMap {
     pub fn set_guest_pressure(&mut self, low: bool) {
         if let Some(state) = &mut self.streaming {
             state.set_guest_pressure(low);
+        }
+    }
+
+    /// Pauses background `StreamingTargetRadius` arrivals while an in-process
+    /// local guest already has unread `HostMsg::Update` packets in flight.
+    pub fn set_streaming_backpressure(&mut self, congested: bool) {
+        self.streaming_backpressure = congested;
+    }
+
+    pub fn streaming_backpressure(&self) -> bool {
+        self.streaming_backpressure
+    }
+
+    /// Enables `arrive()`'s passive Workspace direct-insertion fast path on a
+    /// Guest `RepMap` whose server place uses `StreamingEnabled`.
+    pub fn set_guest_direct_streaming(&mut self, on: bool) {
+        self.guest_direct_streaming = on;
+    }
+
+    pub fn guest_direct_streaming(&self) -> bool {
+        self.guest_direct_streaming
+    }
+
+    fn lane(&self, lane: QueueLane) -> &VecDeque<Pending> {
+        match lane {
+            QueueLane::Live => &self.queue,
+            QueueLane::StreamUrgent => &self.stream_urgent,
+            QueueLane::StreamNormal => &self.stream_queue,
+        }
+    }
+
+    fn lane_mut(&mut self, lane: QueueLane) -> &mut VecDeque<Pending> {
+        match lane {
+            QueueLane::Live => &mut self.queue,
+            QueueLane::StreamUrgent => &mut self.stream_urgent,
+            QueueLane::StreamNormal => &mut self.stream_queue,
         }
     }
 
@@ -769,7 +830,8 @@ impl RepMap {
         self.frame_items = 0;
     }
 
-    /// This frame's step's allowance, starting the step if it hasn't.
+    /// This frame's step's allowance for live replication ops, starting the step
+    /// if it hasn't.
     fn frame_limit(&mut self) -> Duration {
         if let Some(dt) = self.frame_dt.take() {
             let oldest = self.queue.front().map_or(Duration::ZERO, |p| p.at.elapsed());
@@ -778,23 +840,111 @@ impl RepMap {
             // the frame loop into an 80+ ms/frame (6 FPS) death spiral.
             #[cfg(target_arch = "wasm32")]
             let allowance = allowance.min(Duration::from_micros(if self.budget.catching_up() { 3500 } else { 3000 }));
-            // On desktop with active Workspace streaming arrivals, cap catch-up
-            // bursts so a single server tick never stalls for 83 ms and floods
-            // the local client, physics, and render snapshot in one frame.
-            #[cfg(not(target_arch = "wasm32"))]
-            let allowance = if self.streaming.is_some() && !self.queued_arrivals.is_empty() {
-                allowance.min(Duration::from_micros(if self.budget.catching_up() { 5000 } else { 4000 }))
-            } else {
-                allowance
-            };
             self.frame_allowance = Some(allowance);
         }
         self.frame_budget.or(self.frame_allowance).unwrap_or(Duration::MAX)
     }
 
-    /// Whether server changes are still waiting to reach the client.
+    /// Per-tick time budget for Workspace streaming arrival lanes.
+    /// Urgent (`StreamingMinRadius` / `GameplayPaused`) gets slightly more
+    /// headroom so pauses clear immediately; background target-radius streaming
+    /// stays tightly capped so a single server tick never floods the local
+    /// client, physics, or render snapshot.
+    fn stream_limit(&mut self, urgent: bool) -> Duration {
+        if let Some(explicit) = self.frame_budget {
+            return explicit;
+        }
+        let base = self.frame_limit();
+        #[cfg(target_arch = "wasm32")]
+        let cap = Duration::from_micros(if urgent { 3500 } else { 3000 });
+        #[cfg(not(target_arch = "wasm32"))]
+        let cap = Duration::from_micros(if urgent { 6000 } else { 3500 });
+        base.min(cap)
+    }
+
+    /// Total server changes (live + streaming arrivals) waiting to reach the client.
     pub fn backlog(&self) -> usize {
+        self.queue.len() + self.stream_urgent.len() + self.stream_queue.len()
+    }
+
+    /// Number of queued live (non-streaming) replication ops.
+    pub fn live_backlog(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Number of queued Workspace streaming arrivals (urgent + background).
+    pub fn stream_backlog(&self) -> usize {
+        self.stream_urgent.len() + self.stream_queue.len()
+    }
+
+    fn enqueue_stream_arrivals(&mut self, urgent: Vec<Ref>, normal: Vec<Ref>) {
+        if urgent.is_empty() && normal.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let deliver_at = if self.s2c_lag_s > 0.0 {
+            self.sim_time + self.s2c_lag_s
+        } else {
+            0.0
+        };
+        for r in urgent {
+            if self.queued_arrivals.insert(r) {
+                self.seq += 1;
+                self.stream_urgent.push_back(Pending {
+                    seq: self.seq,
+                    at: now,
+                    deliver_at,
+                    kind: PendingKind::StreamArrive(r),
+                });
+            }
+        }
+        for r in normal {
+            if self.queued_arrivals.insert(r) {
+                self.seq += 1;
+                self.stream_queue.push_back(Pending {
+                    seq: self.seq,
+                    at: now,
+                    deliver_at,
+                    kind: PendingKind::StreamArrive(r),
+                });
+            }
+        }
+    }
+
+    /// Promotes any already-queued background `stream_queue` arrivals that fall
+    /// inside the current `GameplayPaused` required `pause_area` (plus their
+    /// unmapped ancestor chain) to `stream_urgent` so `GameplayPaused` clears
+    /// immediately instead of waiting behind stale target-radius arrivals.
+    fn promote_pause_arrivals(&mut self, server: &Document) {
+        let Some(state) = self.streaming.as_ref() else {
+            return;
+        };
+        if !state.paused || self.stream_queue.is_empty() {
+            return;
+        }
+        let area = state.pause_area();
+        if self.promoted_pause_area == area && !self.stream_urgent.is_empty() {
+            return;
+        }
+        self.promoted_pause_area = area;
+        let missing = state.collect_pause_missing(server, &self.s2c);
+        if missing.is_empty() {
+            return;
+        }
+        let mut remaining = VecDeque::with_capacity(self.stream_queue.len());
+        while let Some(item) = self.stream_queue.pop_front() {
+            let is_urgent = match &item.kind {
+                PendingKind::StreamArrive(r) => missing.contains(r),
+                PendingKind::Attach { s, .. } => missing.contains(s),
+                PendingKind::Op(_) => false,
+            };
+            if is_urgent {
+                self.stream_urgent.push_back(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        self.stream_queue = remaining;
     }
 
     fn enqueue(&mut self, ops: Vec<RepOp>) {
@@ -1456,6 +1606,7 @@ pub fn initial_streamed_client_cow(mirror: &mut Document, player: Ref) -> (Docum
     let mut dom = mirror.dom.clone();
     let mut map = RepMap::default();
     map.for_player = Some(player);
+    map.guest_direct_streaming = replicate_streaming::enabled(mirror);
     map.s2c.reserve(dom.len());
     map.c2s.reserve(dom.len());
 
@@ -1758,15 +1909,14 @@ pub fn update_streaming_batched(
                 park(client, map, c);
             }
         }
-        let arrivals = {
+        let (urgent, normal) = {
             let _sc = rustudio_core::bench::scope("rep_str_arr");
-            map.streaming.as_mut().unwrap().take_arrivals_unseen(&map.s2c, &map.queued_arrivals)
+            map.streaming
+                .as_mut()
+                .unwrap()
+                .take_arrivals_unseen(server, &map.s2c, &map.queued_arrivals)
         };
-        for r in arrivals {
-            if map.queued_arrivals.insert(r) {
-                ops.push(RepOp::Parent(r));
-            }
-        }
+        map.enqueue_stream_arrivals(urgent, normal);
     }
     if let Some(stand_in) = terrain {
         let terrain = server.workspace().and_then(|ws| server.find_child(ws, "Terrain"));
@@ -1815,8 +1965,33 @@ fn park_mapping(map: &mut RepMap, c: Ref) {
 
 pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
     let Some(state) = &mut map.streaming else { return };
-    let first_waiting = map.queue.front().map(|p| p.seq);
-    if state.finish_delivery(map.seq, first_waiting, &map.s2c) {
+    let first_waiting = [
+        map.queue.front().map(|p| p.seq),
+        map.stream_urgent.front().map(|p| p.seq),
+        map.stream_queue.front().map(|p| p.seq),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let player = state.player;
+    let was_paused = state.paused;
+    if was_paused {
+        state.refresh_pause_after_delivery(server, &map.s2c);
+    }
+    let now_paused = state.paused;
+    let persistent_ready = state.finish_delivery(map.seq, first_waiting, &map.s2c);
+    if was_paused && !now_paused {
+        if let Some(&c) = map.s2c.get(&player) {
+            let value = Variant::Bool(false);
+            let changed = client
+                .world_mut()
+                .is_some_and(|w| w.d().prop(c, "GameplayPaused").unwrap_or(Variant::Bool(false)) != value);
+            if changed {
+                client.apply_prop(c, "GameplayPaused", value);
+            }
+        }
+    }
+    if persistent_ready {
         if let Some(ws) = server.workspace().and_then(|w| map.s2c.get(&w).copied()) {
             if let Some(mut w) = client.world_mut() {
                 if let Some(peer) = &mut w.play_peer {
@@ -1835,14 +2010,14 @@ pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
 /// instances created.
 pub fn apply(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
-    drain(server, client, map, false, false)
+    drain(server, client, map, false, false, true)
 }
 
 /// Applies `ops` immediately ahead of any buffered streaming backlog, then
-/// appends `deferred` streaming arrivals to the backlog for budgeted delivery.
-/// Used when interactive Play spawns a character or resets PlayerGui while
-/// `StreamingEnabled` has thousands of workspace parts queued: the character
-/// arrives in <2 ms instead of blocking the frame to drain the entire map.
+/// appends `deferred` streaming arrivals to the streaming lane for budgeted
+/// delivery. Used when interactive Play spawns a character or resets PlayerGui
+/// while `StreamingEnabled` has thousands of workspace parts queued: the
+/// character arrives in <2 ms instead of blocking the frame to drain the map.
 pub fn apply_immediate_with_deferred(
     server: &Document,
     client: &Runtime,
@@ -1851,36 +2026,147 @@ pub fn apply_immediate_with_deferred(
     deferred: Vec<RepOp>,
 ) -> Vec<Ref> {
     let saved_queue = std::mem::take(&mut map.queue);
-    let created = apply(server, client, map, ops);
+    map.enqueue(ops);
+    let created = drain(server, client, map, false, false, false);
     map.queue = saved_queue;
     if !deferred.is_empty() {
-        map.enqueue(deferred);
+        let mut stream_refs = Vec::new();
+        let mut live_ops = Vec::new();
+        for op in deferred {
+            match op {
+                RepOp::Parent(r) => stream_refs.push(r),
+                other => live_ops.push(other),
+            }
+        }
+        if !stream_refs.is_empty() {
+            map.enqueue_stream_arrivals(Vec::new(), stream_refs);
+        }
+        if !live_ops.is_empty() {
+            map.enqueue(live_ops);
+        }
     }
     created
 }
 
 /// Applies server changes within this frame's budget (`RepMap::begin_frame`),
-/// as Studio's ProcessPacketsJob does: what doesn't fit waits for the next
-/// frame, in order. Fixed-step runs (no wall clock) apply everything.
+/// draining live simulation ops first and spending remaining streaming budget
+/// on urgent (`StreamingMinRadius` / `GameplayPaused`) then background
+/// (`StreamingTargetRadius`) Workspace streaming arrivals.
 pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
     let respect_lag = map.s2c_lag_s > 0.0;
-    drain(server, client, map, realtime && map.budgeting, respect_lag)
+    drain(server, client, map, realtime && map.budgeting, respect_lag, true)
 }
 
-fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, respect_lag: bool) -> Vec<Ref> {
+fn drain(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    budgeted: bool,
+    respect_lag: bool,
+    include_streams: bool,
+) -> Vec<Ref> {
     let mut created = Vec::new();
-    if map.queue.is_empty() {
+    let has_streams = include_streams && (!map.stream_urgent.is_empty() || !map.stream_queue.is_empty());
+    if map.queue.is_empty() && !has_streams {
         return created;
     }
     let start = Instant::now();
-    let limit = if budgeted { map.frame_limit() } else { Duration::MAX };
     let used = map.frame_used;
+    let mut seen_props = rustc_hash::FxHashSet::default();
+
+    // 1. Live simulation lane: always drains first with zero head-of-line
+    //    blocking behind Workspace streaming arrivals.
+    if !map.queue.is_empty() {
+        let live_limit = if budgeted { map.frame_limit() } else { Duration::MAX };
+        drain_live_lane(
+            server,
+            client,
+            map,
+            budgeted,
+            respect_lag,
+            start,
+            used,
+            live_limit,
+            &mut seen_props,
+            &mut created,
+        );
+    }
+
+    // 2. Streaming lanes: urgent (`StreamingMinRadius` / `GameplayPaused` /
+    //    active `RequestStreamAroundAsync` / persistent) first, then background
+    //    `StreamingTargetRadius` arrivals.
+    if include_streams && (!map.stream_urgent.is_empty() || !map.stream_queue.is_empty()) {
+        if map.gameplay_paused() && !map.stream_queue.is_empty() {
+            map.promote_pause_arrivals(server);
+        }
+        if !map.stream_urgent.is_empty() {
+            let urgent_limit = if budgeted { map.stream_limit(true) } else { Duration::MAX };
+            drain_stream_lane(
+                server,
+                client,
+                map,
+                QueueLane::StreamUrgent,
+                budgeted,
+                respect_lag,
+                start,
+                used,
+                urgent_limit,
+                true,
+                &mut created,
+            );
+        }
+        if !map.stream_queue.is_empty() && !(budgeted && map.streaming_backpressure) {
+            let bg_limit = if budgeted { map.stream_limit(false) } else { Duration::MAX };
+            drain_stream_lane(
+                server,
+                client,
+                map,
+                QueueLane::StreamNormal,
+                budgeted,
+                respect_lag,
+                start,
+                used,
+                bg_limit,
+                false,
+                &mut created,
+            );
+        }
+    }
+
+    let elapsed = start.elapsed();
+    map.frame_used += elapsed;
+    let is_proxy = client.world_mut().is_some_and(|w| w.play_peer.is_some());
+    if is_proxy {
+        // Host-side peer proxy only mirrors hidden Animator slot properties to
+        // feed `Publisher::collect`; the Guest runs `anim_replicate::sync` and
+        // steps its own AnimationTracks.
+        map.anim_dirty.clear();
+    } else {
+        crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    }
+    seat_occupants(client, &created);
+    note_server_humanoids(client, &created);
+    created
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_live_lane(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    budgeted: bool,
+    respect_lag: bool,
+    start: Instant,
+    used: Duration,
+    limit: Duration,
+    seen_props: &mut rustc_hash::FxHashSet<(Ref, RepKey)>,
+    created: &mut Vec<Ref>,
+) {
     // At least one piece a frame, as Studio's job always takes a packet.
     // On wasm32, also cap items per frame so browsers with coarsened timers
-    // (e.g. Firefox privacy.resistFingerprinting's 16.67 ms clock step) cannot
-    // overrun a 4 ms budget into 20–90 ms stalls.
+    // cannot overrun a 4 ms budget into 20–90 ms stalls.
     let over = |map: &RepMap| {
         if !budgeted || map.frame_items == 0 {
             return false;
@@ -1891,7 +2177,6 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
         }
         used + start.elapsed() >= limit
     };
-    let mut seen_props = rustc_hash::FxHashSet::default();
     let cframe = ustr("CFrame");
     while let Some(p) = map.queue.front() {
         if respect_lag && p.deliver_at > map.sim_time + 1e-9 {
@@ -1970,13 +2255,14 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
         let p = map.queue.pop_front().unwrap();
         map.frame_items += 1;
         let _sc = rustudio_core::bench::scope(match &p.kind {
-            PendingKind::Op(RepOp::Parent(_) | RepOp::ParentTo(..)) => "rep_parent",
+            PendingKind::Op(RepOp::Parent(_) | RepOp::ParentTo(..)) | PendingKind::StreamArrive(_) => "rep_parent",
             PendingKind::Op(RepOp::Destroy(_)) => "rep_destroy",
             PendingKind::Op(_) => "rep_prop",
             PendingKind::Attach { .. } => "rep_attach",
         });
         let traced = rustudio_core::load_trace::on().then(|| (Instant::now(), match &p.kind {
-            PendingKind::Op(RepOp::Parent(r) | RepOp::ParentTo(r, ..) | RepOp::Destroy(r)) => *r,
+            PendingKind::Op(RepOp::Parent(r) | RepOp::ParentTo(r, ..) | RepOp::Destroy(r))
+            | PendingKind::StreamArrive(r) => *r,
             PendingKind::Attach { s, .. } => *s,
             _ => Ref::none(),
         }));
@@ -1992,15 +2278,19 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                     RepOp::Tag(r, t) => {
                         map.queued_props.remove(&(*r, RepKey::Tag(ustr(t))));
                     }
-                    RepOp::Parent(r) | RepOp::ParentTo(r, ..) => {
+                    RepOp::Parent(r) | RepOp::ParentTo(r, ..) | RepOp::Destroy(r) => {
                         map.queued_arrivals.remove(r);
                     }
                     _ => {}
                 }
-                apply_op(server, client, map, op, p.seq, budgeted, &mut seen_props, &mut created);
+                apply_op(server, client, map, op, p.seq, budgeted, QueueLane::Live, seen_props, created);
+            }
+            PendingKind::StreamArrive(r) => {
+                map.queued_arrivals.remove(&r);
+                apply_stream_arrival(server, client, map, r, p.seq, budgeted, QueueLane::Live, created);
             }
             PendingKind::Attach { s, next } => {
-                attach(server, client, map, s, next, p.seq, &over, &mut created);
+                attach(server, client, map, s, next, p.seq, QueueLane::Live, &over, created);
             }
         }
         // RUSTUDIO_LOAD_TRACE: which instance a slow structural op was.
@@ -2015,20 +2305,103 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
         }
         flush_refs(client, map);
     }
-    let elapsed = start.elapsed();
-    map.frame_used += elapsed;
-    let is_proxy = client.world_mut().is_some_and(|w| w.play_peer.is_some());
-    if is_proxy {
-        // Host-side peer proxy only mirrors hidden Animator slot properties to
-        // feed `Publisher::collect`; the Guest runs `anim_replicate::sync` and
-        // steps its own AnimationTracks.
-        map.anim_dirty.clear();
-    } else {
-        crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_stream_lane(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    lane: QueueLane,
+    budgeted: bool,
+    respect_lag: bool,
+    start: Instant,
+    used: Duration,
+    limit: Duration,
+    guarantee_one_urgent: bool,
+    created: &mut Vec<Ref>,
+) {
+    let mut lane_work = 0u32;
+    let explicit_zero = map.frame_budget == Some(Duration::ZERO);
+    let over_lane = |map: &RepMap, lane_work: u32| {
+        if !budgeted {
+            return false;
+        }
+        if map.frame_items == 0 {
+            return false;
+        }
+        if guarantee_one_urgent && lane_work == 0 && !explicit_zero {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if map.frame_items >= 16 {
+            return true;
+        }
+        used + start.elapsed() >= limit
+    };
+    while let Some(p) = map.lane(lane).front() {
+        if respect_lag && p.deliver_at > map.sim_time + 1e-9 {
+            break;
+        }
+        if over_lane(map, lane_work) {
+            break;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if budgeted && !created.is_empty() && created.len() >= 24 {
+            break;
+        }
+        let p = map.lane_mut(lane).pop_front().unwrap();
+        match p.kind {
+            PendingKind::StreamArrive(r) => {
+                map.queued_arrivals.remove(&r);
+                // Skip no-op arrivals (already mapped by a live op, destroyed,
+                // or streamed back out) without consuming the tick's budget.
+                if map.s2c.contains_key(&r) || !map.allowed(r) || server.dom.get_by_ref(r).is_none() {
+                    continue;
+                }
+                map.frame_items += 1;
+                lane_work += 1;
+                let _sc = rustudio_core::bench::scope("rep_parent");
+                apply_stream_arrival(server, client, map, r, p.seq, budgeted, lane, created);
+            }
+            PendingKind::Attach { s, next } => {
+                map.frame_items += 1;
+                lane_work += 1;
+                let _sc = rustudio_core::bench::scope("rep_attach");
+                let over = |m: &RepMap| over_lane(m, lane_work);
+                attach(server, client, map, s, next, p.seq, lane, &over, created);
+            }
+            PendingKind::Op(_) => unreachable!("live ops never enter streaming lanes"),
+        }
+        flush_refs(client, map);
     }
-    seat_occupants(client, &created);
-    note_server_humanoids(client, &created);
-    created
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stream_arrival(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    r: Ref,
+    seq: u64,
+    budgeted: bool,
+    lane: QueueLane,
+    created: &mut Vec<Ref>,
+) {
+    if !map.allowed(r) || map.s2c.contains_key(&r) {
+        return;
+    }
+    let Some(inst) = server.dom.get_by_ref(r) else {
+        return;
+    };
+    let sp = inst.parent();
+    if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+        return;
+    }
+    let Some(cp) = map.s2c.get(&sp).copied() else {
+        return;
+    };
+    arrive(server, client, map, r, cp, !budgeted, seq, lane, created);
 }
 
 /// A SeatWeld arriving under a Seat / VehicleSeat seats its humanoid on this
@@ -2097,15 +2470,16 @@ fn arrive(
     cp: Ref,
     whole: bool,
     seq: u64,
+    lane: QueueLane,
     created: &mut Vec<Ref>,
 ) -> bool {
     // (a copy the client knows, coming back: `restore_hidden`)
-    if map.hidden.contains_key(&r) && restore_hidden(server, client, map, r, cp, seq, created) {
+    if map.hidden.contains_key(&r) && restore_hidden(server, client, map, r, cp, seq, lane, created) {
         return true;
     }
     // Server Authority: the client already made this instance in a
     // simulation callback (stitch.rs); the two become one.
-    if stitch_arrive(server, client, map, r, cp, seq) {
+    if stitch_arrive(server, client, map, r, cp, seq, lane) {
         return true;
     }
     // The client made its own PlayerGui as it joined (Roblox: the join's
@@ -2122,7 +2496,7 @@ fn arrive(
     });
     if let Some(c) = own {
         map.link(r, c);
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
         return true;
     }
     // Reconcile a replicated RightGrip Weld with any unmapped local RightGrip
@@ -2182,7 +2556,7 @@ fn arrive(
                 || (w.d().dom.get_by_ref(cp).is_some_and(|p| matches!(p.class.as_str(), "Folder" | "Model"))
                     && w.d().is_ancestor(ws, cp))
         });
-        let direct = map.streaming()
+        let direct = (map.streaming() || map.guest_direct_streaming)
             && !parked
             && !big
             && direct_parent
@@ -2239,10 +2613,10 @@ fn arrive(
         }
     }
     for (s, parent) in std::mem::take(&mut map.reentering) {
-        restore_hidden(server, client, map, s, parent, seq, created);
+        restore_hidden(server, client, map, s, parent, seq, lane, created);
     }
     if big {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
 }
@@ -2350,7 +2724,15 @@ fn is_passive_stream_subtree(dom: &rbx_dom_weak::WeakDom, r: Ref) -> bool {
 /// parented under `cp`, its children paired by key as they arrive (an
 /// Attach), and no longer "client made" for prediction. The client keeps
 /// its own object (Studio 0.749).
-fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, cp: Ref, seq: u64) -> bool {
+fn stitch_arrive(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    r: Ref,
+    cp: Ref,
+    seq: u64,
+    lane: QueueLane,
+) -> bool {
     if map.stitch_server.is_empty() {
         return false;
     }
@@ -2463,7 +2845,7 @@ fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, 
         w.predicted.client_made.remove(&c);
     }
     if !inst.children().is_empty() {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
 }
@@ -2479,6 +2861,7 @@ fn attach(
     s: Ref,
     next: usize,
     seq: u64,
+    lane: QueueLane,
     over: &dyn Fn(&RepMap) -> bool,
     created: &mut Vec<Ref>,
 ) {
@@ -2510,22 +2893,22 @@ fn attach(
         }
         did = true;
         map.frame_items += 1;
-        let len = map.queue.len();
-        arrive(server, client, map, sc, cs, false, seq, created);
-        if map.queue.len() > len {
+        let len = map.lane(lane).len();
+        arrive(server, client, map, sc, cs, false, seq, lane, created);
+        if map.lane(lane).len() > len {
             // `sc` streams in pieces first; the rest of `s` comes after it.
-            let piece = map.queue.pop_front();
+            let piece = map.lane_mut(lane).pop_front();
             if k < kids.len() {
-                map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
+                map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
             }
             if let Some(piece) = piece {
-                map.queue.push_front(piece);
+                map.lane_mut(lane).push_front(piece);
             }
             return;
         }
     }
     if k < kids.len() {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
     }
 }
 
@@ -2537,6 +2920,7 @@ fn apply_op(
     op: RepOp,
     seq: u64,
     budgeted: bool,
+    lane: QueueLane,
     seen_props: &mut rustc_hash::FxHashSet<(Ref, RepKey)>,
     created: &mut Vec<Ref>,
 ) {
@@ -2801,9 +3185,9 @@ fn apply_op(
         }
         RepOp::Parent(r) => {
             let sp = server.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or_else(Ref::none);
-            apply_parent_op(server, client, map, r, sp, None, seq, budgeted, created);
+            apply_parent_op(server, client, map, r, sp, None, seq, budgeted, lane, created);
         }
-        RepOp::ParentTo(r, p, inside) => apply_parent_op(server, client, map, r, p, Some(inside), seq, budgeted, created),
+        RepOp::ParentTo(r, p, inside) => apply_parent_op(server, client, map, r, p, Some(inside), seq, budgeted, lane, created),
     }
 }
 
@@ -2840,6 +3224,7 @@ fn apply_parent_op(
     moved: Option<bool>,
     seq: u64,
     budgeted: bool,
+    lane: QueueLane,
     created: &mut Vec<Ref>,
 ) {
     if !map.allowed(r) {
@@ -2872,6 +3257,9 @@ fn apply_parent_op(
         // (an adopted copy whose client instance is gone: `RepMap::adopt`)
         (true, Some(c), Some(_)) if client.world_mut().is_some_and(|w| !w.d().exists(c)) => {}
         (true, Some(c), Some(cp)) => {
+            if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.parent() == cp)) {
+                return;
+            }
             let _sc = rustudio_core::bench::scope("rep_reparent");
             crate::runtime::domains::services::perf::net(true, false, 10);
             client.apply_parent_replicated(c, cp)
@@ -2895,7 +3283,7 @@ fn apply_parent_op(
                         map.link(r, existing_c);
                         crate::runtime::domains::services::note_replicated_service(&client.lua, existing_c);
                         if REPLICATED_SERVICES.contains(&cls.as_str()) && (!map.joined || cls != "ReplicatedFirst") {
-                            map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+                            map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
                         }
                         return;
                     }
@@ -2903,7 +3291,7 @@ fn apply_parent_op(
             }
             // Previously hidden instance returning to a replicated parent:
             // reuse the same client instance and reconcile its state.
-            if restore_hidden(server, client, map, r, cp, seq, created) {
+            if restore_hidden(server, client, map, r, cp, seq, lane, created) {
                 return;
             }
             // (a service whose children never replicate comes alone)
@@ -2926,7 +3314,7 @@ fn apply_parent_op(
             }
             // New to the client: copy it (unparented), then parent it
             // so events fire. A big one streams over in pieces.
-            arrive(server, client, map, r, cp, !budgeted, seq, created);
+            arrive(server, client, map, r, cp, !budgeted, seq, lane, created);
             if sp == server.dom.root_ref() {
                 if let Some(&c) = map.s2c.get(&r) {
                     crate::runtime::domains::services::note_replicated_service(&client.lua, c);
@@ -2993,6 +3381,7 @@ fn own_grip(server: &Document, client: &Runtime, map: &RepMap, r: Ref, cp: Ref) 
 /// out) arrives in its place, one the server took out meanwhile stays out,
 /// and one moved elsewhere in the tree enters there (REE src/loopback/
 /// replicate.rs `re_enter`; loopback/replication_reentry_tree).
+#[allow(clippy::too_many_arguments)]
 fn restore_hidden(
     server: &Document,
     client: &Runtime,
@@ -3000,6 +3389,7 @@ fn restore_hidden(
     r: Ref,
     cp: Ref,
     seq: u64,
+    lane: QueueLane,
     created: &mut Vec<Ref>,
 ) -> bool {
     let Some(&c) = map.hidden.get(&r) else {
@@ -3032,7 +3422,7 @@ fn restore_hidden(
     while let Some((sr, pc)) = stack.pop() {
         let Some(cr) = map.s2c.get(&sr).copied() else {
             if replicated_for(server, sr, map.for_player) {
-                arrive(server, client, map, sr, pc, true, seq, created);
+                arrive(server, client, map, sr, pc, true, seq, lane, created);
             }
             continue;
         };
@@ -5090,5 +5480,201 @@ mod tests {
         sync(&s, &c, &mut map, false);
         assert_eq!(c.lua.load("return #workspace.Big.Value").eval::<i64>().unwrap(), 1_000_000);
         assert_eq!(perf::thread_bytes(true, false) - before, 1_000_008);
+    }
+
+    /// Live simulation ops (`RepOp::Moved`, property writes, and reliable
+    /// `RemoteEvent`s) must deliver on tick 1 without head-of-line blocking
+    /// behind thousands of queued Workspace streaming arrivals.
+    #[test]
+    fn live_moves_and_remotes_bypass_queued_streaming_arrivals() {
+        let (s, c, mut map, player) = streaming_probe("default");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+
+        // Seed 5,000 Workspace parts inside StreamingTargetRadius=1024 (beyond MinRadius=64).
+        let (hrp, remote) = {
+            let mut sw = s.world_mut().unwrap();
+            let ws = sw.d().workspace().unwrap();
+            sw.dm().set_prop_live(ws, ustr("StreamingTargetRadius"), Variant::Int32(1024));
+            sw.record(RepOp::Prop(ws, "StreamingTargetRadius".into()));
+            let rs = sw.d().find_child(sw.d().dom.root_ref(), "ReplicatedStorage").unwrap();
+            let remote = sw.dm().dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Ping"));
+            sw.dm().mark_tree(remote);
+            sw.record(RepOp::Parent(remote));
+            let hrp = sw.d().find_named(ws, "HumanoidRootPart").unwrap();
+            let mut created_parts = Vec::with_capacity(5000);
+            for i in 0..5000 {
+                let x = 256.0 + (i % 50) as f32 * 8.0;
+                let z = (i / 50) as f32 * 4.0;
+                let p = sw.dm().dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("Track{i}"))
+                        .with_property("Anchored", true)
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                rbx_dom_weak::types::Vector3::new(x, 0.0, z),
+                                rbx_dom_weak::types::CFrame::identity().orientation,
+                            )),
+                        ),
+                );
+                created_parts.push(p);
+            }
+            for p in created_parts {
+                sw.record(RepOp::Parent(p));
+            }
+            (hrp, remote)
+        };
+        // Replicate the RemoteEvent + register the 5,000 parts in StreamingIndex,
+        // leaving them queued in `stream_queue` by budgeting to 1 ms.
+        c.world_mut().unwrap().realtime = true;
+        c.world_mut().unwrap().time = 0.6;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = Some(Duration::from_millis(1));
+        {
+            let sw = s.world_mut().unwrap();
+            let mut initial_ops = vec![RepOp::Parent(remote)];
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut initial_ops, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, initial_ops);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        // Enqueue the 5,000 parts directly into the streaming index & stream_queue.
+        {
+            let mut changes = ops(&s);
+            let sw = s.world_mut().unwrap();
+            let mut parent_only = Vec::new();
+            std::mem::swap(&mut changes, &mut parent_only);
+            // Index the new parts in StreamingIndex without pushing them as live ops.
+            map.streaming.as_mut().unwrap().changed(sw.d(), &parent_only);
+            c.world_mut().unwrap().time = 0.8;
+            map.begin_frame(1.0 / 60.0);
+            map.frame_budget = Some(Duration::from_micros(500));
+            let mut empty = Vec::new();
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut empty, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, empty);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        assert!(
+            map.stream_backlog() > 1000,
+            "expected >1000 streaming arrivals queued, got {}",
+            map.stream_backlog()
+        );
+
+        // Next tick: move the character (`RepOp::Moved`) AND send a reliable RemoteEvent.
+        // Both must reach the client on tick 1 even though >1000 streaming arrivals remain queued!
+        let new_cf = rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(12.0, 55.0, 0.0),
+            rbx_dom_weak::types::CFrame::identity().orientation,
+        );
+        {
+            let mut sw = s.world_mut().unwrap();
+            sw.dm().set_prop_live(hrp, ustr("CFrame"), Variant::CFrame(new_cf));
+        }
+        c.world_mut().unwrap().time = 0.82;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = Some(Duration::from_micros(500));
+        {
+            let sw = s.world_mut().unwrap();
+            let mut live = vec![RepOp::Moved(hrp)];
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut live, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, live);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        let gated = map.gate_remotes(vec![RemoteMsg {
+            inst: remote,
+            target: Some(player),
+            kind: crate::runtime::RemoteKind::Event,
+            args: Vec::new(),
+        }]);
+        assert_eq!(gated.len(), 1, "reliable RemoteEvent must not stall behind streaming backlog");
+        assert_eq!(map.live_backlog(), 0, "live RepOp::Moved must drain on tick 1");
+        assert!(map.stream_backlog() > 500, "background streaming arrivals remain budgeted");
+        let client_x = c
+            .lua
+            .load("return workspace.Character.HumanoidRootPart.Position.X")
+            .eval::<f64>()
+            .unwrap();
+        assert!((client_x - 12.0).abs() < 0.05, "character move must apply on tick 1, got x={client_x}");
+    }
+
+    /// When `GameplayPaused` triggers after jumping into a new cell while
+    /// thousands of stale `StreamingTargetRadius` arrivals sit in `stream_queue`,
+    /// promoting `StreamingMinRadius` parts to `stream_urgent` clears
+    /// `GameplayPaused` immediately without draining stale target-radius parts first.
+    #[test]
+    fn min_radius_promotion_clears_gameplay_paused_ahead_of_stale_target_radius() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        assert!(!map.gameplay_paused());
+
+        // Populate 3,000 distant target-radius parts around x=256..556 (inside TargetRadius=1024,
+        // beyond MinRadius=64) and one min-radius part at x=768 (`Ring768`).
+        let mut stale_parts = Vec::with_capacity(3000);
+        {
+            let mut sw = s.world_mut().unwrap();
+            let ws = sw.d().workspace().unwrap();
+            sw.dm().set_prop_live(ws, ustr("StreamingTargetRadius"), Variant::Int32(1024));
+            stale_parts.push(RepOp::Prop(ws, "StreamingTargetRadius".into()));
+            for i in 0..3000 {
+                let x = 256.0 + (i % 30) as f32 * 10.0;
+                let z = (i / 30) as f32 * 4.0;
+                let p = sw.dm().dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("Stale{i}"))
+                        .with_property("Anchored", true)
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                rbx_dom_weak::types::Vector3::new(x, 0.0, z),
+                                rbx_dom_weak::types::CFrame::identity().orientation,
+                            )),
+                        ),
+                );
+                stale_parts.push(RepOp::Parent(p));
+            }
+            map.streaming.as_mut().unwrap().changed(sw.d(), &stale_parts);
+        }
+        // Step at x=0 with tiny budget so the 3,000 stale parts (and Ring768!) pile into `stream_queue`.
+        c.world_mut().unwrap().realtime = true;
+        c.world_mut().unwrap().time = 0.6;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = Some(Duration::from_micros(200));
+        {
+            let sw = s.world_mut().unwrap();
+            let mut empty = Vec::new();
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut empty, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, empty);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        assert!(map.stream_backlog() > 2000, "expected >2000 stale parts queued");
+
+        // Jump the character to x=768 where `Ring768` is in `StreamingMinRadius`.
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(768, 55, 0)").exec().unwrap();
+        let live_ops = ops(&s);
+        c.world_mut().unwrap().time = 0.8;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = None; // Use normal desktop streaming limits (urgent=6ms, bg=3.5ms).
+        {
+            let sw = s.world_mut().unwrap();
+            let mut live = live_ops;
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut live, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, live);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        assert!(
+            !map.gameplay_paused(),
+            "GameplayPaused must clear immediately on the tick min-radius parts are promoted"
+        );
+        c.lua.load("assert(workspace:FindFirstChild('Ring768') and not game.Players.Tester.GameplayPaused)").exec().unwrap();
+        assert!(
+            map.stream_backlog() > 500,
+            "stale target-radius parts should still remain budgeted in stream_queue (got {})",
+            map.stream_backlog()
+        );
     }
 }
