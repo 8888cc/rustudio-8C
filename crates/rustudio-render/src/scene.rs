@@ -4580,6 +4580,7 @@ mod tests {
 
     #[test]
     fn world_y_bounds_tracks_streaming_mutations_without_building_bvh() {
+        use rbx_dom_weak::types::Vector3;
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         let make = |doc: &mut Document, y: f32| {

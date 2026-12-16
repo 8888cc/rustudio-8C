@@ -8009,7 +8009,13 @@ mod layout_tests {
         out.textures_delta.clear();
 
         // Setting GroupTransparency > 0 must fall back to offscreen compositing.
-        doc.set_prop(cg, "GroupTransparency", Variant::Float32(0.4));
+        let gt_key = rbx_dom_weak::ustr("GroupTransparency");
+        doc.dom
+            .get_by_ref_mut(cg)
+            .unwrap()
+            .properties
+            .insert(gt_key, Variant::Float32(0.4));
+        doc.mark_prop(cg, gt_key);
         gui.sync_roots(&mut doc);
         draw_once(&mut gui, &doc);
         assert!(gui.canvas_groups.contains_key(&cg));
