@@ -778,6 +778,15 @@ impl RepMap {
             // the frame loop into an 80+ ms/frame (6 FPS) death spiral.
             #[cfg(target_arch = "wasm32")]
             let allowance = allowance.min(Duration::from_micros(if self.budget.catching_up() { 3500 } else { 3000 }));
+            // On desktop with active Workspace streaming arrivals, cap catch-up
+            // bursts so a single server tick never stalls for 83 ms and floods
+            // the local client, physics, and render snapshot in one frame.
+            #[cfg(not(target_arch = "wasm32"))]
+            let allowance = if self.streaming.is_some() && !self.queued_arrivals.is_empty() {
+                allowance.min(Duration::from_micros(if self.budget.catching_up() { 5000 } else { 4000 }))
+            } else {
+                allowance
+            };
             self.frame_allowance = Some(allowance);
         }
         self.frame_budget.or(self.frame_allowance).unwrap_or(Duration::MAX)
@@ -2163,9 +2172,10 @@ fn arrive(
         let Some(mut w) = client.world_mut() else {
             return false;
         };
-        // A fresh leaf BasePart under Workspace (or a Folder/Model inside it)
-        // has no client instance for existing joints or scripts to reference yet.
-        // Put it directly under `cp` and fire the same parent signals after
+        // A fresh passive BasePart (with optional visual/data leaf children)
+        // or small passive Folder/Model under Workspace has no client scripts,
+        // tools, joints, sounds, humanoids, or custom collision groups. Put it
+        // directly under `cp` and fire the exact same hierarchy signals after
         // remapping its properties, avoiding full set_parent_opts overhead.
         let direct_parent = w.d().workspace().is_some_and(|ws| {
             cp == ws
@@ -2174,12 +2184,9 @@ fn arrive(
         });
         let direct = map.streaming()
             && !parked
+            && !big
             && direct_parent
-            && server.dom.get_by_ref(r).is_some_and(|instance| {
-                instance.children().is_empty()
-                    && instance.class != "Terrain"
-                    && rustudio_core::doc::is_a(&instance.class, "BasePart")
-            });
+            && is_passive_stream_subtree(&server.dom, r);
         let copy = {
             let _sc = rustudio_core::bench::scope("rep_arr_copy");
             if big {
@@ -2202,9 +2209,15 @@ fn arrive(
         w.structure_changed = true;
         if let Some(c) = copy.filter(|_| direct) {
             w.dm().mark_tree(c);
-            // Direct insertion bypasses the normal reparent hook. A single
-            // part cast could already hit this leaf, but grid queries missed it.
-            crate::spatial_grid::on_streamed_leaf(&client.lua, w.d(), c);
+            // Direct insertion bypasses the normal reparent hook; register
+            // every newly inserted BasePart in the spatial grid.
+            for &part in new_refs {
+                if w.d().dom.get_by_ref(part).is_some_and(|i| {
+                    i.class != "Terrain" && rustudio_core::doc::is_a(&i.class, "BasePart")
+                }) {
+                    crate::spatial_grid::on_streamed_leaf(&client.lua, w.d(), part);
+                }
+            }
         }
         // A new instance: class, name, parent and every property.
         let bytes: u64 = new_refs
@@ -2218,7 +2231,8 @@ fn arrive(
     if let Some(c) = copy {
         if attached {
             let _sc = rustudio_core::bench::scope("rep_arr_notify");
-            client.notify_parent(c, Ref::none(), cp, vec![c]);
+            let descendants = created[first_created..].to_vec();
+            client.notify_parent(c, Ref::none(), cp, descendants);
         } else {
             let _sc = rustudio_core::bench::scope("rep_arr_parent");
             client.apply_parent_replicated(c, cp);
@@ -2229,6 +2243,102 @@ fn arrive(
     }
     if big {
         map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+    }
+    true
+}
+
+/// Whether `r` in `dom` is a provably passive streamed subtree (BasePart with
+/// purely visual/value leaf children, or a small Folder/Model of them) that
+/// needs none of `set_parent_opts`'s tool, joint, weld, script, sound, or
+/// custom-collision-group hooks when inserted directly under Workspace.
+fn is_passive_stream_subtree(dom: &rbx_dom_weak::WeakDom, r: Ref) -> bool {
+    const MAX_DIRECT_NODES: usize = 64;
+    let cg_key = ustr("CollisionGroup");
+    let has_custom_cg = |inst: &rbx_dom_weak::Instance| {
+        matches!(
+            inst.properties.get(&cg_key),
+            Some(Variant::String(s)) if !s.is_empty() && s != rustudio_core::collision_groups::DEFAULT
+        )
+    };
+    let is_passive_leaf = |class: &str| {
+        matches!(
+            class,
+            "SurfaceAppearance"
+                | "Decal"
+                | "Texture"
+                | "SpecialMesh"
+                | "BlockMesh"
+                | "CylinderMesh"
+                | "Attachment"
+                | "PointLight"
+                | "SpotLight"
+                | "SurfaceLight"
+                | "SelectionBox"
+                | "Highlight"
+                | "StringValue"
+                | "IntValue"
+                | "NumberValue"
+                | "BoolValue"
+                | "Color3Value"
+                | "Vector3Value"
+                | "BrickColorValue"
+                | "CFrameValue"
+                | "ObjectValue"
+        )
+    };
+    let Some(root) = dom.get_by_ref(r) else { return false };
+    let root_cls = root.class.as_str();
+    let root_is_part = root_cls != "Terrain" && rustudio_core::doc::is_a(root_cls, "BasePart");
+    if root_is_part {
+        if has_custom_cg(root) {
+            return false;
+        }
+        if root.children().is_empty() {
+            return true;
+        }
+        if root.children().len() >= MAX_DIRECT_NODES {
+            return false;
+        }
+        return root.children().iter().all(|&ch| {
+            dom.get_by_ref(ch)
+                .is_some_and(|ci| ci.children().is_empty() && is_passive_leaf(ci.class.as_str()))
+        });
+    }
+    if !matches!(root_cls, "Folder" | "Model") {
+        return false;
+    }
+    let mut stack = vec![r];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DIRECT_NODES {
+            return false;
+        }
+        let Some(inst) = dom.get_by_ref(cur) else { return false };
+        let cls = inst.class.as_str();
+        if matches!(cls, "Folder" | "Model") {
+            stack.extend_from_slice(inst.children());
+        } else if cls != "Terrain" && rustudio_core::doc::is_a(cls, "BasePart") {
+            if has_custom_cg(inst) {
+                return false;
+            }
+            for &ch in inst.children() {
+                visited += 1;
+                if visited > MAX_DIRECT_NODES {
+                    return false;
+                }
+                if !dom
+                    .get_by_ref(ch)
+                    .is_some_and(|ci| ci.children().is_empty() && is_passive_leaf(ci.class.as_str()))
+                {
+                    return false;
+                }
+            }
+        } else if inst.children().is_empty() && is_passive_leaf(cls) {
+            continue;
+        } else {
+            return false;
+        }
     }
     true
 }

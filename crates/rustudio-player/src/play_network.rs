@@ -1663,7 +1663,16 @@ impl Guest {
         is_focused: bool,
     ) -> Result<bool, String> {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
-        for _ in 0..recv_limit {
+        let recv_budget = game.fixed_dt.is_none().then(|| Duration::from_millis(4));
+        let recv_start = Instant::now();
+        for delivered in 0..recv_limit {
+            if delivered > 0 && game.play.is_some() {
+                if let Some(budget) = recv_budget {
+                    if recv_start.elapsed() >= budget {
+                        break;
+                    }
+                }
+            }
             let Some(msg) = self.link.recv()? else { break };
             self.deliver_msg(game, host, msg)?;
         }
