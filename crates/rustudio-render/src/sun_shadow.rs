@@ -370,10 +370,12 @@ pub struct SunShadows {
 
 impl SunShadows {
     /// `depth`: the square depth map the cascades are drawn into one at a
-    /// time (at least the largest scaled tile across).
-    pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView) -> Self {
+    /// time (at least the largest scaled tile across); `depth_side` is its
+    /// texel dimension so OOM-reduced depth maps stay in bounds.
+    pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView, depth_side: u32) -> Self {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let max_atlas = mech::SUN_SHADOW_ATLAS[0].max(mech::SUN_SHADOW_ATLAS[1]);
+        let max_tile = mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1);
         let mut scale = if max_atlas <= max_dim {
             1
         } else if max_atlas / 2 <= max_dim {
@@ -381,6 +383,9 @@ impl SunShadows {
         } else {
             4
         };
+        while (max_tile / scale).max(1) > depth_side.max(1) && scale < max_tile {
+            scale = scale.saturating_mul(2);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if rustudio_core::rustudio_settings::mobile_ui() {
@@ -396,27 +401,50 @@ impl SunShadows {
             // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~86 MB) on mobile unified memory.
             scale = scale.max(2);
         }
-        let tex = |label: &str, [w, h]: [u32; 2]| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: ATLAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+        let make_tex = |label: &str, [w, h]: [u32; 2]| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ATLAS_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         };
-        let side = (mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1) / scale).max(1);
-        let atlas_size = [
-            (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
-            (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
-        ];
-        let atlas_view = tex("sun shadow atlas", atlas_size);
-        let temp_view = tex("sun shadow blur", [side, side]);
+        let (atlas_view, temp_view) = loop {
+            let side = (max_tile / scale).max(1);
+            let atlas_size = [
+                (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
+                (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
+            ];
+            let can_shrink = side > 1 || atlas_size[0] > 1 || atlas_size[1] > 1;
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let atlas_tex = make_tex("sun shadow atlas", atlas_size);
+            let temp_tex = make_tex("sun shadow blur", [side, side]);
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("sun shadow atlas", &err.to_string());
+                if can_shrink {
+                    scale = scale.saturating_mul(2);
+                    continue;
+                }
+            } else if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "sun shadow atlas allocation failed (scale={scale}): {err}");
+                if can_shrink {
+                    scale = scale.saturating_mul(2);
+                    continue;
+                }
+            }
+            break (
+                atlas_tex.create_view(&Default::default()),
+                temp_tex.create_view(&Default::default()),
+            );
+        };
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
             size: CASCADES as u64 * PASS_STRIDE,

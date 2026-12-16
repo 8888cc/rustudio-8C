@@ -1797,7 +1797,7 @@ impl ScissorRect {
 /// `BrowserWebGpu`'s `GPUDevice.popErrorScope()` returns an async JS Promise
 /// that cannot resolve while the main thread blocks — so poll once and return
 /// `None` if pending instead of spinning forever.
-fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+pub(crate) fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
     let mut fut = std::pin::pin!(scope.pop());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     #[cfg(target_arch = "wasm32")]

@@ -221,7 +221,7 @@ impl LightShadows {
         // / 256 px big faces, matching Studio's 128-384 px charts) while
         // keeping the 160-block capacity (~174 MB total vs Studio's ~220-250 MB
         // local shadow budget).
-        let scale = if !reduced
+        let mut scale = if !reduced
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && !rustudio_core::rustudio_settings::weak_gpu()
             && caps.device_type != wgpu::DeviceType::Cpu
@@ -231,8 +231,7 @@ impl LightShadows {
         } else {
             1u32
         };
-        let side = if reduced { 1 } else { rustudio_core::mech::LSHADOW_ATLAS * scale };
-        let unit = rustudio_core::mech::LSHADOW_FACE * scale;
+        let mut disabled = reduced;
         let tex = |label: &str, side: u32, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -246,9 +245,54 @@ impl LightShadows {
             })
         };
         use wgpu::TextureUsages as U;
-        let moments_tex = tex("light shadow moments", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let (side, unit, moments_tex, statics_tex, work_texs) = loop {
+            let side = if disabled { 1 } else { rustudio_core::mech::LSHADOW_ATLAS * scale };
+            let unit = rustudio_core::mech::LSHADOW_FACE * scale;
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let moments_tex = tex("light shadow moments", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let statics_tex = tex("light shadow statics", side, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+            let work_texs = if disabled {
+                None
+            } else {
+                let work_side = (unit * 2) * LSHADOW_BLUR_GRID;
+                let lin_tex = tex(
+                    "light shadow work lin",
+                    work_side,
+                    LSHADOW_LIN_FORMAT,
+                    U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
+                );
+                let depth_tex = tex("light shadow work depth", work_side, DEPTH_FORMAT, U::RENDER_ATTACHMENT);
+                let blur_tex = tex("light shadow blur", work_side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+                Some((lin_tex, depth_tex, blur_tex))
+            };
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("light shadow atlas", &err.to_string());
+                if !disabled && scale > 1 {
+                    scale = 1;
+                    continue;
+                }
+                if !disabled {
+                    disabled = true;
+                    continue;
+                }
+            } else if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "light shadow atlas allocation failed (scale={scale}, disabled={disabled}): {err}");
+                if !disabled && scale > 1 {
+                    scale = 1;
+                    continue;
+                }
+                if !disabled {
+                    disabled = true;
+                    continue;
+                }
+            }
+            break (side, unit, moments_tex, statics_tex, work_texs);
+        };
         let moments_view = moments_tex.create_view(&Default::default());
-        let statics_tex = tex("light shadow statics", side, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -256,20 +300,9 @@ impl LightShadows {
             ..Default::default()
         });
         let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
-        let work = if reduced {
-            None
-        } else {
-            let work_side = (unit * 2) * LSHADOW_BLUR_GRID;
-            let lin_tex = tex(
-                "light shadow work lin",
-                work_side,
-                LSHADOW_LIN_FORMAT,
-                U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
-            );
+        let work = if let Some((lin_tex, depth_tex, blur_tex)) = work_texs {
             let lin_view = lin_tex.create_view(&Default::default());
-            let depth_view = tex("light shadow work depth", work_side, DEPTH_FORMAT, U::RENDER_ATTACHMENT)
-                .create_view(&Default::default());
-            let blur_tex = tex("light shadow blur", work_side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let depth_view = depth_tex.create_view(&Default::default());
             let blur_view = blur_tex.create_view(&Default::default());
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("light shadow blur passes"),
@@ -402,6 +435,8 @@ impl LightShadows {
             let h_pipe = make_pipe("light shadow blur h", "fs_h", &[Some(&h_bgl)]);
             let v_pipe = make_pipe("light shadow blur v", "fs_v", &[Some(&pass_bgl), Some(&v_bgl)]);
             Some(LShadowWork { lin_tex, lin_view, depth_view, _blur_tex: blur_tex, blur_view, buf, h_bg, pass_bg, v_bg, h_pipe, v_pipe })
+        } else {
+            None
         };
         let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light shadow slots"),
@@ -460,7 +495,7 @@ impl LightShadows {
             planner: Default::default(),
             atlas: crate::lshadow::Atlas::new((side / (unit * 3)) as usize, (side / (unit * 2)) as usize),
             sizes: Vec::new(),
-            disabled: reduced,
+            disabled,
         }
     }
 
@@ -1773,6 +1808,50 @@ mod gpu_tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    #[test]
+    fn failed_sky_or_material_allocation_never_poisons_globals_bg() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: failed_sky_or_material_allocation_never_poisons_globals_bg skipped");
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+
+        // Start with a valid 4x4 skybox.
+        let mipped_face_len: usize = (0..mip_levels(4, 4))
+            .map(|l| ((4 >> l).max(1) as usize).pow(2) * 4)
+            .sum();
+        let valid_sky = vec![128u8; mipped_face_len * 6];
+        r.set_sky(&device, &queue, 4, Some(&valid_sky));
+        assert_eq!(r.sky_size, 4);
+
+        // Exceeding device limits forces texture creation to fail inside the
+        // error scope; MaterialArrays::try_with_params must return Err and
+        // return the caller's params untouched without leaking validation errors.
+        let too_big = device.limits().max_texture_dimension_2d.saturating_mul(2).max(65536);
+        let (param_layers, params) = MaterialArrays::default_params(false);
+        let expected_len = params.len();
+        let err = MaterialArrays::try_with_params(&device, too_big, 4, param_layers, params);
+        let Ok((returned_params, _)) = err.map_or_else(Ok, |_| Err(())) else {
+            panic!("oversized MaterialArrays allocation must fail");
+        };
+        assert_eq!(returned_params.len(), expected_len);
+
+        // An oversized cubemap allocation must fail inside try_cube_view_mipped
+        // without issuing invalid write_texture/create_view calls or poisoning globals.
+        assert!(Renderer::try_cube_view_mipped(&device, &queue, too_big, &[]).is_err());
+
+        // Existing sky state and globals_bg remain valid and usable.
+        assert_eq!(r.sky_size, 4);
+        r.rebind_globals(&device);
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
     use super::gpu_check::build_and_draw;
 
 }
@@ -1792,6 +1871,51 @@ mod sky_env_tests {
         ] {
             assert_eq!(reflection_base_mip(size), expected, "face size {size}");
         }
+    }
+
+    #[test]
+    fn slice_cube_mips_drops_top_levels_preserving_face_order_and_tail() {
+        // Distinct per-face solid colours so slicing proves every face keeps its own mips.
+        let size = 32u32;
+        let faces: [Vec<u8>; 6] = std::array::from_fn(|f| {
+            [f as u8 * 40 + 10, 200 - f as u8 * 20, 50 + f as u8 * 15, 255]
+                .repeat((size * size) as usize)
+        });
+        let full = cube_mips(size, &faces);
+        let full_face_len = full.len() / 6;
+
+        let (half_size, half) = slice_cube_mips(size, &full, 1).expect("skip 1 mip");
+        assert_eq!(half_size, 16);
+        let skip1 = (size * size * 4) as usize;
+        let expected_half_face = full_face_len - skip1;
+        assert_eq!(half.len(), 6 * expected_half_face);
+        for f in 0..6 {
+            assert_eq!(
+                &half[f * expected_half_face..(f + 1) * expected_half_face],
+                &full[f * full_face_len + skip1..(f + 1) * full_face_len],
+            );
+        }
+
+        // Skipping >= mip_levels or truncated buffers returns None cleanly.
+        assert!(slice_cube_mips(size, &full, mip_levels(size, size)).is_none());
+        assert!(slice_cube_mips(size, &full[..full.len() - 1], 1).is_none());
+        assert!(slice_cube_mips(0, &full, 0).is_none());
+    }
+
+    #[test]
+    fn material_grow_candidates_step_down_on_initial_grow_and_tighten_on_regrow() {
+        // Initial grow from 1x1 placeholder tries requested size/cap, then tight cap,
+        // then halved sizes down to 128 px.
+        assert_eq!(
+            material_grow_candidates(1, 1024, 1, 4),
+            vec![(1024, 4), (1024, 1), (512, 1), (256, 1), (128, 1)],
+        );
+        // Existing array preserves its layer size so copy_layers remains valid,
+        // falling back from power-of-two capacity to exact needed layers.
+        assert_eq!(
+            material_grow_candidates(512, 512, 5, 8),
+            vec![(512, 8), (512, 5)],
+        );
     }
 
     #[test]
@@ -3136,7 +3260,6 @@ impl MaterialArrays {
     }
 
     fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
-        // (OpenGL: a one-layer array would be made a plain 2D texture)
         let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
         let make = |label, format| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -3188,6 +3311,77 @@ impl MaterialArrays {
             params,
             params_buf,
         }
+    }
+
+    /// Allocates material arrays inside `OutOfMemory` + `Validation` error
+    /// scopes so a failed grow never replaces valid arrays or poisons
+    /// `globals_bg` (which would drop every viewport command buffer).
+    fn try_with_params(
+        device: &wgpu::Device,
+        size: u32,
+        capacity: u32,
+        param_layers: usize,
+        params: Vec<[f32; 4]>,
+    ) -> Result<Self, (Vec<[f32; 4]>, String)> {
+        let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let make = |label, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: mip_levels(size, size),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let albedo = make("material albedo", wgpu::TextureFormat::Rgba8Unorm);
+        let surface = make("material surface", wgpu::TextureFormat::Rgba8Unorm);
+        let emission = make("material emission and tint", wgpu::TextureFormat::Rg8Unorm);
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            return Err((params, err.to_string()));
+        }
+        if let Some(err) = val_err {
+            return Err((params, err.to_string()));
+        }
+        let view = |t: &wgpu::Texture| {
+            t.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        };
+        Ok(MaterialArrays {
+            albedo_view: view(&albedo),
+            surface_view: view(&surface),
+            emission_view: view(&emission),
+            albedo,
+            surface,
+            emission,
+            size,
+            capacity,
+            layers: Default::default(),
+            cpu: Vec::new(),
+            param_layers,
+            params,
+            params_buf,
+        })
     }
 
     /// Copies `from`'s first `layers` layers (every mip) into these arrays.
@@ -5496,6 +5690,9 @@ pub struct Renderer {
     /// A layer was put off by that budget: the parts waiting on it are
     /// resolved again next frame (`take_material_deferred`).
     material_deferred: bool,
+    /// Frames to wait before retrying `MaterialArrays` growth after an OOM
+    /// failure, preventing per-frame OOM retry thrashing.
+    material_oom_cooldown: u32,
     /// Size of the loaded skybox faces (0 = none, draw the gradient).
     pub sky_size: u32,
     /// 1×1 black: the emissive mask of textures without one.
@@ -5909,20 +6106,41 @@ impl Renderer {
         {
             shadow_side = shadow_side.min(1024);
         }
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sun shadow map"),
-            size: wgpu::Extent3d {
-                width: shadow_side,
-                height: shadow_side,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let (shadow_tex, shadow_side) = loop {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sun shadow map"),
+                size: wgpu::Extent3d {
+                    width: shadow_side,
+                    height: shadow_side,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("sun shadow map", &err.to_string());
+                if shadow_side > 1 {
+                    shadow_side = (shadow_side / 2).max(1);
+                    continue;
+                }
+            } else if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "sun shadow map allocation failed ({shadow_side}): {err}");
+                if shadow_side > 1 {
+                    shadow_side = (shadow_side / 2).max(1);
+                    continue;
+                }
+            }
+            break (tex, shadow_side);
+        };
         let shadow_view = shadow_tex.create_view(&Default::default());
         let [lg_x, lg_y, lg_z] = crate::lightgrid::dims().map(|n| n as u32);
         let lightgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -6032,7 +6250,7 @@ impl Renderer {
             lshadow_disabled,
             storage_lights,
         );
-        let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
+        let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view, shadow_side);
         // Studio's scene environment probe (env_probe.rs): binding 13 is its
         // current slot, 21 the slot it blends to.
         let probe = env_probe_gpu::ProbeGpu::new(device, queue, startup_samples(&caps), DEPTH_FORMAT, std::mem::size_of::<Globals>() as u64);
@@ -6578,6 +6796,7 @@ impl Renderer {
             materials,
             material_uploads: 0,
             material_deferred: false,
+            material_oom_cooldown: 0,
             sky_size: 0,
             meshes,
             free_skin_slots: Vec::new(),
@@ -7383,11 +7602,42 @@ impl Renderer {
     /// Sets Studio's indoor environment cube (textures/sky/indoor512, faces
     /// in wgpu's cube order like `set_sky`).
     pub fn set_indoor(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: u32, faces: &[Vec<u8>; 6]) {
-        let (_, view) = Self::cube_view(device, queue, size, faces);
-        self.indoor_view = view;
-        // Both probe slots start as this cube (env_probe_gpu fill_default).
-        self.probe.fill_default(device, queue, &self.indoor_view, size);
-        self.rebind_globals(device);
+        if size == 0 {
+            return;
+        }
+        let mipped = cube_mips(size, faces);
+        let levels = mip_levels(size, size);
+        let start_skip = if crate::gpu_health::oom_seen() && size > 128 {
+            (size / 128).trailing_zeros().min(levels.saturating_sub(1))
+        } else {
+            0
+        };
+        for skip in start_skip..levels {
+            let (try_size, try_data): (u32, std::borrow::Cow<'_, [u8]>) = if skip == 0 {
+                (size, std::borrow::Cow::Borrowed(&mipped))
+            } else {
+                let Some((s, sliced)) = slice_cube_mips(size, &mipped, skip) else {
+                    break;
+                };
+                (s, std::borrow::Cow::Owned(sliced))
+            };
+            match Self::try_cube_view_mipped(device, queue, try_size, &try_data) {
+                Ok((_, view)) => {
+                    self.indoor_view = view;
+                    // Both probe slots start as this cube (env_probe_gpu fill_default).
+                    self.probe.fill_default(device, queue, &self.indoor_view, try_size);
+                    self.rebind_globals(device);
+                    return;
+                }
+                Err(err) => {
+                    egui_wgpu::prewarm::disable_after_oom();
+                    crate::gpu_health::mark_oom("indoor sky", &err);
+                    if try_size <= 32 {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// A cube texture from six square RGBA8 faces in wgpu's order
@@ -7403,6 +7653,77 @@ impl Renderer {
         // on rough parts reads a blurred level (shader.wgsl sky_rough).
         let data = cube_mips(size, faces);
         Self::cube_view_mipped(device, queue, size, &data)
+    }
+
+    /// Allocates a mipped cubemap inside `OutOfMemory` + `Validation` error
+    /// scopes before writing face/mip data, so an OOM never floods
+    /// `Queue::write_texture` validation errors or poisons `globals_bg`.
+    fn try_cube_view_mipped(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: u32,
+        data: &[u8],
+    ) -> Result<(wgpu::Texture, wgpu::TextureView), String> {
+        let levels = mip_levels(size, size);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sky"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            return Err(err.to_string());
+        }
+        if let Some(err) = val_err {
+            return Err(err.to_string());
+        }
+        let mut offset = 0usize;
+        for face in 0..6u32 {
+            for mip in 0..levels {
+                let side = (size >> mip).max(1);
+                let bytes = (side as usize) * (side as usize) * 4;
+                let Some(slice) = data.get(offset..offset + bytes) else {
+                    break;
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: face },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    slice,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * 4),
+                        rows_per_image: Some(side),
+                    },
+                    wgpu::Extent3d {
+                        width: side,
+                        height: side,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                offset += bytes;
+            }
+        }
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        Ok((tex, view))
     }
 
     /// A cube texture from faces already with their mip chains (cube_mips).
@@ -7539,12 +7860,14 @@ impl Renderer {
     /// A = legacy baked-albedo diffuse; neutral `[128, 128, 128, 128]`), using
     /// pre-authored DDS mip levels when provided so far-distance mips fade to
     /// flat neutral without cross-band bleeding.
-    fn studs_texture_mips(
+    fn try_studs_texture_mips(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mips: &[rustudio_core::texture::Rgba],
-    ) -> wgpu::TextureView {
-        let top = &mips[0];
+    ) -> Result<wgpu::TextureView, String> {
+        let Some(top) = mips.first() else {
+            return Err("empty studs mip chain".to_string());
+        };
         let (w, h) = (top.width, top.height);
         let levels = mip_levels(w, h) as usize;
         let mut data = Vec::new();
@@ -7565,6 +7888,69 @@ impl Renderer {
             // Skip `last` itself since it was already appended above.
             data.extend_from_slice(&tail[last.pixels.len()..]);
         }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("studs"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            return Err(err.to_string());
+        }
+        if let Some(err) = val_err {
+            return Err(err.to_string());
+        }
+        let mut offset = 0usize;
+        for mip in 0..levels {
+            let mw = (w >> mip).max(1);
+            let mh = (h >> mip).max(1);
+            let bytes = (mw as usize) * (mh as usize) * 4;
+            let Some(slice) = data.get(offset..offset + bytes) else {
+                break;
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                slice,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(mh),
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            offset += bytes;
+        }
+        Ok(tex.create_view(&Default::default()))
+    }
+
+    fn studs_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> wgpu::TextureView {
         device
             .create_texture_with_data(
                 queue,
@@ -7575,7 +7961,7 @@ impl Renderer {
                         height: h,
                         depth_or_array_layers: 1,
                     },
-                    mip_level_count: levels as u32,
+                    mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -7583,24 +7969,9 @@ impl Renderer {
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                &data,
+                rgba,
             )
             .create_view(&Default::default())
-    }
-
-    fn studs_texture(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        w: u32,
-        h: u32,
-        rgba: &[u8],
-    ) -> wgpu::TextureView {
-        let top = rustudio_core::texture::Rgba {
-            width: w,
-            height: h,
-            pixels: rgba.to_vec(),
-        };
-        Self::studs_texture_mips(device, queue, &[top])
     }
 
     /// Legacy surface atlas (128 px wide, four 512 px bands: studs, weld,
@@ -7614,8 +7985,16 @@ impl Renderer {
         if mips.is_empty() {
             return;
         }
-        self.studs_view = Self::studs_texture_mips(device, queue, mips);
-        self.rebind_globals(device);
+        match Self::try_studs_texture_mips(device, queue, mips) {
+            Ok(view) => {
+                self.studs_view = view;
+                self.rebind_globals(device);
+            }
+            Err(err) => {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("studs", &err);
+            }
+        }
     }
 
     /// Uploads a single top-level legacy surface atlas (generates mip tail).
@@ -7627,8 +8006,12 @@ impl Renderer {
         h: u32,
         rgba: &[u8],
     ) {
-        self.studs_view = Self::studs_texture(device, queue, w, h, rgba);
-        self.rebind_globals(device);
+        let top = rustudio_core::texture::Rgba {
+            width: w,
+            height: h,
+            pixels: rgba.to_vec(),
+        };
+        self.set_studs_mips(device, queue, &[top]);
     }
 
     /// Replaces one terrain chunk's triangles (none = the chunk goes).
@@ -7975,12 +8358,9 @@ impl Renderer {
             self.material_deferred = true;
             return -1;
         }
-        self.material_uploads += 1;
         let layer = self.materials.cpu.len() as u32;
-        self.materials.cpu.push(maps.clone());
-        self.materials.layers.insert(maps.pack, layer);
-        let low_vram = crate::gpu_caps::is_low_vram_global();
-        let target_size = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let low_vram = crate::gpu_caps::is_low_vram_global() || crate::gpu_health::oom_seen();
+        let mut target_size = if cfg!(any(target_os = "ios", target_os = "android")) {
             // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
             crate::matpack::LAYER_SIZE
         } else if low_vram {
@@ -7990,7 +8370,19 @@ impl Renderer {
         } else {
             crate::matpack::LAYER_SIZE
         };
-        if layer >= self.materials.capacity || self.materials.size != target_size {
+        // Keep the existing compacted size once MaterialArrays has already grown
+        // under memory pressure so copy_layers remains valid and we never jump
+        // back up into OOM.
+        if self.materials.size > 1 && low_vram {
+            target_size = self.materials.size.min(target_size);
+        }
+        let needs_grow = layer >= self.materials.capacity || self.materials.size != target_size;
+        if needs_grow && self.material_oom_cooldown > 0 {
+            self.material_oom_cooldown -= 1;
+            return -1;
+        }
+        self.material_uploads += 1;
+        if needs_grow {
             let _grow = rustudio_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
             let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
@@ -7998,9 +8390,34 @@ impl Renderer {
             } else {
                 need.next_power_of_two().max(4)
             };
+            let candidates = material_grow_candidates(self.materials.size, target_size, need, cap);
             let param_layers = self.materials.param_layers;
-            let params = std::mem::take(&mut self.materials.params);
-            let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);
+            let mut result: Result<MaterialArrays, Vec<[f32; 4]>> = Err(std::mem::take(&mut self.materials.params));
+            for (try_size, try_cap) in candidates {
+                let params = match result {
+                    Ok(_) => break,
+                    Err(p) => p,
+                };
+                match MaterialArrays::try_with_params(device, try_size, try_cap, param_layers, params) {
+                    Ok(grown) => {
+                        result = Ok(grown);
+                        break;
+                    }
+                    Err((returned_params, err)) => {
+                        egui_wgpu::prewarm::disable_after_oom();
+                        crate::gpu_health::mark_oom("material arrays", &err);
+                        result = Err(returned_params);
+                    }
+                }
+            }
+            let mut grown = match result {
+                Ok(grown) => grown,
+                Err(params) => {
+                    self.materials.params = params;
+                    self.material_oom_cooldown = 120;
+                    return -1;
+                }
+            };
             grown.layers = std::mem::take(&mut self.materials.layers);
             grown.cpu = std::mem::take(&mut self.materials.cpu);
             // Ensure any pending GPU mipmaps on existing layers are materialized
@@ -8022,6 +8439,8 @@ impl Renderer {
             drop(old);
             self.rebind_globals(device);
         }
+        self.materials.cpu.push(maps.clone());
+        self.materials.layers.insert(maps.pack, layer);
         let _upload = rustudio_core::bench::scope("mat_layer_upload");
         self.materials.upload(queue, layer, &pixels, &mut self.pending_mips);
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
@@ -8073,25 +8492,63 @@ impl Renderer {
         self.sky_base_raw = None;
         match mipped {
             Some(f) if size > 0 => {
-                let (tex, view) = Self::cube_view_mipped(device, queue, size, f);
+                let levels = mip_levels(size, size);
+                let start_skip = if crate::gpu_health::oom_seen() && size > 256 {
+                    (size / 256).trailing_zeros().min(levels.saturating_sub(1))
+                } else {
+                    0
+                };
+                let mut uploaded = None;
+                for skip in start_skip..levels {
+                    let (try_size, try_data): (u32, std::borrow::Cow<'_, [u8]>) = if skip == 0 {
+                        (size, std::borrow::Cow::Borrowed(f))
+                    } else {
+                        let Some((s, sliced)) = slice_cube_mips(size, f, skip) else {
+                            break;
+                        };
+                        (s, std::borrow::Cow::Owned(sliced))
+                    };
+                    match Self::try_cube_view_mipped(device, queue, try_size, &try_data) {
+                        Ok((tex, view)) => {
+                            uploaded = Some((tex, view, try_size, try_data));
+                            break;
+                        }
+                        Err(err) => {
+                            egui_wgpu::prewarm::disable_after_oom();
+                            crate::gpu_health::mark_oom("sky", &err);
+                            if try_size <= 32 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some((tex, view, actual_size, actual_data)) = uploaded else {
+                    // Keep the existing valid `sky_tex`/`sky_view` so `globals_bg`
+                    // stays valid and the viewport keeps rendering.
+                    return;
+                };
                 self.sky_tex = tex;
                 self.sky_view = view;
-                self.sky_size = size;
+                self.sky_size = actual_size;
                 let pre = rustudio_core::mech::ENV_PREFILTER_SIZE;
-                if size >= pre * 2 {
-                    let levels = mip_levels(size, size) as usize;
-                    let base = reflection_base_mip(size) as usize;
-                    let w = (size >> base) as usize;
-                    let face_len: usize = (0..levels).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
-                    let base_off: usize = (0..base).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
+                if actual_size >= pre * 2 {
+                    let actual_levels = mip_levels(actual_size, actual_size) as usize;
+                    let base = reflection_base_mip(actual_size) as usize;
+                    let w = (actual_size >> base) as usize;
+                    let face_len: usize = (0..actual_levels)
+                        .map(|l| ((actual_size >> l).max(1) as usize).pow(2) * 4)
+                        .sum();
+                    let base_off: usize = (0..base)
+                        .map(|l| ((actual_size >> l).max(1) as usize).pow(2) * 4)
+                        .sum();
                     let bytes = w * w * 4;
                     // (a face size that isn't 128 x a power of two has no
                     // 128px level: no prefiltered environment for it)
-                    if w == pre as usize && f.len() >= 6 * face_len {
+                    if w == pre as usize && actual_data.len() >= 6 * face_len {
                         let mut raw = Vec::with_capacity(6 * bytes);
                         for face in 0..6 {
                             let o = face * face_len + base_off;
-                            raw.extend_from_slice(&f[o..o + bytes]);
+                            raw.extend_from_slice(&actual_data[o..o + bytes]);
                         }
                         self.sky_base_raw = Some(std::sync::Arc::new(raw));
                     }
@@ -8257,28 +8714,57 @@ impl Renderer {
             *cached_view = None;
             return changed;
         }
-        let view = device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: img.width,
-                        height: img.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &img.pixels,
-            )
-            .create_view(&Default::default());
-        *cached_view = Some(view);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom(label, &err.to_string());
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "{label} allocation failed ({}x{}): {err}", img.width, img.height);
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &img.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(img.width * 4),
+                rows_per_image: Some(img.height),
+            },
+            wgpu::Extent3d {
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        *cached_view = Some(tex.create_view(&Default::default()));
         true
     }
 
@@ -8677,8 +9163,10 @@ impl Renderer {
         if samples > 1 {
             self.msaa_unavailable = true;
         }
-        // Reclaim optional mip caches, inactive sample-count passes, and old
-        // full-res targets so the 1× fallback allocation actually has room.
+        // Reclaim speculative prewarm textures, optional mip caches, inactive
+        // sample-count passes, and old full-res targets so the 1× fallback
+        // allocation actually has room.
+        egui_wgpu::prewarm::disable_after_oom();
         for pass in self.world_gui.iter_mut().flatten() {
             pass.purge_mips();
         }
@@ -13428,47 +13916,40 @@ impl Renderer {
         let mut need_rebind = false;
         if self.materials.size > 1 || self.materials.capacity > 1 || !self.materials.layers.is_empty() {
             let full_mat = self.materials.param_layers == MAT_PARAM_LAYERS;
-            let fresh = MaterialArrays::new(device, 1, 1, full_mat);
-            let old = std::mem::replace(&mut self.materials, fresh);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                old.albedo.destroy();
-                old.surface.destroy();
-                old.emission.destroy();
-                old.params_buf.destroy();
+            let (param_layers, params) = MaterialArrays::default_params(full_mat);
+            if let Ok(fresh) = MaterialArrays::try_with_params(device, 1, 1, param_layers, params) {
+                let old = std::mem::replace(&mut self.materials, fresh);
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                {
+                    old.albedo.destroy();
+                    old.surface.destroy();
+                    old.emission.destroy();
+                    old.params_buf.destroy();
+                }
+                drop(old);
+                need_rebind = true;
             }
-            drop(old);
-            need_rebind = true;
         }
         self.material_uploads = 0;
         self.material_deferred = false;
+        self.material_oom_cooldown = 0;
 
         // Release a loaded skybox cubemap (up to ~32 MiB) back to a 1x1 stub.
         if self.sky_size > 0 || self.sky_base_raw.is_some() {
-            let (sky_tex, sky_view) = Self::cube_view(
-                device,
-                queue,
-                1,
-                &[
-                    vec![255u8; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                ],
-            );
-            let old_sky = std::mem::replace(&mut self.sky_tex, sky_tex);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            old_sky.destroy();
-            drop(old_sky);
-            self.sky_view = sky_view;
-            self.sky_size = 0;
-            self.sky_base_raw = None;
-            self.sky_env_key = None;
-            self.sky_env_job = None;
-            self.sky_gen = self.sky_gen.wrapping_add(1);
-            need_rebind = true;
+            let stub = [255u8; 6 * 4];
+            if let Ok((sky_tex, sky_view)) = Self::try_cube_view_mipped(device, queue, 1, &stub) {
+                let old_sky = std::mem::replace(&mut self.sky_tex, sky_tex);
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                old_sky.destroy();
+                drop(old_sky);
+                self.sky_view = sky_view;
+                self.sky_size = 0;
+                self.sky_base_raw = None;
+                self.sky_env_key = None;
+                self.sky_env_job = None;
+                self.sky_gen = self.sky_gen.wrapping_add(1);
+                need_rebind = true;
+            }
         }
         self.sun_tex_bg = None;
         self.sun_tex_view = None;
@@ -14013,6 +14494,63 @@ pub fn cube_mips(size: u32, faces: &[Vec<u8>; 6]) -> Vec<u8> {
     }
     debug_assert_eq!(dst, face_len);
     data
+}
+
+/// Drops the top `skip_mips` levels from each face of a layer-major mipped
+/// RGBA8 cubemap (from `cube_mips`), returning `(size >> skip_mips, sliced)`
+/// for OOM fallback without CPU resampling.
+fn slice_cube_mips(size: u32, data: &[u8], skip_mips: u32) -> Option<(u32, Vec<u8>)> {
+    let levels = mip_levels(size, size);
+    if size == 0 || skip_mips >= levels {
+        return None;
+    }
+    let new_size = (size >> skip_mips).max(1);
+    let full_face_len: usize = (0..levels)
+        .map(|l| ((size >> l).max(1) as usize).pow(2) * 4)
+        .sum();
+    let skip_bytes: usize = (0..skip_mips)
+        .map(|l| ((size >> l).max(1) as usize).pow(2) * 4)
+        .sum();
+    if data.len() < 6 * full_face_len || skip_bytes >= full_face_len {
+        return None;
+    }
+    let kept_face_len = full_face_len - skip_bytes;
+    let mut out = Vec::with_capacity(6 * kept_face_len);
+    for face in 0..6 {
+        let start = face * full_face_len + skip_bytes;
+        let end = (face + 1) * full_face_len;
+        out.extend_from_slice(&data[start..end]);
+    }
+    Some((new_size, out))
+}
+
+/// Ordered `(size, capacity)` attempts for growing `MaterialArrays` under
+/// memory pressure: tries the requested `(target_size, cap)` first, then
+/// tighter capacity and (on initial growth from the 1×1 placeholder) smaller
+/// mip-aligned face sizes down to 128 px.
+fn material_grow_candidates(cur_size: u32, target_size: u32, need: u32, cap: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(6);
+    let mut push_unique = |pair: (u32, u32)| {
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+    let target_size = target_size.max(1);
+    let need = need.max(1);
+    let cap = cap.max(need);
+    push_unique((target_size, cap));
+    if cur_size <= 1 {
+        push_unique((target_size, need));
+        let mut s = target_size / 2;
+        while s >= 128 {
+            push_unique((s, need));
+            s /= 2;
+        }
+    } else {
+        // Existing layers are copied via `copy_layers`, which preserves `cur_size`.
+        push_unique((cur_size, need));
+    }
+    out
 }
 
 /// Match env_sky_lod in shader.wgsl. A 900px sky has ten levels, so the
