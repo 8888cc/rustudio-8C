@@ -438,8 +438,9 @@ pub(crate) struct Guest {
     link_nocollide: rustc_hash::FxHashSet<Ref>,
     /// Replicated wire `Ref`s whose client `Material` differs from the mirror's.
     link_materials: rustc_hash::FxHashMap<Ref, u32>,
-    /// Whether `Reader::ClientPhysics` marks have been initialized on the client doc.
-    link_scanned: bool,
+    /// Replicated anchored wire `Ref`s whose client `(CFrame, Size)` differs
+    /// from the mirror's.
+    link_moved: rustc_hash::FxHashMap<Ref, (Xform, Vec3)>,
     /// Last replicated `Tool` observed parented under `LocalPlayer.Character`
     /// on this guest (drives client `Equipped` / `Unequipped` signals).
     guest_equipped_tool: Option<Ref>,
@@ -486,7 +487,7 @@ impl Guest {
             link_hidden: Default::default(),
             link_nocollide: Default::default(),
             link_materials: Default::default(),
-            link_scanned: false,
+            link_moved: Default::default(),
             guest_equipped_tool: None,
             local_avatar: None,
             latest_server_frame: None,
@@ -599,18 +600,22 @@ impl Network {
                             }
                             r
                         };
-                        game.shown_front();
                         if let Err(e) = result {
-                            game.info(format!("Play peer {} left ({e})", peer.id));
-                            if let Some(s) = game.play.as_mut() {
-                                peer.bodies.release(s);
-                                if s.client_count <= 1 {
-                                    s.physics.clear_remote_client_link();
+                            {
+                                let Game { doc, play, .. } = game;
+                                if let Some(s) = play.as_mut() {
+                                    peer.bodies.release(s);
+                                    if s.client_count <= 1 {
+                                        s.physics.clear_remote_client_link(doc);
+                                    }
                                 }
                             }
+                            game.shown_front();
+                            game.info(format!("Play peer {} left ({e})", peer.id));
                             game.remove_play_client(slot, host);
                             return false;
                         }
+                        game.shown_front();
                         true
                     });
                 }
@@ -686,18 +691,22 @@ pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         if result.is_ok() && !actions.is_empty() {
             game.apply_peer_actions(actions);
         }
-        game.shown_front();
         if let Err(e) = result {
-            game.info(format!("Play peer {} left ({e})", peer.id));
-            if let Some(s) = game.play.as_mut() {
-                peer.bodies.release(s);
-                if s.client_count <= 1 {
-                    s.physics.clear_remote_client_link();
+            {
+                let Game { doc, play, .. } = game;
+                if let Some(s) = play.as_mut() {
+                    peer.bodies.release(s);
+                    if s.client_count <= 1 {
+                        s.physics.clear_remote_client_link(doc);
+                    }
                 }
             }
+            game.shown_front();
+            game.info(format!("Play peer {} left ({e})", peer.id));
             game.remove_play_client(slot, host);
             return false;
         }
+        game.shown_front();
         true
     });
 }
@@ -1288,6 +1297,10 @@ impl Guest {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
+        // Baseline `ClientPhysics` marks before any LocalScript starts so
+        // one-shot frame-1 edits (CFrame/Size/CanCollide/Material/Parent) are
+        // observed on the very first `collect_client_link_sync`.
+        client.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
         let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
@@ -2140,7 +2153,8 @@ impl Guest {
                 let empty = sync.hidden.is_empty()
                     && sync.statics.is_empty()
                     && sync.proxies.is_empty()
-                    && sync.materials.is_empty();
+                    && sync.materials.is_empty()
+                    && sync.moved.is_empty();
                 if (!empty || self.last_link_sync.is_some()) && self.last_link_sync.as_ref() != Some(&sync) {
                     self.link.send(ToHost::ClientLinkSync(Box::new(sync.clone())), false)?;
                     self.last_link_sync = if empty { None } else { Some(sync) };
@@ -2235,9 +2249,9 @@ impl Guest {
         }
     }
 
-    /// Incrementally collects replicated parts hidden or set `CanCollide=false`
-    /// on the client and nearby client-local colliders from `ClientSim` for
-    /// `ToHost::ClientLinkSync`.
+    /// Incrementally collects replicated parts hidden, set `CanCollide=false`,
+    /// or locally moved/resized on the client plus nearby client-local
+    /// colliders from `ClientSim` for `ToHost::ClientLinkSync`.
     fn collect_client_link_sync(
         &mut self,
         game: &mut Game,
@@ -2252,17 +2266,23 @@ impl Guest {
         };
         let can_collide = ustr("CanCollide");
         let material_key = ustr("Material");
+        let cframe_key = ustr("CFrame");
+        let size_key = ustr("Size");
+        let anchored_key = ustr("Anchored");
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
         let mut mat_parts: Vec<Ref> = Vec::new();
+        let mut moved_parts: Vec<Ref> = Vec::new();
         let mut all = false;
-        if !self.link_scanned {
-            self.link_scanned = true;
-            cd.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
-        } else if !cd.visit_marks_for(rustudio_core::doc::Reader::ClientPhysics, |m| match *m {
+        if !cd.visit_marks_for(rustudio_core::doc::Reader::ClientPhysics, |m| match *m {
             rustudio_core::doc::Mark::Tree(c) => trees.push(c),
             rustudio_core::doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
             rustudio_core::doc::Mark::Prop(c, name) if name == material_key => mat_parts.push(c),
+            rustudio_core::doc::Mark::Prop(c, name)
+                if name == cframe_key || name == size_key || name == anchored_key =>
+            {
+                moved_parts.push(c)
+            }
             _ => {}
         }) {
             all = true;
@@ -2271,10 +2291,56 @@ impl Guest {
         let is_part = |d: &Document, r: Ref| d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain");
         let inside = |c: Ref| ws.is_some_and(|w| cd.dom.get_by_ref(c).is_some() && cd.is_ancestor(w, c));
         let mat_of = |d: &Document, r: Ref| rustudio_render::scene::enum_u32(d.prop(r, "Material")).unwrap_or(256);
+        let anchored_inst = |i: &rbx_dom_weak::Instance| {
+            matches!(i.properties.get(&anchored_key), Some(Variant::Bool(true)))
+        };
+        let pose_size = |d: &Document, r: Ref, inst: &rbx_dom_weak::Instance| -> Option<(Xform, Vec3)> {
+            let xf = match inst.properties.get(&cframe_key) {
+                Some(Variant::CFrame(c)) => Xform::from_cframe(c).orthonormalized(),
+                _ => rustudio_render::scene::xform_of(d, r)?,
+            };
+            let sz = match inst.properties.get(&size_key) {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => match d.prop(r, "Size") {
+                    Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                    _ => Vec3::new(4.0, 1.2, 2.0),
+                },
+            }
+            .max(Vec3::splat(0.05));
+            Some((xf, sz))
+        };
+        let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
+        let check_moved = |link_moved: &mut rustc_hash::FxHashMap<Ref, (Xform, Vec3)>, c: Ref, w: Ref| {
+            let Some((c_inst, m_inst)) = cd.dom.get_by_ref(c).zip(mirror.dom.get_by_ref(w)) else {
+                link_moved.remove(&w);
+                return;
+            };
+            if !(anchored_inst(m_inst) && anchored_inst(c_inst)) {
+                link_moved.remove(&w);
+                return;
+            }
+            if !link_moved.contains_key(&w)
+                && c_inst.properties.get(&cframe_key) == m_inst.properties.get(&cframe_key)
+                && c_inst.properties.get(&size_key) == m_inst.properties.get(&size_key)
+            {
+                return;
+            }
+            let (Some((cx, csize)), Some((sx, ssize))) = (pose_size(cd, c, c_inst), pose_size(mirror, w, m_inst)) else {
+                link_moved.remove(&w);
+                return;
+            };
+            let same = near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4) && near(csize, ssize);
+            if !same && cx.pos.is_finite() && cx.rot.is_finite() && csize.is_finite() {
+                link_moved.insert(w, (cx, csize));
+            } else {
+                link_moved.remove(&w);
+            }
+        };
         if all {
             self.link_hidden.clear();
             self.link_nocollide.clear();
             self.link_materials.clear();
+            self.link_moved.clear();
             let off = |d: &Document, r: Ref| matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
             for (&c, &w) in &s.map.c2s {
                 if !is_part(mirror, w) {
@@ -2290,6 +2356,7 @@ impl Guest {
                     if cm != mat_of(mirror, w) {
                         self.link_materials.insert(w, cm);
                     }
+                    check_moved(&mut self.link_moved, c, w);
                 }
             }
         } else {
@@ -2333,6 +2400,22 @@ impl Guest {
                 }
             }
             self.link_materials.retain(|w, _| mirror.exists(*w));
+            if !moved_parts.is_empty() {
+                let mut seen_moved: rustc_hash::FxHashSet<Ref> = Default::default();
+                for c in moved_parts {
+                    if !seen_moved.insert(c) {
+                        continue;
+                    }
+                    if let Some(&w) = s.map.c2s.get(&c) {
+                        if is_part(mirror, w) {
+                            check_moved(&mut self.link_moved, c, w);
+                        } else {
+                            self.link_moved.remove(&w);
+                        }
+                    }
+                }
+            }
+            self.link_moved.retain(|w, _| mirror.exists(*w));
         }
         let mut hidden: Vec<Ref> = self
             .link_hidden
@@ -2356,8 +2439,38 @@ impl Guest {
                 Some((pos, speed))
             })
             .map_or((None, 0.0), |(p, sp)| (Some(p), sp));
+        let mut moved: Vec<(Ref, Xform, [f32; 3])> = Vec::new();
+        if let Some(center) = char_pos.filter(|p| p.is_finite() && char_speed.is_finite()) {
+            let margin = rustudio_physics::physics::client_link::STATIC_MARGIN
+                + char_speed.abs() * rustudio_physics::physics::client_link::STATIC_LEAD_S;
+            let char_lo = center - Vec3::new(1.5, 3.5, 1.5) - Vec3::splat(margin);
+            let char_hi = center + Vec3::new(1.5, 3.5, 1.5) + Vec3::splat(margin);
+            let overlaps_char = |xf: Xform, size: Vec3| -> bool {
+                let half = size * 0.5;
+                let ext = xf.rot.x_axis.abs() * half.x
+                    + xf.rot.y_axis.abs() * half.y
+                    + xf.rot.z_axis.abs() * half.z;
+                (xf.pos - ext).cmple(char_hi).all() && (xf.pos + ext).cmpge(char_lo).all()
+            };
+            for (&w, &(cx, csize)) in &self.link_moved {
+                if self.link_hidden.contains_key(&w) {
+                    continue;
+                }
+                let hit = overlaps_char(cx, csize)
+                    || mirror
+                        .dom
+                        .get_by_ref(w)
+                        .and_then(|i| pose_size(mirror, w, i))
+                        .is_some_and(|(sx, ssize)| overlaps_char(sx, ssize));
+                if hit {
+                    moved.push((w, cx, csize.to_array()));
+                }
+            }
+            moved.sort_unstable_by_key(|(r, _, _)| rbx_dom_weak::ref_order(*r));
+            moved.truncate(512);
+        }
         let (statics, proxies) = s.client_sim.extract_remote_link(cd, &s.map.c2s, char_pos, char_speed);
-        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies, materials }
+        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies, materials, moved }
     }
 }
 
@@ -3480,6 +3593,179 @@ mod parallel_solo_parity_tests {
                 r#"
                 assert(workspace.KillBall.Position.Y < 46, "KillBall should have fallen through sensor band")
                 assert(workspace.KillBall:GetAttribute("Hits") == 0)
+                "#,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parallel_solo_client_moved_replicated_kill_part_fires_server_touched() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let ws = doc.workspace().unwrap();
+            let sss = doc.find_child(root, "ServerScriptService").unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("LavaCollide")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("CanCollide", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(Vector3::new(50.0, 3.0, 50.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(200.0, 48.0, 0.0), CFrame::identity().orientation)),
+                    ),
+            );
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("LavaPart")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("CanCollide", Variant::Bool(false))
+                    .with_property("CanTouch", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(Vector3::new(50.0, 242.0, 50.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(200.0, -72.5, 0.0), CFrame::identity().orientation)),
+                    ),
+            );
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("ProbeBall")
+                    .with_property("Anchored", Variant::Bool(false))
+                    .with_property("CanCollide", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(215.0, 180.0, 0.0), CFrame::identity().orientation)),
+                    ),
+            );
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script")
+                    .with_name("LavaTowerServer")
+                    .with_property(
+                        "Source",
+                        r#"
+                        local Players = game:GetService("Players")
+                        local lava = workspace:WaitForChild("LavaPart")
+                        lava:SetAttribute("Kills", 0)
+                        lava:SetAttribute("BallHits", 0)
+                        lava.Touched:Connect(function(hit)
+                            if hit.Name == "ProbeBall" then
+                                lava:SetAttribute("BallHits", (lava:GetAttribute("BallHits") or 0) + 1)
+                                return
+                            end
+                            local char = hit.Parent
+                            if char and char:IsA("Model") then
+                                local hum = char:FindFirstChildOfClass("Humanoid")
+                                if hum and hum.Health > 0 and Players:GetPlayerFromCharacter(char) then
+                                    hum.Health = 0
+                                    lava:SetAttribute("Kills", (lava:GetAttribute("Kills") or 0) + 1)
+                                end
+                            end
+                        end)
+                        "#,
+                    ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Place character on LavaCollide (top Y = 49.5) while LavaPart rests below (Y = -72.5, top 48.5).
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                p.Character.HumanoidRootPart.CFrame = CFrame.new(200, 54, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..20 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(p.Character.Humanoid.Health > 0, "should survive while lava is at bottom")
+                assert(workspace.LavaPart:GetAttribute("Kills") == 0)
+                "#,
+            ),
+            None
+        );
+
+        // Client moves replicated LavaPart upward locally (center Y = 171.5, >115 studs above character,
+        // AABB Y = [50.5, 292.5] submerging the character), matching LavaTower's PreRender animation.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "workspace.LavaPart.CFrame = CFrame.new(200, 171.5, 0)",
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(p.Character.Humanoid.Health == 0, "expected client-moved LavaPart to kill player, health=" .. tostring(p.Character.Humanoid.Health))
+                assert((workspace.LavaPart:GetAttribute("Kills") or 0) >= 1, "expected server LavaPart.Touched kill")
+                assert(workspace.LavaPart:GetAttribute("BallHits") == 0, "non-player server ball must not touch client-moved LavaPart")
+                "#,
+            ),
+            None
+        );
+
+        // Lower LavaPart back to its server rest pose on the client, reload character, and verify
+        // restoring the server pose clears the override so standing on LavaCollide is safe again.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "workspace.LavaPart.CFrame = CFrame.new(200, -72.5, 0)",
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                p:LoadCharacter()
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                p.Character.HumanoidRootPart.CFrame = CFrame.new(200, 54, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(p.Character.Humanoid.Health > 0, "should stay alive after LavaPart returned to server pose")
                 "#,
             ),
             None

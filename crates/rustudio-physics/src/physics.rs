@@ -3219,11 +3219,15 @@ impl Physics {
                     self.mesh_pending.insert(*r, (m, sig.fidelity));
                 }
                 let b = b.collision_groups(groups.of_part(doc, *r));
-                // Where the client has it (follow_client): only the
-                // character's queries see it.
+                // Where the client has it (follow_client / ClientLinkSync):
+                // server bodies must not collide or fire Touched against the
+                // client-only pose; only the owning player's character meets it.
                 let b = if self.client_over.contains_key(r) {
+                    self.link.followed.insert(*r);
                     b.active_collision_types(rp::ActiveCollisionTypes::empty())
+                        .active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS | rp::ActiveHooks::FILTER_INTERSECTION_PAIR)
                 } else {
+                    self.link.followed.remove(r);
                     b
                 };
                 let c = self
@@ -3654,11 +3658,24 @@ impl Physics {
     /// lantern moved on the client woke the server's ~580 book parts every
     /// frame, ≈1250 contact pairs, 50–90 ms steps).
     fn set_followed(&mut self, r: Ref, on: bool) {
+        if on {
+            self.link.followed.insert(r);
+        } else {
+            self.link.followed.remove(&r);
+        }
         let Some(pb) = self.parts.get(&r) else { return };
         if let Some(c) = self.world.colliders.get_mut(pb.collider) {
             let want = if on { rp::ActiveCollisionTypes::empty() } else { rp::ActiveCollisionTypes::default() };
             if c.active_collision_types() != want {
                 c.set_active_collision_types(want);
+            }
+            let hooks = if on {
+                rp::ActiveHooks::FILTER_CONTACT_PAIRS | rp::ActiveHooks::FILTER_INTERSECTION_PAIR
+            } else {
+                rp::ActiveHooks::empty()
+            };
+            if c.active_hooks() != hooks {
+                c.set_active_hooks(hooks);
             }
         }
     }

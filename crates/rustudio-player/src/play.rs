@@ -1535,12 +1535,30 @@ impl PlaySession {
                 player.is_some() && w.network_owners.owner(r) == player
             });
         };
+        let active_proxy = self
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.play_peer.is_some());
         if let Some(client) = self.other_doc.as_mut() {
-            follow(self.player, &self.map, client);
+            if active_proxy {
+                client.discard_marks_for(doc::Reader::ClientPhysics);
+            } else {
+                follow(self.player, &self.map, client);
+            }
         }
         for slot in self.client_slots.iter_mut().flatten() {
+            let slot_proxy = slot
+                .side
+                .as_ref()
+                .and_then(|c| c.world.as_ref())
+                .is_some_and(|w| w.play_peer.is_some());
             if let Some(client) = slot.doc.as_mut() {
-                follow(slot.player, &slot.map, client);
+                if slot_proxy {
+                    client.discard_marks_for(doc::Reader::ClientPhysics);
+                } else {
+                    follow(slot.player, &slot.map, client);
+                }
             }
         }
     }
@@ -8488,7 +8506,7 @@ impl Game {
             if studio_path() && mode == RunMode::Play && !s.authority.server && s.client_count <= 1 {
                 let _l = rustudio_core::bench::scope("p1b_client_link");
                 if s.character_server_owned(&self.doc) {
-                    s.physics.clear_remote_client_link();
+                    s.physics.clear_remote_client_link(&self.doc);
                 } else if let Some(peer) = s
                     .client
                     .as_mut()
@@ -8498,16 +8516,16 @@ impl Game {
                     if peer.client_link_dirty {
                         peer.client_link_dirty = false;
                         if let Some(sync) = peer.client_link.as_ref() {
-                            s.physics.apply_remote_client_link(&s.map.c2s, sync);
+                            s.physics.apply_remote_client_link(&self.doc, &s.map.c2s, sync);
                         } else {
-                            s.physics.clear_remote_client_link();
+                            s.physics.clear_remote_client_link(&self.doc);
                         }
                     }
                 }
                 let model = s.character.as_ref().map(|c| c.model);
                 s.physics.link_client_bodies(&s.client_sim, &s.map.c2s, model);
             } else if s.authority.server || s.client_count > 1 {
-                s.physics.clear_remote_client_link();
+                s.physics.clear_remote_client_link(&self.doc);
             }
             s.time += dt as f64;
         }
