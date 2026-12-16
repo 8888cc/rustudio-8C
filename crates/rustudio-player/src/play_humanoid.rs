@@ -501,30 +501,45 @@ impl Game {
                 let mut v_live = s.physics.humanoid_com_velocity(model).unwrap_or(Vec3::ZERO);
                 let mut changed = false;
                 for vw in vel_writes {
-                    if let Some(base) = vw.base.filter(|b| !(vw.vel == Vec3::ZERO && b.length_squared() > 1e-4)) {
-                        let mut dv = vw.vel - base;
-                        // Causal fence: ignore downward vertical velocity deltas written
-                        // by a client script that still observed `Running` before the host's
-                        // `Jumping`/`Freefall` transition reached the guest.
-                        if vw.observed_sim_gen < host_sim_gen
+                    if vw.additive {
+                        if let Some(base) = vw.base {
+                            let mut dv = vw.vel - base;
+                            // Causal fence: ignore stale downward impulses computed under
+                            // `Running` after the host transitioned to `Jumping`/`Freefall`.
+                            if vw.observed_sim_gen < host_sim_gen
+                                && vw.observed_state == Some(State::Running)
+                                && matches!(host_state, State::Jumping | State::Freefall)
+                                && dv.y < 0.0
+                            {
+                                dv.y = 0.0;
+                            }
+                            if dv.length_squared() > 1e-8 {
+                                v_live += dv;
+                                changed = true;
+                            }
+                        }
+                    } else if let Some(base) =
+                        vw.base.filter(|b| !(vw.vel == Vec3::ZERO && b.length_squared() > 1e-4))
+                    {
+                        let dv = vw.vel - base;
+                        // Causal fence: suppress stale downward vertical assignments computed
+                        // under `Running` after the host transitioned to `Jumping`/`Freefall`.
+                        let suppress_down_y = vw.observed_sim_gen < host_sim_gen
                             && vw.observed_state == Some(State::Running)
                             && matches!(host_state, State::Jumping | State::Freefall)
-                            && dv.y < 0.0
-                        {
-                            dv.y = 0.0;
-                        }
-                        // Preserve untouched axes from live host velocity rather than
-                        // rewinding horizontal speed/turning to a stale guest snapshot.
+                            && dv.y < 0.0;
+                        // Preserve untouched axes from live host velocity; assign modified axes
+                        // idempotently so repeated writes against stale guest snapshots never accumulate.
                         if dv.x.abs() > 1e-4 {
-                            v_live.x += dv.x;
+                            v_live.x = vw.vel.x;
                             changed = true;
                         }
-                        if dv.y.abs() > 1e-4 {
-                            v_live.y += dv.y;
+                        if dv.y.abs() > 1e-4 && !suppress_down_y {
+                            v_live.y = vw.vel.y;
                             changed = true;
                         }
                         if dv.z.abs() > 1e-4 {
-                            v_live.z += dv.z;
+                            v_live.z = vw.vel.z;
                             changed = true;
                         }
                     } else {

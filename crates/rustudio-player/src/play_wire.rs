@@ -102,6 +102,10 @@ pub(super) struct CharacterImpulse {
     /// or `None` for a pure absolute `AssemblyLinearVelocity` assignment.
     #[serde(default)]
     pub linear_velocity_base: Option<[f32; 3]>,
+    /// True only for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`);
+    /// false for `AssemblyLinearVelocity` / `Velocity` property assignments.
+    #[serde(default)]
+    pub linear_velocity_additive: bool,
     /// Client-observed `Humanoid:GetState()` when `linear_velocity` was written.
     #[serde(default)]
     pub linear_velocity_state: Option<State>,

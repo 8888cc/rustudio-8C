@@ -2292,9 +2292,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                         .map(|(_, v)| *v)
                         .or_else(|| w.velocities.get(&this).copied())
                         .unwrap_or(Vec3::ZERO);
-                    if w.guest_writes.is_some() {
-                        w.velocity_write_bases.entry(this).or_insert(Some(v));
-                    }
+                    w.note_guest_velocity_impulse(this, v);
                     w.velocity_requests.push((this, v + lin / m));
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
@@ -2828,14 +2826,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
                     (root, at_root, spin, v_com, root_pos)
                 };
-                if w.guest_writes.is_some() {
-                    let read_base = w.velocity_reads.remove(&root).or_else(|| w.velocity_reads.remove(&r));
-                    if let Some(base) = read_base {
-                        w.velocity_write_bases.entry(root).or_insert(Some(base));
-                    } else {
-                        w.velocity_write_bases.insert(root, None);
-                    }
-                }
+                let read_base = w.velocity_reads.remove(&root).or_else(|| w.velocity_reads.remove(&r));
+                w.note_guest_velocity_assign(root, read_base);
                 w.velocities.insert(root, v_com);
                 if root != r {
                     w.velocities.insert(r, v_com);

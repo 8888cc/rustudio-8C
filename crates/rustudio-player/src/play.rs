@@ -10215,8 +10215,11 @@ impl Game {
                             use rustudio_physics::physics::live;
                             let mapped = |r| s.map.c2s.contains_key(&r) && !s.client_sim.delegated(r);
                             for (r, v) in w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)) {
-                                let base = w.velocity_write_bases.get(&r).copied().flatten();
-                                writes.linear.push((r, v, base));
+                                let (base, additive) = match w.velocity_write_bases.get(&r).copied().flatten() {
+                                    Some((b, add)) => (Some(b), add),
+                                    None => (None, false),
+                                };
+                                writes.linear.push((r, v, base, additive));
                             }
                             w.velocity_write_bases.clear();
                             writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));

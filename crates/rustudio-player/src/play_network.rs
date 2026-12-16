@@ -1111,8 +1111,9 @@ impl Peer {
                     if let Some(lv) = imp.linear_velocity {
                         let v = Vec3::from_array(lv);
                         let base = imp.linear_velocity_base.map(Vec3::from_array).filter(|b| b.is_finite());
+                        let additive = imp.linear_velocity_additive && base.is_some();
                         if v.is_finite() {
-                            if base.is_none() {
+                            if base.is_none() && !additive {
                                 // Pure absolute velocity assignment supersedes earlier queued writes.
                                 peer.linear_velocity_writes.clear();
                             }
@@ -1120,6 +1121,7 @@ impl Peer {
                                 peer.linear_velocity_writes.push(rustudio_engine::runtime::PeerVelWrite {
                                     vel: v,
                                     base,
+                                    additive,
                                     observed_state: imp.linear_velocity_state,
                                     observed_sim_gen: imp.observed_sim_gen,
                                 });
@@ -1877,6 +1879,7 @@ impl Guest {
         let mut char_root_pose: Option<Xform> = None;
         let mut char_lin_vel: Option<[f32; 3]> = None;
         let mut char_lin_vel_base: Option<[f32; 3]> = None;
+        let mut char_lin_vel_additive = false;
         let char_lin_vel_state: Option<State>;
         let mut char_ang_vel: Option<[f32; 3]> = None;
         {
@@ -1910,13 +1913,14 @@ impl Guest {
                 if let Some((r, v)) = w.velocity_requests.iter().rev().find(|(r, _)| is_char_part(*r)) {
                     if v.is_finite() {
                         char_lin_vel = Some(v.to_array());
-                        char_lin_vel_base = w
-                            .velocity_write_bases
-                            .get(r)
-                            .copied()
-                            .flatten()
-                            .filter(|b| b.is_finite())
-                            .map(|b| b.to_array());
+                        char_lin_vel_base = None;
+                        char_lin_vel_additive = false;
+                        if let Some((b, add)) = w.velocity_write_bases.get(r).copied().flatten() {
+                            if b.is_finite() {
+                                char_lin_vel_base = Some(b.to_array());
+                                char_lin_vel_additive = add;
+                            }
+                        }
                     }
                 }
                 w.velocity_requests.retain(|(r, _)| !is_char_part(*r));
@@ -1935,11 +1939,12 @@ impl Guest {
                     }
                 }
                 let mut other_lin = Vec::new();
-                for (r, v, base) in writes.linear.drain(..) {
+                for (r, v, base, additive) in writes.linear.drain(..) {
                     if is_char_part(r) {
                         if v.is_finite() {
                             char_lin_vel = Some(v.to_array());
                             char_lin_vel_base = base.filter(|b| b.is_finite()).map(|b| b.to_array());
+                            char_lin_vel_additive = additive && char_lin_vel_base.is_some();
                         }
                     } else {
                         other_lin.push((r, v));
@@ -2101,6 +2106,7 @@ impl Guest {
                     root_pose: char_root_pose,
                     linear_velocity: char_lin_vel,
                     linear_velocity_base: char_lin_vel_base,
+                    linear_velocity_additive: char_lin_vel_additive,
                     linear_velocity_state: char_lin_vel.and(char_lin_vel_state),
                     observed_sim_gen: if char_lin_vel.is_some() { self.simulation.state_sim_gen } else { 0 },
                     angular_velocity: char_ang_vel,
@@ -4387,6 +4393,57 @@ mod parallel_solo_parity_tests {
         assert!(
             max_y - y0 >= 4.5,
             "server-owned character must still honor guest jump request (y0={y0:.2}, max_y={max_y:.2})"
+        );
+    }
+
+    /// Regression test: repeated guest read-modify-write property assignments
+    /// (`hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, -100)`)
+    /// executed faster than host updates arrive must assign modified axes idempotently
+    /// and never accumulate into velocity runaway.
+    #[test]
+    fn parallel_solo_repeated_rmw_velocity_assignment_does_not_run_away() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 100
+                RunService.Heartbeat:Connect(function()
+                    hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, -100)
+                end)
+                "#,
+            ),
+            None
+        );
+        let dt = 1.0 / 60.0;
+        let guest_dt = 1.0 / 120.0;
+        // Run 3 guest ticks per host step (and initially before any host velocity
+        // snapshot returns) so multiple stale-base writes queue up on every host step.
+        for _ in 0..45 {
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+            let v = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity");
+            assert!(
+                v.z <= -50.0 && v.z >= -105.0 && v.x.abs() < 5.0,
+                "repeated RMW AssemblyLinearVelocity assignment must stay bounded at vz=-100 without runaway: v={v:?}"
+            );
+        }
+        let pos = pair.host_root_pos();
+        // Over 0.75s at ~-100 studs/s, Z displacement should be bounded well within [-100, -30].
+        assert!(
+            pos.z < -30.0 && pos.z > -100.0,
+            "character position must remain physically bounded (no fling): pos={pos:?}"
         );
     }
 }

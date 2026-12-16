@@ -223,6 +223,7 @@ pub struct PeerHumanoidState {
 pub struct PeerVelWrite {
     pub vel: glam::Vec3,
     pub base: Option<glam::Vec3>,
+    pub additive: bool,
     pub observed_state: Option<rustudio_core::body::State>,
     pub observed_sim_gen: u64,
 }
@@ -290,7 +291,7 @@ pub struct PlayPeer {
 #[derive(Default)]
 pub struct GuestWrites {
     pub poses: HashMap<Ref, Xform>,
-    pub linear: Vec<(Ref, Vec3, Option<Vec3>)>,
+    pub linear: Vec<(Ref, Vec3, Option<Vec3>, bool)>,
     pub angular: Vec<(Ref, Vec3, bool)>,
 }
 
@@ -572,9 +573,11 @@ side {
     /// First `AssemblyLinearVelocity` / `Velocity` value read per part this frame
     /// on a guest VM (used to distinguish `+=` read-modify-write from pure assignment).
     pub velocity_reads: rustc_hash::FxHashMap<Ref, Vec3>,
-    /// Per-part base velocity recorded for this frame's `velocity_requests` on a guest VM
-    /// (`Some(base)` for read-modify-write / `ApplyImpulse`, `None` for pure assignment).
-    pub velocity_write_bases: rustc_hash::FxHashMap<Ref, Option<Vec3>>,
+    /// Per-part base velocity metadata recorded for this frame's `velocity_requests` on a guest VM:
+    /// `Some((base, false))` for read-modify-write property writes,
+    /// `Some((base, true))` for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`),
+    /// and `None` for pure absolute property assignments.
+    pub velocity_write_bases: rustc_hash::FxHashMap<Ref, Option<(Vec3, bool)>>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -2444,6 +2447,38 @@ impl World {
             terrain_publication: None,
             raw_names: rustc_hash::FxHashMap::default(),
         }
+    }
+
+    pub fn note_guest_velocity_assign(&mut self, part: Ref, read_base: Option<Vec3>) {
+        if self.guest_writes.is_none() {
+            return;
+        }
+        if let Some(base) = read_base {
+            match self.velocity_write_bases.entry(part) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(Some((base, false)));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    // Keep an earlier pure assignment (`None`) or earlier RMW base;
+                    // if an earlier impulse is followed by a property assignment,
+                    // downgrade to non-additive RMW so assignments remain idempotent.
+                    if let Some((orig, true)) = *e.get() {
+                        e.insert(Some((orig, false)));
+                    }
+                }
+            }
+        } else {
+            self.velocity_write_bases.insert(part, None);
+        }
+    }
+
+    pub fn note_guest_velocity_impulse(&mut self, part: Ref, base: Vec3) {
+        if self.guest_writes.is_none() {
+            return;
+        }
+        self.velocity_write_bases
+            .entry(part)
+            .or_insert(Some((base, true)));
     }
 
     pub fn d(&self) -> &Document {
@@ -8670,13 +8705,8 @@ fn newindex_routed(
                 let v =
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
-                if w.guest_writes.is_some() {
-                    if let Some(base) = w.velocity_reads.remove(&r) {
-                        w.velocity_write_bases.entry(r).or_insert(Some(base));
-                    } else {
-                        w.velocity_write_bases.insert(r, None);
-                    }
-                }
+                let read_base = w.velocity_reads.remove(&r);
+                w.note_guest_velocity_assign(r, read_base);
                 w.velocities.insert(r, v.0);
                 w.velocity_requests.push((r, v.0));
                 return Ok(());
@@ -11705,9 +11735,7 @@ fn call_method_routed(
             let mass = (s.x * s.y * s.z * mech::PART_DENSITY).max(1e-4);
             let mut w = world(lua)?;
             let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
-            if w.guest_writes.is_some() {
-                w.velocity_write_bases.entry(this).or_insert(Some(v));
-            }
+            w.note_guest_velocity_impulse(this, v);
             w.velocity_requests.push((this, v + imp.0 / mass));
             none()
         }

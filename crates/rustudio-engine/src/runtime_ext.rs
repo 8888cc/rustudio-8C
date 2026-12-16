@@ -11619,9 +11619,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .max(1e-4) as f32;
             let mut w = world(lua)?;
             let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
-            if w.guest_writes.is_some() {
-                w.velocity_write_bases.entry(this).or_insert(Some(v));
-            }
+            w.note_guest_velocity_impulse(this, v);
             w.velocity_requests.push((this, v + imp / mass));
             none()
         }
