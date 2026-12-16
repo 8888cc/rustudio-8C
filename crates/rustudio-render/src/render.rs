@@ -6882,13 +6882,11 @@ impl Renderer {
             // asynchronously warm the lazy `OnceLock` pipelines after a brief
             // grace period so egui's font atlas and initial viewport targets
             // allocate cleanly without driver-lock or VRAM contention.
-            let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(3);
-            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(3);
-            let mut sample_list = vec![start, 1];
-            if start == SAMPLES && !r.reduced {
-                sample_list.push(2);
-            }
-            for samples in sample_list {
+            // Only prebuild WebGPU-guaranteed sample counts (`start` and `1`):
+            // `Rgb10a2Unorm` is only guaranteed to support 1x and 4x MSAA.
+            let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+            for samples in [start, 1] {
                 let (tx, rx) = std::sync::mpsc::channel();
                 plan.push((samples, tx));
                 receivers.push((sample_slot(samples), rx));
