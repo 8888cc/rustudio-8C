@@ -1042,6 +1042,10 @@ pub struct Scene {
     /// Lazily built flat AABB BVH over `parts`, invalidated on rebuild /
     /// insert / remove / transform updates.
     bvh: RefCell<PartBvhCache>,
+    /// Cached conservative `(min_y, max_y)` across finite `bounds` entries,
+    /// computed without triggering a full BVH rebuild.
+    y_bounds: std::cell::Cell<Option<(f32, f32)>>,
+    y_bounds_valid: std::cell::Cell<bool>,
     is_part: rustc_hash::FxHashMap<Ustr, bool>,
     /// Instance → parts whose look depends on it.
     owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
@@ -1144,12 +1148,11 @@ impl Scene {
         }
     }
 
-    /// Whether `r` (a part) is in this scene: Some(layer) (None = the 3D
-    /// world, Some(frame) = in that ViewportFrame), or None.
-    fn membership(&self, doc: &Document, root: Option<Ref>, r: Ref) -> Option<Option<Ref>> {
+    /// Whether a part whose parent is `parent` belongs in this scene.
+    fn membership_of_parent(&self, doc: &Document, root: Option<Ref>, parent: Ref) -> Option<Option<Ref>> {
         let mut vf = None;
         let mut in_root = false;
-        let mut cur = doc.dom.get_by_ref(r)?.parent();
+        let mut cur = parent;
         while let Some(i) = doc.dom.get_by_ref(cur) {
             if vf.is_none() && i.class == "ViewportFrame" {
                 vf = Some(cur);
@@ -1168,6 +1171,13 @@ impl Scene {
             (None, None) if in_root => Some(None),
             _ => None,
         }
+    }
+
+    /// Whether `r` (a part) is in this scene: Some(layer) (None = the 3D
+    /// world, Some(frame) = in that ViewportFrame), or None.
+    fn membership(&self, doc: &Document, root: Option<Ref>, r: Ref) -> Option<Option<Ref>> {
+        let parent = doc.dom.get_by_ref(r)?.parent();
+        self.membership_of_parent(doc, root, parent)
     }
 
     /// Reads part `r` in if it belongs here (rebuild / new frame).
@@ -1262,7 +1272,10 @@ impl Scene {
             if p.skinned {
                 reposed.insert(r);
             }
-            self.bounds[i] = bound_of(p);
+            let old_b = self.bounds[i];
+            let new_b = bound_of(p);
+            self.bounds[i] = new_b;
+            self.update_y_bounds(old_b, new_b);
             self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             self.changes.moved.push(r);
         }
@@ -1292,7 +1305,10 @@ impl Scene {
             pos: p.xf.pos + p.xf.rot * draw_offset,
             rot: p.xf.rot * p.draw_rot,
         };
-        self.bounds[i] = bound_of(p);
+        let old_b = self.bounds[i];
+        let new_b = bound_of(p);
+        self.bounds[i] = new_b;
+        self.update_y_bounds(old_b, new_b);
         self.bvh.get_mut().mark_updated(i, &self.parts[i]);
     }
 
@@ -1322,6 +1338,7 @@ impl Scene {
             || bvh.dynamic.len() > (self.parts.len() / 4).max(2048)
             || bvh.removed_since_build > (self.parts.len() / 4).max(1024);
         if full_rebuild {
+            let _scope = rustudio_core::bench::scope("scene_bvh_rebuild");
             bvh.rebuild(&self.parts);
         } else if bvh.dynamic_dirty {
             bvh.refresh_dynamic();
@@ -1612,32 +1629,57 @@ impl Scene {
     }
 
     /// Conservative world-space vertical span `(min_y, max_y)` of all finite
-    /// parts in `self`, read in O(1) from the cached BVH root and dynamic overlay.
+    /// parts in `self`, cached directly from `bounds` without triggering a
+    /// full BVH rebuild on streaming insertions/removals.
     pub fn world_y_bounds(&self) -> Option<(f32, f32)> {
         if self.parts.is_empty() {
             return None;
         }
-        self.ensure_bvh();
-        let bvh = self.bvh.borrow();
+        if self.y_bounds_valid.get() {
+            return self.y_bounds.get();
+        }
         let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
-        if let Some(root) = bvh.nodes.first() {
-            if aabb_valid(root.min, root.max) {
-                lo_y = lo_y.min(root.min.y);
-                hi_y = hi_y.max(root.max.y);
+        for &b in &self.bounds {
+            if b.y.is_finite() && b.w.is_finite() && b.w >= 0.0 {
+                lo_y = lo_y.min(b.y - b.w);
+                hi_y = hi_y.max(b.y + b.w);
             }
         }
-        if let Some(root) = bvh.dynamic_nodes.first() {
-            if aabb_valid(root.min, root.max) {
-                lo_y = lo_y.min(root.min.y);
-                hi_y = hi_y.max(root.max.y);
-            }
-        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
-            if aabb_valid(dmin, dmax) {
-                lo_y = lo_y.min(dmin.y);
-                hi_y = hi_y.max(dmax.y);
+        let res = (lo_y <= hi_y).then_some((lo_y, hi_y));
+        self.y_bounds.set(res);
+        self.y_bounds_valid.set(true);
+        res
+    }
+
+    #[inline]
+    fn extend_y_bounds(&self, b: Vec4) {
+        if !self.y_bounds_valid.get() {
+            return;
+        }
+        if b.y.is_finite() && b.w.is_finite() && b.w >= 0.0 {
+            let (lo, hi) = (b.y - b.w, b.y + b.w);
+            let next = match self.y_bounds.get() {
+                Some((cur_lo, cur_hi)) => Some((cur_lo.min(lo), cur_hi.max(hi))),
+                None => Some((lo, hi)),
+            };
+            self.y_bounds.set(next);
+        }
+    }
+
+    #[inline]
+    fn update_y_bounds(&self, old: Vec4, new: Vec4) {
+        if !self.y_bounds_valid.get() {
+            return;
+        }
+        if let Some((cur_lo, cur_hi)) = self.y_bounds.get() {
+            if old.y.is_finite() && old.w.is_finite() && old.w >= 0.0 {
+                if old.y - old.w <= cur_lo + 1e-3 || old.y + old.w >= cur_hi - 1e-3 {
+                    self.y_bounds_valid.set(false);
+                    return;
+                }
             }
         }
-        (lo_y <= hi_y).then_some((lo_y, hi_y))
+        self.extend_y_bounds(new);
     }
 
     fn rebuild(&mut self, doc: &Document) {
@@ -1648,6 +1690,7 @@ impl Scene {
         self.parts.clear();
         self.index.clear();
         self.bounds.clear();
+        self.y_bounds_valid.set(false);
         self.invalidate_bvh();
         self.owners.clear();
         self.motion_owners.clear();
@@ -1841,6 +1884,7 @@ impl Scene {
         let ms_cache = MaterialServiceCache::build(new_doc);
         let old_parts = std::mem::take(&mut self.parts);
         let old_bounds = std::mem::take(&mut self.bounds);
+        self.y_bounds_valid.set(false);
         self.index.clear();
         self.owners.clear();
         self.motion_owners.clear();
@@ -2045,8 +2089,10 @@ impl Scene {
                 if glass_alpha(self.parts[i].draw.alpha) != glass_alpha(p.draw.alpha) {
                     self.glass_generation = self.glass_generation.wrapping_add(1);
                 }
+                let old_b = self.bounds[i];
                 self.parts[i] = p;
                 self.bounds[i] = b;
+                self.update_y_bounds(old_b, b);
                 self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             }
             None => {
@@ -2054,6 +2100,7 @@ impl Scene {
                 self.index.insert(p.r, i);
                 self.parts.push(p);
                 self.bounds.push(b);
+                self.extend_y_bounds(b);
                 self.bvh.get_mut().mark_pushed(i, &self.parts[i]);
             }
         }
@@ -2066,7 +2113,17 @@ impl Scene {
         // A swap changes the indices held by the effects glass list.
         self.glass_generation = self.glass_generation.wrapping_add(1);
         self.parts.swap_remove(i);
-        self.bounds.swap_remove(i);
+        let old_b = self.bounds.swap_remove(i);
+        if let Some((cur_lo, cur_hi)) = self.y_bounds.get() {
+            if self.y_bounds_valid.get()
+                && (self.parts.is_empty()
+                    || (old_b.y.is_finite()
+                        && old_b.w.is_finite()
+                        && (old_b.y - old_b.w <= cur_lo + 1e-3 || old_b.y + old_b.w >= cur_hi - 1e-3)))
+            {
+                self.y_bounds_valid.set(false);
+            }
+        }
         if let Some(moved) = self.parts.get(i) {
             self.index.insert(moved.r, i);
         }
@@ -2344,16 +2401,29 @@ fn affects_parent_draw(class: &str) -> bool {
                 rustudio_core::bench::add(name, n as f64, 1);
             }
         }
+        let ms_cache = (!full.is_empty() || !restyled.is_empty()).then(|| MaterialServiceCache::build(doc));
+        let mut parent_membership: Option<rustc_hash::FxHashMap<Ref, Option<Option<Ref>>>> =
+            (full.len() >= 16).then(Default::default);
         for r in full.iter().copied() {
-            let layer = doc
-                .dom
-                .get_by_ref(r)
+            let inst = doc.dom.get_by_ref(r);
+            let layer = inst
                 .filter(|i| self.is_part_class(i.class))
-                .and_then(|_| self.membership(doc, root, r));
-            let p = layer.and_then(|l| part_draw(doc, doc.dom.get_by_ref(r)?).map(|mut p| {
-                p.layer = l;
-                p
-            }));
+                .and_then(|i| {
+                    let parent = i.parent();
+                    if let Some(cache) = parent_membership.as_mut() {
+                        *cache
+                            .entry(parent)
+                            .or_insert_with(|| self.membership_of_parent(doc, root, parent))
+                    } else {
+                        self.membership_of_parent(doc, root, parent)
+                    }
+                });
+            let p = layer.and_then(|l| {
+                part_draw_with_ctx(doc, inst?, None, ms_cache.as_ref()).map(|mut p| {
+                    p.layer = l;
+                    p
+                })
+            });
             match p {
                 Some(p) => {
                     self.insert(p);
@@ -2372,10 +2442,14 @@ fn affects_parent_draw(class: &str) -> bool {
             }
             // (still a part under the root: a removal comes as a Tree mark)
             let layer = self.get(r).and_then(|p| p.layer);
-            let p = doc.dom.get_by_ref(r).and_then(|inst| part_draw(doc, inst)).map(|mut p| {
-                p.layer = layer;
-                p
-            });
+            let p = doc
+                .dom
+                .get_by_ref(r)
+                .and_then(|inst| part_draw_with_ctx(doc, inst, None, ms_cache.as_ref()))
+                .map(|mut p| {
+                    p.layer = layer;
+                    p
+                });
             match p {
                 Some(p) => {
                     self.insert(p);
@@ -2416,7 +2490,10 @@ fn affects_parent_draw(class: &str) -> bool {
             if let Some(lp) = &mut p.light {
                 *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
             }
-            self.bounds[i] = bound_of(p);
+            let old_b = self.bounds[i];
+            let new_b = bound_of(p);
+            self.bounds[i] = new_b;
+            self.update_y_bounds(old_b, new_b);
             self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             self.changes.moved.push(r);
         }
@@ -4499,5 +4576,44 @@ mod tests {
         let changes = scene.take_changes();
         assert!(changes.moved.contains(&part));
         assert!(scene.get(part).unwrap().xf.pos.abs_diff_eq(rest_xf.pos, 1e-4));
+    }
+
+    #[test]
+    fn world_y_bounds_tracks_streaming_mutations_without_building_bvh() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let make = |doc: &mut Document, y: f32| {
+            let r = doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(2.0, 4.0, 2.0))
+                    .with_property("CFrame", Xform { pos: Vec3::new(0.0, y, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+            );
+            doc.mark_tree(r);
+            r
+        };
+        let p_low = make(&mut doc, -10.0);
+        let p_mid = make(&mut doc, 5.0);
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let (lo, hi) = scene.world_y_bounds().expect("initial bounds");
+        assert!(lo <= -11.0 && hi >= 6.0);
+        assert_eq!(scene.bvh_rebuild_count(), 0, "world_y_bounds must not trigger BVH build");
+
+        // Adding a higher part expands hi_y in O(1) without touching BVH.
+        let p_high = make(&mut doc, 50.0);
+        scene.sync(&mut doc);
+        let (lo2, hi2) = scene.world_y_bounds().expect("expanded bounds");
+        assert!(lo2 <= -11.0 && hi2 >= 51.0);
+        assert_eq!(scene.bvh_rebuild_count(), 0);
+
+        // Removing the highest part shrinks hi_y back down without touching BVH.
+        doc.dom.destroy(p_high);
+        doc.mark_tree(p_high);
+        scene.sync(&mut doc);
+        let (lo3, hi3) = scene.world_y_bounds().expect("shrunk bounds");
+        assert!(lo3 <= -11.0 && hi3 < 15.0, "expected hi3 < 15, got {hi3}");
+        assert_eq!(scene.bvh_rebuild_count(), 0);
+        let _ = (p_low, p_mid);
     }
 }
