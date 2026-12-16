@@ -1200,6 +1200,8 @@ struct ScriptIndex {
     type_aliases: Vec<String>,
     /// `export type Name = ...` names (used when this script is required as a ModuleScript).
     exported_types: Vec<String>,
+    /// `export local` / `export const` / `export function` members for Luau export modules.
+    exported_values: Vec<TableMember>,
     /// String-literal union aliases (`type Mode = "fast" | "slow"`).
     string_union_types: HashMap<String, Vec<String>>,
     /// Object type alias fields (`type Config = { Speed: number, Enabled: boolean }`).
@@ -1584,6 +1586,48 @@ fn parse_module_exports(
         exported_types: mod_idx.exported_types.clone(),
         ..Default::default()
     };
+
+    // Luau export modules (`export local` / `export const` / `export function`) have no top-level `return`.
+    if top_return.is_none() && !mod_idx.exported_values.is_empty() {
+        let mut nested_keys: HashSet<String> = HashSet::new();
+        for m in &mod_idx.exported_values {
+            if let Some(InferredType::Table(ref t)) = m.value_type {
+                if mod_idx.table_members.contains_key(t) {
+                    nested_keys.insert(t.clone());
+                }
+                let prefix_dot = format!("{t}.");
+                for k in mod_idx.table_members.keys() {
+                    if k.starts_with(&prefix_dot) {
+                        nested_keys.insert(k.clone());
+                    }
+                }
+            }
+        }
+        exports.members = mod_idx
+            .exported_values
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.value_type = m
+                    .value_type
+                    .map(|t| rewrite_module_self_type(t, module_ref, None, &nested_keys));
+                m
+            })
+            .collect();
+        for nk in &nested_keys {
+            let sub_members = collect_table_members_with_parents(&mod_idx, nk)
+                .into_iter()
+                .map(|mut m| {
+                    m.value_type = m
+                        .value_type
+                        .map(|t| rewrite_module_self_type(t, module_ref, None, &nested_keys));
+                    m
+                })
+                .collect();
+            exports.nested_tables.insert(nk.clone(), sub_members);
+        }
+        return exports;
+    }
 
     let Some(ret_idx) = top_return.or(last_return) else {
         return exports;
@@ -2723,7 +2767,8 @@ fn build_script_index_inner(
                         continue;
                     }
 
-                    // Plain `function foo(...)`
+                    // Plain `function foo(...)` or `export function foo(...)`
+                    let is_exported = i > 0 && tokens[i - 1].text == "export";
                     let (params, after_params) = parse_param_list(&tokens, i + 2, api_db);
                     let (ret_ty, ret_str, next_i) =
                         parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
@@ -2735,13 +2780,22 @@ fn build_script_index_inner(
                         Some(r) => format!("function{sig} -> {r}"),
                         None => format!("function{sig}"),
                     };
-                    if let Some(rty) = ret_ty {
-                        idx.fn_return_types.insert(first.text.to_string(), rty);
+                    let detail = append_doc(base_detail, leading_doc_comment(src, decl_pos));
+                    if let Some(ref rty) = ret_ty {
+                        idx.fn_return_types.insert(first.text.to_string(), rty.clone());
+                    }
+                    if is_exported {
+                        idx.exported_values.push(TableMember {
+                            name: first.text.to_string(),
+                            kind: ItemKind::Function,
+                            detail: detail.clone(),
+                            value_type: ret_ty.clone(),
+                        });
                     }
                     idx.symbols.push(LocalSym {
                         name: first.text.to_string(),
                         kind: ItemKind::Function,
-                        detail: append_doc(base_detail, leading_doc_comment(src, decl_pos)),
+                        detail,
                         pos: first.range.start,
                     });
                     for (pname, pty) in params {
@@ -2791,6 +2845,7 @@ fn build_script_index_inner(
 
         // `local a[: Type], b[: Type] = rhs` / `const a[: Type], b[: Type] = rhs`
         if t.tok == Tok::Keyword && matches!(t.text, "local" | "const") {
+            let is_exported = i > 0 && tokens[i - 1].text == "export";
             let decl_kw = t.text;
             let decl_pos = t.range.start;
             let mut j = i + 1;
@@ -2924,10 +2979,18 @@ fn build_script_index_inner(
                     } else {
                         base_detail
                     };
-                    if let Some(ty) = inferred {
+                    if let Some(ref ty) = inferred {
                         if vpos <= cursor || !idx.var_types.contains_key(&vname) {
-                            idx.var_types.insert(vname.clone(), ty);
+                            idx.var_types.insert(vname.clone(), ty.clone());
                         }
+                    }
+                    if is_exported {
+                        idx.exported_values.push(TableMember {
+                            name: vname.clone(),
+                            kind: if kind == ItemKind::Function { ItemKind::Function } else { ItemKind::Field },
+                            detail: detail.clone(),
+                            value_type: inferred.clone(),
+                        });
                     }
                     idx.symbols.push(LocalSym {
                         name: vname,
@@ -6611,6 +6674,55 @@ mod tests {
             &CFG,
             false,
         );
+    }
+
+    #[test]
+    fn export_module_values_and_functions_complete_on_require() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let rs = dom.insert(
+            root,
+            InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"),
+        );
+        let _mod_ref = dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("MathUtil")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "export const PI = 3.14159\n\
+                         export local Config = { Gravity = 196.2 }\n\
+                         export function add(a: number, b: number): number\n\
+                             return a + b\n\
+                         end\n"
+                            .into(),
+                    ),
+                ),
+        );
+        let caller = dom.insert(rs, InstanceBuilder::new("Script").with_name("Caller"));
+
+        let top = complete_at(
+            "local M = require('./MathUtil')\nM.|",
+            Some(&dom),
+            Some(caller),
+            &CFG,
+            false,
+        );
+        let names = labels(&top);
+        assert!(names.contains(&"PI"), "{names:?}");
+        assert!(names.contains(&"Config"), "{names:?}");
+        assert!(names.contains(&"add"), "{names:?}");
+
+        let nested = complete_at(
+            "local M = require('./MathUtil')\nM.Config.|",
+            Some(&dom),
+            Some(caller),
+            &CFG,
+            false,
+        );
+        let nested_names = labels(&nested);
+        assert!(nested_names.contains(&"Gravity"), "{nested_names:?}");
     }
 
     #[test]
