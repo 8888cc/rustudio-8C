@@ -3606,34 +3606,46 @@ impl Editor {
             Some("command_palette") => self.ui.command_palette.toggle(),
             _ => {}
         }
-        // UI zoom works even while a text field (the Assistant prompt, a
-        // property box) has focus, as in a browser. egui's own keyboard zoom
-        // is off (new_in), so nothing else would take these keys.
-        let zoom_bindings: Vec<_> = self
-            .ui
-            .shortcuts
-            .non_global_bindings()
-            .iter()
-            .copied()
-            .filter(|(_, a)| matches!(*a, "zoom_in" | "zoom_out" | "zoom_reset"))
-            .collect();
-        let mut fired_zoom: Option<&'static str> = None;
-        ctx.input_mut(|i| {
-            for &(ks, action) in &zoom_bindings {
-                if i.consume_shortcut(&ks) {
-                    fired_zoom = Some(action);
-                    break;
-                }
-            }
-        });
-        if let Some(action) = fired_zoom {
-            self.ui_action(ctx, action);
-        }
         if self.ui.command_palette.open {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
         if ctx.egui_wants_keyboard_input() || self.props.enum_popup_open {
+            // UI zoom works even while a normal text field (the Assistant prompt,
+            // a property box) has focus, as in a browser. Keep Script Editor font
+            // zoom (`Ctrl+=/-/0` inside a focused script tab), Play-mode Ctrl
+            // suppression, and unmodified custom bindings intact.
+            let script_focused = (self.uses_script_dom() && crate::script_editor::web_dom::is_focused())
+                || ctx.memory(|m| m.focused()).is_some_and(|fid| {
+                    self.scripts.last_drawn.is_some_and(|(r, _)| fid == egui::Id::new(("script_text", r)))
+                        || self.scripts.bufs.keys().any(|&r| fid == egui::Id::new(("script_text", r)))
+                });
+            if !script_focused && !self.props.enum_popup_open {
+                let zoom_bindings: Vec<_> = self
+                    .ui
+                    .shortcuts
+                    .non_global_bindings()
+                    .iter()
+                    .copied()
+                    .filter(|(ks, a)| {
+                        matches!(*a, "zoom_in" | "zoom_out" | "zoom_reset")
+                            && (ks.modifiers.command || ks.modifiers.ctrl || ks.modifiers.alt)
+                            && !(suppress_ctrl && uses_ctrl(ks))
+                    })
+                    .collect();
+                let mut fired_zoom: Option<&'static str> = None;
+                ctx.input_mut(|i| {
+                    for &(ks, action) in &zoom_bindings {
+                        if i.consume_shortcut(&ks) {
+                            fired_zoom = Some(action);
+                            break;
+                        }
+                    }
+                });
+                if let Some(action) = fired_zoom {
+                    self.ui_action(ctx, action);
+                }
+            }
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
@@ -10767,5 +10779,43 @@ mod zoom_shortcut_tests {
         press_ctrl(&ctx, ed, egui::Key::Equals, true);
         assert!((ed.ui.zoom - (start + 0.1)).abs() < 1e-4, "zoom {} after Ctrl+= in text field", ed.ui.zoom);
         assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4, "egui zoomed on its own: {}", ctx.zoom_factor());
+    }
+
+    /// A focused Script Editor uses Ctrl+=/-/0 to scale script font size, so
+    /// Studio UI zoom must leave the key unconsumed for the editor.
+    #[test]
+    fn ctrl_equals_does_not_steal_script_editor_font_zoom() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        let script_ref = Ref::new();
+        ed.scripts.last_drawn = Some((script_ref, ctx.cumulative_frame_nr()));
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key: egui::Key::Equals, physical_key: None, pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let mut key_still_available = false;
+        let mut out = ctx.run_ui(input, |_| {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script_ref))));
+            ed.shortcuts(&ctx);
+            key_still_available = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals));
+        });
+        out.textures_delta.clear();
+        assert!((ed.ui.zoom - start).abs() < 1e-4, "UI zoom changed while script editor focused: {}", ed.ui.zoom);
+        assert!(key_still_available, "Ctrl+= was consumed before script editor could handle font zoom");
+    }
+
+    /// Command palette open blocks UI zoom shortcuts.
+    #[test]
+    fn ctrl_equals_ignored_while_command_palette_open() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        ed.ui.command_palette.open = true;
+        press_ctrl(&ctx, ed, egui::Key::Equals, true);
+        assert!((ed.ui.zoom - start).abs() < 1e-4, "UI zoom changed while command palette open: {}", ed.ui.zoom);
     }
 }
