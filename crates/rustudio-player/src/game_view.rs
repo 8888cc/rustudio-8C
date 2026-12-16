@@ -1240,7 +1240,7 @@ impl Game {
                         if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
                             let scale = sp.size / initial;
                             d.size = sp.size * (m.extent / initial);
-                            if mesh_id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+                            if rustudio_core::editable_source::is_raw_local_mesh(mesh_id) {
                                 // EditableMesh vertices stay in raw local coordinates
                                 // around (0, 0, 0) rather than being centered at CFrame.
                                 let off = m.center * scale;

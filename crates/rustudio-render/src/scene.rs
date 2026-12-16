@@ -2909,7 +2909,7 @@ fn part_draw_with_ctx(
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
             let initial = crate::skin::initial_size_of(doc, r);
-            if a.id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+            if rustudio_core::editable_source::is_raw_local_mesh(&a.id) {
                 if let Some((lo, hi)) = rustudio_core::editable_source::live_bounds(&a.id).or_else(|| {
                     rustudio_core::assets::generated(&a.id)
                         .and_then(|b| rustudio_core::mesh::parse(&b).ok())

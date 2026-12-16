@@ -14,6 +14,15 @@ use crate::vertex::Vertex;
 
 pub const IMG_PREFIX: &str = "rbxtemp://rustudio/editable/img/";
 pub const MESH_OBJ_PREFIX: &str = "rbxtemp://rustudio/editable/mesh/";
+pub const OPAQUE_MESH_PREFIX: &str = "rbxtemp://rustudio/opaque/datamodel/mesh/";
+
+/// Whether `id` is an EditableMesh-derived local mesh (either live/object
+/// `Content.fromObject(EditableMesh)` or an opaque DataModel mesh created by
+/// `AssetService:CreateDataModelContentAsync(EditableMesh)`), whose vertices
+/// stay in raw uncentered local coordinates.
+pub fn is_raw_local_mesh(id: &str) -> bool {
+    id.starts_with(MESH_OBJ_PREFIX) || id.starts_with(OPAQUE_MESH_PREFIX)
+}
 
 /// What the runtime keeps for EditableImages and EditableMeshes.
 pub trait EditableSource: Sync {

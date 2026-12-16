@@ -667,7 +667,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
                 piece_scale = crate::physics_mesh::scale(initial, size);
             }
         }
-        if pieces == 0 && id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+        if pieces == 0 && rustudio_core::editable_source::is_raw_local_mesh(&id) {
             let cofm = vec3_of(doc.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
             if cofm.is_finite() && cofm.length_squared() > 1e-10 {
                 box_offset = cofm * crate::physics_mesh::scale(initial, size);

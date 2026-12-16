@@ -2394,7 +2394,7 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
         None
     };
     if let Some(id) = id {
-        if id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+        if rustudio_core::editable_source::is_raw_local_mesh(&id) {
             if let Some((lo, hi)) = super::editable::snapshot_bounds(&id) {
                 return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
             }
@@ -12326,6 +12326,28 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         coll_fid,
                     )
                 })
+            } else if rustudio_core::editable_source::is_raw_local_mesh(&content) {
+                // Opaque DataModel mesh from CreateDataModelContentAsync(EditableMesh)
+                // shares Studio's raw uncentered mesh path.
+                #[cfg(target_arch = "wasm32")]
+                let compute_cfg = coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX
+                    || coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL;
+                #[cfg(not(target_arch = "wasm32"))]
+                let compute_cfg = true;
+                compute_cfg
+                    .then(|| {
+                        parsed_mesh.as_ref().map(|m| {
+                            rustudio_physics::physics_mesh::build_editable_physical_config(
+                                &m.positions,
+                                &m.positions,
+                                m.min,
+                                m.max,
+                                size,
+                                coll_fid,
+                            )
+                        })
+                    })
+                    .flatten()
             } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
                 Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
             } else {
