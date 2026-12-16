@@ -1399,7 +1399,7 @@ fn enter_levels(bodies: &mut BodySet, phase: u8, cfg: &Config) {
 }
 
 /// Studio(b, out, p = cfg = 0.4) [J2]: Iw = R·I·Rᵀ; if every
-/// gs_k ≤ Iw_kk·4p the body's own Iw⁻¹ () is used, else Iw'_kk = Iw_kk +
+/// gs_k ≤ Iw_kk·4p the body's own Iw⁻¹ is used, else Iw'_kk = Iw_kk +
 /// clamp(gs_k − Iw_kk·4p, 0, Iw_kk·1000) and
 /// Iw'⁻¹ its inverse (Studio; a singular Iw' takes the diagonal's reciprocals).
 /// Returns (Iw'⁻¹, Some(Iw) when augmented).
@@ -1453,7 +1453,7 @@ fn free_velocity(b: &BodySet, s: usize, cfg: &LevelCfg, gravity: Vec3, damp: f32
     // Gravity is the force (0, −m·g, 0) seeded into body after every solve
     // (STEP §4.0, Studio); rustudio's GravityScale (the Humanoid's) scales it.
     // The Humanoid / movers' forces (rapier user force) stand for (STEP §1.4
-    // "Apply forces"); no impulse accumulator () is fed yet.
+    // "Apply forces"); no impulse accumulator is fed yet.
     let m = if im > 0.0 { 1.0 / im } else { 0.0 };
     let seed = gravity * m * b.gravity_scale[s];
     // 6: F = (F_asm + F_solver)·dt + J;  τ likewise (f32, per axis, in this order).

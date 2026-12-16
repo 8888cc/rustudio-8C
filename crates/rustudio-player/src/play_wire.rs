@@ -199,6 +199,13 @@ pub(super) struct Update {
     /// Only the first carries `welcome`; the guest joins on the last.
     #[serde(default)]
     pub welcome_more: bool,
+    /// Authoritative server fixed-simulation frame (`FixedSim::frame()`) when
+    /// `Workspace.UseFixedSimulation` or `AuthorityMode == Server` is active.
+    #[serde(default)]
+    pub server_frame: Option<u64>,
+    /// Server's queued input count for this peer (input latency feedback).
+    #[serde(default)]
+    pub server_input_depth: Option<u8>,
 }
 
 impl Update {
@@ -218,6 +225,8 @@ impl Update {
             calls: Vec::new(),
             streamed: Vec::new(),
             welcome_more: false,
+            server_frame: None,
+            server_input_depth: None,
         }
     }
 

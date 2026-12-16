@@ -1037,7 +1037,7 @@ pub fn sweep_pieces(
 /// counter-clockwise seen from outside). Only front faces count: a shape
 /// inside terrain doesn't hit it on the way out. Returns the first contact
 /// as (index into `tris`, distance, touching point, contact normal), or
-/// `Err(())` when the shape starts touching a front face (Studio then
+/// `Err()` when the shape starts touching a front face (Studio then
 /// reports no terrain hit at all).
 pub fn sweep_triangles(
     probe: &Xform,
@@ -1465,8 +1465,8 @@ mod tests {
     }
 
     /// Laser Tag's FLOOR (121×5×381.5) and its sky-high containment slab,
-    /// Studio's Spherecast / Blockcast numbers (
-    /// raycast): exact at grazing angles, where parry's GJK came up short.
+    /// Studio's Spherecast / Blockcast numbers: exact at grazing angles,
+    /// where parry's GJK came up short.
     #[test]
     fn sweeps_meet_big_boxes_exactly() {
         let floor = at(Vec3::new(-83.5, 2.5, 160.75));

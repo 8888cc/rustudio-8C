@@ -258,7 +258,7 @@ fn finite(v: f32) -> Option<f32> {
 }
 
 impl Layout {
-    /// The saved dock, if it still has the 3D view (else the default is used).
+    /// The saved dock, if it still has the 3D view (else the default is ).
     pub fn dock(&self) -> Option<DockState<Tab>> {
         let d = self.dock.as_ref()?;
         let dock = d.filter_map_tabs(|t| t.to_tab());

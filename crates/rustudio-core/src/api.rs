@@ -1,5 +1,5 @@
-//! Roblox's API dump (app/api-dump.json: the Roblox Client Tracker's
-//! API-Dump.json for 0.750.0.7502041, public Roblox API dump
+//! Roblox's API dump (app/api-dump.json: the public Roblox API dump's
+//! API-Dump.json for 0.750.0.7502041.
 //! commit 4cb17f21dbb5: 970 classes, 3909 properties, 3725 functions, 871
 //! events, 670 enums), indexed for the gap telemetry and the coverage table:
 //! which members exist, where they are declared, and what a game script may

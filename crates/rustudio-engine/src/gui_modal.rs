@@ -8,7 +8,7 @@
 //! - Studio: the PlayerGui walks its children (16-byte shared pointers
 //!   at..), keeps the layer collectors and asks each.
 //! - Studio: a layer collector answers false when it isn't Enabled
-//!   (); otherwise true if any Modal button registered with it
+//!  ; otherwise true if any Modal button registered with it
 //!   (..) is shown: with FFlagOnlyVisibleFramesAllowModal
 //!   (Studio, on by default) by Studio(button, 0, 0, 1, 1), else
 //!   by the button's own visibility.
@@ -16,7 +16,7 @@
 //!   its layer collector exists and is Enabled, its absolute rect has an
 //!   area, every GuiObject ancestor up to the collector with
 //!  ClipsDescendants clips it and leaves some area, the
-//!   collector's own clip () too, and what's left lies on the screen.
+//!  collector's own clip too, and what's left lies on the screen.
 //!
 //! Here the GUI walk's layout (gui.rs `layout`, AbsolutePosition space) gives
 //! the rects; an object the walk didn't lay out isn't drawn, so isn't shown.

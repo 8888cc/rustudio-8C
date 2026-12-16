@@ -1,5 +1,4 @@
-//! Roblox Studio's Game Settings / Experience Settings API client
-//! API client:
+//! Experience Settings (Game Settings) API client:
 //! - `GameInfoController`: `develop/v2/universes/{id}/configuration`,
 //!   `develop/v1/universes/{id}/icon`, `games/v1/games/{id}/media`,
 //!   `publish/v1/games/{id}/icon`, `publish/v1/games/{id}/thumbnail/image`,

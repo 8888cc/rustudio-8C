@@ -1,23 +1,15 @@
-//! Studio's scene environment probe: the indoor reflection cube that
-//! DefaultUnifiedTiledFS samples as PrefilteredEnvIndoorTexture and blends
-//! toward PrefilteredEnvBlendTargetTexture by CB0[32].w.
+//! Indoor scene environment probe: captures and filters the indoor reflection
+//! cube and blends between probe slots as the camera moves.
 //!
-//! Every step is matched to Studio (0.744) and checked
-//! against RenderDoc captures of the Laser Tag template
-//! :
-//!
-//! * Region (Studio tracker, Studio trigger, Studio step,
-//!   Studio ray, Studio filter, Studio commit, Studio
-//!   sight check): 32 rays on a Fibonacci sphere from the camera, one a
-//!   frame, 256 studs; at least 85 % must hit; hits further than 1.5 x IQR
-//!   outside the 25th..75th distance percentiles are dropped; the box of the
-//!   rest and the seed, merged with the current box when that's smaller.
-//! * Capture (Studio faces, Studio FastConvolution): the box
-//!   centre, one 90-degree face a frame, then the convolution of mips 1 and
-//!   2 (one face a frame for mip 1, two for mip 2). Mips 3+ keep the default
-//!   indoor cube both slots start with.
-//! * Blend: CB0[32].w climbs by min(0.05 x turn + 0.05 x
-//!   move, 0.2) + 0.05 x dt a frame; at 1 the slots swap.
+//! * Region: 32 rays on a Fibonacci sphere from the camera, one a frame,
+//!  256 studs; at least 85 % must hit; hits further than 1.5 x IQR outside
+//!  the 25th..75th distance percentiles are dropped; the box of the rest and
+//!  the seed is merged with the current box when smaller.
+//! * Capture: captures one 90-degree face a frame from the box centre, then
+//!  convolves mips 1 and 2 (one face a frame for mip 1, two for mip 2).
+//!  Mips 3+ keep the default indoor cube both slots start with.
+//! * Blend: blend weight climbs by min(0.05 x turn + 0.05 x move, 0.2) +
+//!  0.05 x dt a frame; at 1 the slots swap.
 
 use glam::Vec3;
 

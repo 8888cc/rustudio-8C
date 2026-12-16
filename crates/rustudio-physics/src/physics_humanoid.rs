@@ -807,7 +807,7 @@ impl Physics {
                 let com = offset.inverse() * rv(pm.com);
                 rp::MassProperties::new(com, pm.mass, rv(pm.inertia))
             };
-            // Contacts use the part's own friction () and elasticity.
+            // Contacts use the part's own friction and elasticity.
             let props = client
                 .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
                 .unwrap_or_else(|| crate::physics::phys_props(doc, *r));

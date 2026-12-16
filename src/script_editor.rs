@@ -35,7 +35,7 @@ pub(crate) const SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY: &str = "script_custom_access
 pub(crate) const SCRIPT_IME_SUPPRESSED_FRAME_KEY: &str = "script_ime_suppressed_frame";
 
 /// Splits a script editor's available rect into `(editor_rect, toolbar_rect)`
-/// so the unified script quick-action bar (`Undo/Redo + Tab/()/{}/""/=/:/local/end
+/// so the unified script quick-action bar (`Undo/Redo + Tab//{}/""/=/:/local/end
 /// + All/Copy/Cut/Paste + Keyboard toggle`) docks flush at the bottom right
 /// above the soft keyboard on phones and tablets in both portrait and landscape.
 pub(crate) fn script_bottom_toolbar_split(avail: egui::Rect) -> (egui::Rect, egui::Rect) {
@@ -1883,7 +1883,7 @@ pub enum ScriptMobileAction<'a> {
     Cut,
     Insert(&'a str),
     /// Inserts text and moves the cursor back by `cursor_back` chars (e.g. `1`
-    /// for `"()"`, `"{}"`, `"\"\""` so the caret lands inside the pair).
+    /// for `""`, `"{}"`, `"\"\""` so the caret lands inside the pair).
     InsertWithOffset(&'a str, usize),
 }
 

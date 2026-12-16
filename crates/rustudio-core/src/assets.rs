@@ -5731,7 +5731,7 @@ pub fn mesh_for_upload(bytes: &[u8]) -> Option<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>)
 // with their own mesh UVs (Studio 0.744):
 // - layer list Studio: a CompositQuad body-colour fill per cell
 //   (Studio: type 1 → TexCompFS, blend One/Zero), then the Pants layer
-//   (), the Shirt layer (), the T-shirt (), each through
+//  , the Shirt layer , the T-shirt , each through
 //   avatar/compositing/R15Composit*Base.mesh (Studio: type 0 →
 //   TexCompPMAFS, blend One/InvSrcAlpha, colour = the clothing's Color3);
 // - draw Studio: TexCompOversampleVS (pos·scale + offset in an ortho

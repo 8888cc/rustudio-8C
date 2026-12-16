@@ -11957,7 +11957,7 @@ local BAD_RET = newproxy(false) -- a module that did not return exactly one valu
 -- (`coroutine.wrap(require)`, ctx false) it refuses (REE script_env,
 -- chunknames).
 local function require_path(path, ctx)
-    -- Studio's require raises without a position .
+    -- Studio's require raises without a position.
     local function fail(why) error(string.format('error requiring "%s": %s', path, why), 0) end
     local kind, rest
     local p2, p3 = path:sub(1, 2), path:sub(1, 3)

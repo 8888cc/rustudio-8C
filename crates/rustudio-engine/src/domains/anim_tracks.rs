@@ -2200,7 +2200,7 @@ fn composed<'a, T, V, E>(
 /// Blend the contributions in priority order, retaining load order within each
 /// priority. Reuse the contribution storage across a rig's joints.
 /// Measured in Studio: track weights < 0.001 are ignored; any remaining weight
-/// `(1 - used)` blends directly with the Identity quaternion (0, 0, 0, 1) in
+/// `(1 - )` blends directly with the Identity quaternion (0, 0, 0, 1) in
 /// the NLERP sum rather than post-slerping from Identity.
 fn blend(poses: &mut [(i64, Xform, f64)], legacy: bool) -> Option<Xform> {
     let result = if legacy { blend_with_weight::<true>(poses) } else { blend_with_weight::<false>(poses) };
@@ -2260,7 +2260,7 @@ fn blend_with_weight<const LEGACY: bool>(poses: &mut [(i64, Xform, f64)]) -> Opt
     } else {
         Quat::IDENTITY
     };
-    // Remaining weight (1 - used) NLERPs the normalized blended quaternion with Identity.
+    // Remaining weight (1 - ) NLERPs the normalized blended quaternion with Identity.
     if used < 1.0 {
         let u = used as f32;
         if rot.w < 0.0 {
@@ -2711,7 +2711,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         let tracks_start = pose_tracks.len();
         {
             let t = tracks(lua);
-            // Studio applies one track at a time in
+            // Studio applies one track at a time in reverse
             // activation order in legacy mode. Give each slot its own
             // rank within the priority so the per-joint mask still
             // determines which tracks consume the remaining weight.

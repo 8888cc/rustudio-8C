@@ -1,5 +1,4 @@
-//! Every number that shapes how the editor feels. Mirrored, with sources, in
-//!
+//! Tuning constants and default limits used across the editor and engine.
 
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
@@ -11,13 +10,13 @@ pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 pub const OS_DATE_MIN_TIME: f64 = -43_200.0;
 pub const OS_DATE_MAX_TIME: f64 = 32_535_215_999.0;
 
-// Replication focus, Studio 0.750.
+// Replication focus tracking clamp.
 pub const STREAM_FOCUS_LIMIT: f32 = 1_000_000.0;
-// Workspace radius validators, Studio 0.750.
+// Workspace streaming radius bounds.
 pub const STREAM_RADIUS_MIN: i32 = 64;
 pub const STREAM_RADIUS_MAX: i32 = 2_097_088;
 
-// AssetService, Studio 0.750. See .
+// Editable asset limits.
 pub const EDITABLE_IMAGE_MAX: u32 = 1024;
 pub const EDITABLE_IMAGE_EDIT_MAX: u32 = 2048;
 pub const EDITABLE_TRIANGLE_BYTES: u64 = 1024;
@@ -67,8 +66,8 @@ pub const MOON_PHASE: f32 = 0.75; // Lighting:GetMoonPhase: Roblox's moon has no
 /// Nominal grade of Studio's one-stud walkable climb per one-stud cell.
 /// The continuous face-angle cutoff approximates the voxel boundary.
 pub const NAV_MAX_SLOPE_DEG: f32 = 45.0;
-pub const SHAPECAST_MAX_SIZE: f32 = 512.0; // FInt ShapecastMaxSize (value at ): sphere diameter (radius + radius, compared ), block / part side length
-pub const SHAPECAST_MAX_DISTANCE: f32 = 1024.0; // FInt ShapecastMaxDistance (value at ): the cast direction's length
+pub const SHAPECAST_MAX_SIZE: f32 = 512.0; // FInt ShapecastMaxSize : sphere diameter (radius + radius, compared ), block / part side length
+pub const SHAPECAST_MAX_DISTANCE: f32 = 1024.0; // FInt ShapecastMaxDistance : the cast direction's length
 pub const MOUSE_RAY_LENGTH: f32 = 10000.0; // studs: how far Mouse.Hit / Mouse.Target look for terrain in Play
 pub const DEFAULT_GLOW_INTENSITY: f32 = 1.0; // Studio glows over-bright pixels (Neon) without an enabled BloomEffect; BloomEffect's own constructor defaults are Intensity 0.4, Size 24, Threshold 0.95
 pub const DEFAULT_GLOW_SIZE_PX: f32 = 24.0; // default Neon glow size without a BloomEffect
@@ -535,7 +534,7 @@ pub const CLIMB_BOTTOM_MARGIN: f32 = 0.3; // Studio,
 pub const CLIMB_GAP_FACTOR: f32 = 2.45; // 0x140ace7xx,
 pub const CLIMB_SINGLE_RUNG_DIVISOR: f32 = 5.0;
 pub const SWIM_FORCE_MAX: f32 = 10000.0; // Swimming Studio: the swim force's per-axis limit (X, Z both ways, Y down; 10000 / 0 / 10000, Studio −10000 ×3), × the Humanoid's scale³
-pub const SWIM_FORCE_UP_MAX: f32 = 1000.0; // the same, upward
+pub const SWIM_FORCE_UP_MAX: f32 = 1000.0; // the same, upward (.data default 1000)
 pub const SWIM_GAIN: f32 = 35.0; // Swimming Studio: force = 35 × mass × (desired − current velocity): the velocity closes on the move vector at 35 /s
 pub const SWIM_FLAT_RATIO: f32 = 2.0; // Studio: a move whose horizontal part exceeds 2 × its vertical swims flat at the full speed
 pub const SWIM_FLOAT_SPEED: f32 = 1.63; // studs/s up while submerged, R15: the humanoid floats to the surface (Studio: 1.63 while swimming forward, round 22 movement_probe water)

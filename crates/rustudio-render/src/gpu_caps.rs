@@ -125,7 +125,7 @@ pub fn mali_driver_release(driver_info: &str) -> Option<u32> {
 ///   drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
 /// - Legacy ARM Mali proprietary Vulkan drivers `r20p0` and earlier (e.g.
 ///   Mali-G72 MP3 `v1.r20p0-01rel0`) return `VK_ERROR_FRAGMENTED_POOL` from
-///   `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!()`
+///  `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!`
 ///   in `wgpu-hal`'s descriptor pool allocator; their OpenGL ES 3.2 drivers work.
 pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
     if info.backend != wgpu::Backend::Vulkan {

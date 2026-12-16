@@ -1,5 +1,4 @@
-//! Roblox Studio's Experience Settings (Game Settings) dialog
-//! API client:
+//! Experience Settings (Game Settings) dialog:
 //! - Layout: left category sidebar (`190px` wide, `40px` entries, `3px` blue
 //!   selection indicator, dirty/error dots), right scrollable form body with
 //!   Studio two-column rows & inline validation, sticky `52px` footer with

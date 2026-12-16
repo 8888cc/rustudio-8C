@@ -6321,7 +6321,7 @@ impl UserData for LSignal {
 
 /// Zero-table, zero-heap-box inline tagged Luau userdata (`SIGNAL_TAG`) for all Instance signals
 /// (`part.Changed`, `part:GetPropertyChangedSignal(...)`, `RunService.Heartbeat`, `be.Event`, etc.).
-/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>()` matches via `inline_tag_aliases`.
+/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>` matches via `inline_tag_aliases`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LInstSignal {
     pub inst: rbx_dom_weak::types::Ref,

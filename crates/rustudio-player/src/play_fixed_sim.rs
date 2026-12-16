@@ -354,7 +354,7 @@ impl Game {
         // Network clients run the player scripts in the guest process. An
         // empty queue holds the last state, including the player's camera.
         #[cfg(not(target_arch = "wasm32"))]
-        if network::input::consume(self) { return; }
+        if network::input::consume(self, frame) { return; }
         // Replicate any server-declared ControlState fields (e.g. custom
         // AvatarAbilities fields like Interact/Carry) to the client's copy so
         // PlayerModule/InputSlots can write them without "unknown field".

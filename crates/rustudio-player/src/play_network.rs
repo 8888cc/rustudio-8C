@@ -260,6 +260,8 @@ pub(crate) struct Peer {
     /// ControlState schemas taken while a chunked join was on its way: they
     /// go with the first update after it.
     deferred_schemas: input::Schemas,
+    /// Last `FixedSim::frame()` published to this peer (`None` until sent).
+    last_sent_server_frame: Option<u64>,
 }
 
 /// A large place's join snapshot crossing in several frames. The snapshot
@@ -287,7 +289,13 @@ impl ChunkedJoin {
 
     /// Sends the next frames within this tick's budget and the link's room.
     /// Returns true once the last frame is on its way.
-    fn pump(&mut self, publisher: &mut wire::Publisher, link: &PeerLink, max_frames: usize) -> Result<bool, String> {
+    fn pump(
+        &mut self,
+        publisher: &mut wire::Publisher,
+        link: &PeerLink,
+        max_frames: usize,
+        server_frame: Option<u64>,
+    ) -> Result<bool, String> {
         let started = Instant::now();
         let mut sent = 0;
         loop {
@@ -303,6 +311,9 @@ impl ChunkedJoin {
                 if !self.sent_header {
                     self.sent_header = true;
                     update.welcome = Some((self.title.clone(), self.player));
+                }
+                if !more {
+                    update.server_frame = server_frame;
                 }
                 update.welcome_more = more;
                 update.changes = changes;
@@ -347,6 +358,7 @@ impl Peer {
             join_stream: None,
             join_frames_per_tick: usize::MAX,
             deferred_schemas: Vec::new(),
+            last_sent_server_frame: None,
         }
     }
 
@@ -393,6 +405,13 @@ pub(crate) struct Guest {
     guest_equipped_tool: Option<Ref>,
     /// Signed-in avatar forwarded for local Play Solo client threads.
     local_avatar: Option<rustudio_engine::avatar::AvatarLook>,
+    /// Highest authoritative `FixedSim::frame()` received from the host
+    /// (monotonic).
+    latest_server_frame: Option<u64>,
+    /// Most recent server input queue depth reported for this peer.
+    latest_server_input_depth: Option<u8>,
+    /// Whether this guest has synced its `FixedSim` clock to the host.
+    clock_synced: bool,
 }
 
 impl Guest {
@@ -429,6 +448,9 @@ impl Guest {
             link_scanned: false,
             guest_equipped_tool: None,
             local_avatar: None,
+            latest_server_frame: None,
+            latest_server_input_depth: None,
+            clock_synced: false,
         }
     }
 
@@ -571,6 +593,7 @@ fn update_is_empty(update: &Update) -> bool {
         && update.scripts.is_empty()
         && update.streamed.is_empty()
         && update.schemas.is_empty()
+        && update.server_frame.is_none()
 }
 
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
@@ -721,9 +744,14 @@ impl Peer {
             }
             if let Some(join) = self.join_stream.as_mut() {
                 self.deferred_schemas.extend(schemas);
-                if join.pump(&mut self.publisher, &self.link, self.join_frames_per_tick)? {
+                let cur_server_frame = s
+                    .authority
+                    .fixed_simulation
+                    .then(|| s.fixed.as_ref().map_or(0, |f| f.frame()));
+                if join.pump(&mut self.publisher, &self.link, self.join_frames_per_tick, cur_server_frame)? {
                     self.join_stream = None;
                     self.joined = true;
+                    self.last_sent_server_frame = cur_server_frame;
                 }
                 return Ok(());
             }
@@ -746,6 +774,16 @@ impl Peer {
         } else {
             None
         };
+        let cur_server_frame = s
+            .authority
+            .fixed_simulation
+            .then(|| s.fixed.as_ref().map_or(0, |f| f.frame()));
+        let server_frame = if cur_server_frame != self.last_sent_server_frame || !self.joined {
+            self.last_sent_server_frame = cur_server_frame;
+            cur_server_frame
+        } else {
+            None
+        };
         let simulation = self.simulation.capture(s);
         let doc = s.other_doc.as_mut().ok_or("missing player replica")?;
         let w = s
@@ -754,6 +792,8 @@ impl Peer {
             .and_then(|c| c.world.as_mut())
             .ok_or("missing player world")?;
         let proxy = w.play_peer.as_mut().ok_or("missing player link")?;
+        let server_input_depth = (s.authority.server && server_frame.is_some())
+            .then(|| proxy.inputs.len().min(u8::MAX as usize) as u8);
         let local_welcome_doc = if !self.joined && self.link.is_local() {
             doc.dom.share_properties();
             let cloned = Document::from_play_dom(doc.dom.clone(), doc.title.clone());
@@ -817,6 +857,8 @@ impl Peer {
             streamed,
             schemas,
             welcome_more: false,
+            server_frame,
+            server_input_depth,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             self.link.send_welcome_doc(welcome_doc, player, update)
@@ -870,7 +912,8 @@ impl Peer {
                 ToHost::Predict(ids) => self.targets.subscribe(ids, s)?,
                 ToHost::Input(frame) => {
                     if s.authority.server {
-                        input::queue(w.play_peer.as_mut().ok_or("missing peer")?, frame);
+                        let server_frame = s.fixed.as_ref().map(|f| f.frame());
+                        input::queue(w.play_peer.as_mut().ok_or("missing peer")?, frame, server_frame);
                     }
                 }
                 ToHost::Bodies(commands) => {
@@ -1495,6 +1538,12 @@ impl Guest {
         if joining {
             game.start_guest_autoplay_sounds();
         }
+        if let Some(sf) = frame.server_frame {
+            self.latest_server_frame = Some(self.latest_server_frame.map_or(sf, |prev| prev.max(sf)));
+        }
+        if let Some(depth) = frame.server_input_depth {
+            self.latest_server_input_depth = Some(depth);
+        }
         if let Some(sim) = frame.simulation {
             let own = self.camera_subject.and_then(|h| game.play.as_ref()?.map.c2s.get(&h).copied());
             self.simulation.receive(*sim, own);
@@ -1503,6 +1552,72 @@ impl Guest {
             ack.reconcile(game);
         }
         Ok(())
+    }
+
+    /// Synchronizes the guest's `FixedSim` clock with the host's authoritative
+    /// `server_frame` (targeting a 2-frame server input buffer).
+    /// Returns the clock rate multiplier for this tick's `FixedSim::advance_scaled`.
+    fn sync_fixed_clock(&mut self, game: &mut Game) -> f64 {
+        let Some(s) = game.play.as_mut().filter(|s| s.authority.fixed_simulation) else {
+            return 1.0;
+        };
+        let Some(srv) = self.latest_server_frame else {
+            return 1.0;
+        };
+        let rtt_s = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .map_or(0.0, |w| w.network_ping.max(0.0));
+        let half_rtt_frames = (rtt_s * 0.5 * mech::SIM_HZ).ceil() as u64;
+        // Target a 2-frame server input buffer: keep
+        // the Server Authority client ~2 ticks + one-way RTT ahead of the
+        // server so inputs arrive before their intended server step without
+        // overflowing `SA_SERVER_INPUT_CAPACITY` (8).
+        let target_lead = if s.authority.server {
+            (half_rtt_frames + 2).min((mech::SA_SERVER_INPUT_CAPACITY - 2) as u64)
+        } else {
+            half_rtt_frames
+        };
+        let target = srv.saturating_add(target_lead);
+        let fixed = s.fixed.get_or_insert_with(Default::default);
+        let cur = fixed.frame();
+        // Initial join sync, large client stall (e.g. CoreScripts startup), or
+        // extreme clock divergence: snap directly onto the server's timeline.
+        let large_behind = cur.saturating_add(4) < srv;
+        let extreme_ahead = cur > srv.saturating_add((mech::SA_HISTORY_FRAMES / 2) as u64);
+        if !self.clock_synced || large_behind || extreme_ahead {
+            fixed.set_frame(target);
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.sim.frame = target;
+            }
+            if s.authority.server {
+                if self.clock_synced {
+                    s.sa_client_inputs.clear();
+                }
+                s.sa_client_frame = target.saturating_sub(1);
+            }
+            self.clock_synced = true;
+            return 1.0;
+        }
+        // Steady-state smooth clock convergence (avoids jarring frame snaps):
+        // prevent overflowing the host's input buffer, gently speed up when
+        // behind target lead, and gently slow down when ahead.
+        if s.authority.server && cur >= srv.saturating_add(mech::SA_SERVER_INPUT_CAPACITY as u64) {
+            return 0.0;
+        }
+        let err = cur as i64 - target as i64;
+        if err <= -3 {
+            1.25
+        } else if err < 0 {
+            1.08
+        } else if err >= 3 {
+            0.80
+        } else if err > 1 {
+            0.92
+        } else {
+            1.0
+        }
     }
 
     fn tick(
@@ -1610,7 +1725,10 @@ impl Guest {
         let direction = (forward * (held("W") - held("S")) + forward.cross(Vec3::Y) * (held("D") - held("A")))
             .clamp_length_max(1.);
         let jump = keys.began.iter().any(|(key, consumed)| key == "Space" && !consumed);
-        let sim_frames = input::step(game, dt, |frame| self.link.send(ToHost::Input(frame), false))?;
+        let sim_rate = self.sync_fixed_clock(game);
+        let sim_frames = input::step_synced(game, dt, sim_rate, self.clock_synced, |frame| {
+            self.link.send(ToHost::Input(frame), false)
+        })?;
         if sim_frames.is_none() {
             // Classic guests have no host simulation phase of their own.
             // Run the same PreAnimation, Animator and PreSimulation work as
@@ -1618,7 +1736,8 @@ impl Guest {
             game.lua_pre_physics(RunMode::Play, dt, 0);
             game.lua_pre_physics(RunMode::Play, dt, 1);
         }
-        if sim_frames.is_some_and(|n| n > 0) {
+        let is_server_auth = game.play.as_ref().is_some_and(|s| s.authority.server);
+        if is_server_auth && sim_frames.is_some_and(|n| n > 0) {
             self.targets.update(game.play.as_ref().unwrap(), &self.link)?;
         }
         let mut phase = ServerPhase {
@@ -1659,7 +1778,7 @@ impl Guest {
         if !guest_actions.is_empty() {
             self.link.send(ToHost::Action(guest_actions), false)?;
         }
-        if sim_frames.is_none() {
+        if !is_server_auth {
             self.send_tracks(game)?;
         }
         game.collect_garbage(dt, host);
@@ -3606,6 +3725,110 @@ mod parallel_solo_parity_tests {
         assert!(
             (posed_cli - rest_cli).length() > 0.5,
             "server-played animation must pose client limb CFrame (rest={rest_cli:?}, posed={posed_cli:?})"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_guest_runs_client_runcontext_scripts() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let sp = doc
+                .find_child(doc.dom.root_ref(), "StarterPlayer")
+                .expect("StarterPlayer");
+            doc.dom.insert(
+                sp,
+                InstanceBuilder::new("Script")
+                    .with_name("ClientBoot")
+                    .with_property(
+                        "RunContext",
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+                    )
+                    .with_property(
+                        "Source",
+                        Variant::String(
+                            "game:GetService('Workspace'):SetAttribute('ClientBootRan', true)".into(),
+                        ),
+                    ),
+            );
+        });
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..8 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"assert(workspace:GetAttribute("ClientBootRan") == true, "initial RunContext=Client script must run on Guest")"#,
+            ),
+            None
+        );
+        // A RunContext=Client Script replicated after join must also start on Guest.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local s = Instance.new("Script")
+                s.Name = "LateClientScript"
+                s.RunContext = Enum.RunContext.Client
+                s.Source = "game:GetService('Workspace'):SetAttribute('LateClientRan', true)"
+                s.Parent = game:GetService("ReplicatedStorage")
+                "#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"assert(workspace:GetAttribute("LateClientRan") == true, "late RunContext=Client script must run on Guest")"#,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parallel_solo_guest_ias_camera_follows_character() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.dom
+                .get_by_ref_mut(ws)
+                .unwrap()
+                .properties
+                .insert(
+                    ustr("PlayerScriptsUseInputActionSystem"),
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+                );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        // Move character away from origin and step so CameraModule updates Focus/CFrame.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                root.CFrame = CFrame.new(40, 5, -30)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..10 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local cam = workspace.CurrentCamera
+                local focusDist = (cam.Focus.Position - root.Position).Magnitude
+                assert(focusDist < 5, "IAS CameraModule must track character, focusDist=" .. tostring(focusDist) .. " cam=" .. tostring(cam.CFrame.Position))
+                local camDist = (cam.CFrame.Position - root.Position).Magnitude
+                assert(camDist < 25, "IAS CameraModule CFrame must follow character, camDist=" .. tostring(camDist) .. " cam=" .. tostring(cam.CFrame.Position))
+                "#,
+            ),
+            None
         );
     }
 }

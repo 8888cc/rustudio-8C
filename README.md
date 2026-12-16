@@ -116,8 +116,8 @@ On Debian/Ubuntu, install `pkg-config`, `libasound2-dev`, and `libudev-dev`.
 git clone https://github.com/rustudio-org/rustudio
 cd rustudio
 cargo build --release
-./target/release/rustudio --demo           # sample scene
-./target/release/rustudio my_place.rbxl    # open a place
+./target/release/rustudio --demo # sample scene
+./target/release/rustudio my_place.rbxl # open a place
 ```
 
 - **Linux:** `./install.sh` builds and installs for your user (`--no-build`
@@ -186,7 +186,6 @@ keeps the session in your system keyring (the Keychain on macOS); on hosted
 - [WEB.md](docs/WEB.md): browser build (WASM), self-hosting, and `web.rustudio.org` architecture
 - [DEVELOPING.md](docs/DEVELOPING.md): workspace layout, command-line options and tests
 - [AUTH.md](docs/AUTH.md): Roblox sign-in, session storage, and publishing
-- []: every tuning number and where it comes from
 - [ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing
 - [TEAMCREATE.md](docs/TEAMCREATE.md): Team Create
 - [PROFILING.md](docs/PROFILING.md): profiler captures and the CLI that reads them

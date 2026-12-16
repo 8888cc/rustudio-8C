@@ -2042,7 +2042,7 @@ fn draw_mips(
 }
 
 /// The mip-chain copy `WorldGuiPass` makes of a `width` x `height` egui
-/// texture (every level is drawn when it is first used).
+/// texture (every level is drawn when it is first ).
 pub fn mip_copy_key(width: u32, height: u32) -> egui_wgpu::prewarm::Key {
     egui_wgpu::prewarm::Key {
         width,

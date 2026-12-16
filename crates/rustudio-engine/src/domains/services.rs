@@ -1769,7 +1769,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             // pcall inside keeps the error as raised: its message alone, a
             // non-string error none (REE script_editor "error ... Unexpected
             // error (@86: bad callback) while invoking callback", "error-table
-            // ... Unexpected error () while invoking callback").
+            // ... Unexpected error while invoking callback").
             let guarded: Function = lua
                 .load("local cb, src = ... return pcall(cb, src)")
                 .set_name("=ScriptEditorService")
