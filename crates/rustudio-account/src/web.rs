@@ -2644,6 +2644,11 @@ pub mod cloud {
                 .ok_or_else(|| {
                     Error("Place Publishing: completed operation has no valid revisionId".into())
                 })?;
+            if op.pointer("/response/isPublished").and_then(Value::as_bool) != Some(published) {
+                return Err(Error(format!(
+                    "Place Publishing: revision {version} did not confirm isPublished={published}"
+                )));
+            }
             Ok(version)
         }
 

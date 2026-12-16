@@ -1759,6 +1759,14 @@ impl AssetManager {
                                 individual = Some(i);
                                 ui.close();
                             }
+                            let link = row.source.trim();
+                            if !link.is_empty() && ui.button("Copy Asset Link").clicked() {
+                                self.actions.push(Action::CopyText(
+                                    link.to_owned(),
+                                    format!("Copied {link}"),
+                                ));
+                                ui.close();
+                            }
                             if ui.button("Select Usages").clicked() {
                                 self.actions.push(Action::SelectInstances(row.usages.clone()));
                                 ui.close();
@@ -2239,6 +2247,81 @@ mod tests {
         local.refresh(&doc, true);
         local.review(&shown, 17);
         assert!(local.batch.is_none());
+    }
+
+    #[test]
+    fn local_asset_context_menu_copies_asset_link() {
+        let (_doc, mut manager) = fixture();
+        manager.persist.scope = Scope::Local;
+        let expected_uri = manager.local.rows[0].source.clone();
+        assert!(!expected_uri.trim().is_empty());
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(520.0, 420.0));
+        let footer = egui::Rect::from_min_size(egui::pos2(0.0, 420.0), egui::vec2(520.0, 32.0));
+        let draw = |manager: &mut AssetManager, input: egui::RawInput| {
+            let mut out = ctx.run_ui(input, |ui| {
+                manager.draw_local(ui, rect, footer);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Frame 1: locate the first rendered local asset row by its name text.
+        let first_name = manager.local.rows[0].name.clone();
+        let out0 = draw(&mut manager, egui::RawInput::default());
+        let mut row_pos = None;
+        for clipped in &out0.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == first_name {
+                    row_pos = Some(t.pos + t.galley.size() * 0.5);
+                    break;
+                }
+            }
+        }
+        let row_pos = row_pos.expect("first local asset row should be painted");
+
+        // Right-click the row to open its context menu.
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(row_pos));
+            input.events.push(egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = draw(&mut manager, input);
+        }
+
+        // Find and click "Copy Asset Link" in the open context menu.
+        let out_menu = draw(&mut manager, egui::RawInput::default());
+        let mut copy_pos = None;
+        for clipped in &out_menu.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == "Copy Asset Link" {
+                    copy_pos = Some(t.pos + t.galley.size() * 0.5);
+                    break;
+                }
+            }
+        }
+        let pos = copy_pos.expect("Copy Asset Link should appear in Local Assets context menu");
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = draw(&mut manager, input);
+        }
+        let copied = manager.actions.iter().any(|a| {
+            matches!(a, Action::CopyText(uri, _) if uri == &expected_uri)
+        });
+        assert!(copied, "expected Action::CopyText({expected_uri:?}), got {:?}", manager.actions);
     }
 
     #[test]

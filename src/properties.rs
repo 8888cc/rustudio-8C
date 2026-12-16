@@ -254,6 +254,8 @@ pub struct PropertiesState {
     rigid_links: std::cell::RefCell<
         Option<(u64, u64, std::rc::Rc<rustc_hash::FxHashMap<Ref, Vec<Ref>>>)>,
     >,
+    /// Property row whose asset URI was just copied via the mobile copy button `(prop, until_time)`.
+    copied_prop: Option<(String, f64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -3315,6 +3317,7 @@ impl Editor {
                 } else {
                     display.clone()
                 };
+                let is_asset_uri = matches!(other, Variant::ContentId(_) | Variant::Content(_));
                 let editable = !ro
                     && matches!(
                         other,
@@ -3329,14 +3332,84 @@ impl Editor {
                             | Variant::Content(_)
                     );
                 let editing = self.props.editing.as_ref().is_some_and(|(k, _)| k == name);
+                let show_mobile_copy = !editing
+                    && is_asset_uri
+                    && !mixed
+                    && !display.trim().is_empty()
+                    && rustudio_core::rustudio_settings::mobile_ui();
+                let mut val_rect = v;
+                let mut clicked_copy = false;
+                if show_mobile_copy && v.width() > 36.0 {
+                    let btn_w = 24.0;
+                    let btn_h = (v.height() - 4.0).clamp(18.0, 24.0);
+                    let copy_rect = Rect::from_min_size(
+                        Pos2::new(v.max.x - btn_w, v.center().y - btn_h * 0.5),
+                        Vec2::new(btn_w, btn_h),
+                    );
+                    val_rect = Rect::from_min_max(
+                        v.min,
+                        Pos2::new((copy_rect.min.x - 4.0).max(v.min.x), v.max.y),
+                    );
+                    let now = p.ui.input(|i| i.time);
+                    let just_copied = self
+                        .props
+                        .copied_prop
+                        .as_ref()
+                        .is_some_and(|(k, until)| k == name && now < *until);
+                    let copy_resp = p
+                        .ui
+                        .interact(copy_rect, p.ui.id().with(("prop_copy_uri", name)), Sense::click())
+                        .on_hover_text(if just_copied { "Copied!" } else { "Copy asset link" });
+                    let on_copy_btn = resp
+                        .interact_pointer_pos()
+                        .is_some_and(|q| copy_rect.contains(q));
+                    let painter = p.ui.painter();
+                    painter.rect_filled(
+                        copy_rect,
+                        egui::CornerRadius::same(4),
+                        dropdown_bg(copy_resp.hovered()),
+                    );
+                    painter.rect_stroke(
+                        copy_rect,
+                        egui::CornerRadius::same(4),
+                        Stroke::new(
+                            1.0,
+                            if just_copied {
+                                rustudio_engine::theme::success()
+                            } else {
+                                grid_line()
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    rustudio_engine::ti::paint(
+                        painter,
+                        Rect::from_center_size(copy_rect.center(), Vec2::splat(13.0)),
+                        if just_copied { "check" } else { "copy" },
+                        if just_copied {
+                            rustudio_engine::theme::success()
+                        } else {
+                            text()
+                        },
+                    );
+                    if copy_resp.clicked() || (clicked_value && on_copy_btn) {
+                        clicked_copy = true;
+                        p.ui.ctx().copy_text(display.clone());
+                        self.props.copied_prop = Some((name.to_string(), now + 1.4));
+                        self.info(format!("Copied {display}"));
+                        p.ui.ctx().request_repaint_after(std::time::Duration::from_millis(1450));
+                    }
+                    self.ui_rects.insert("props.copy_uri", copy_rect);
+                }
+                let open_edit = clicked_value && editable && !clicked_copy;
                 if !editing && matches!(other, Variant::String(_)) {
-                    Self::value_label(p, v, &display, if ro { read_only() } else { text() });
-                    if let Some(t) = self.text_cell(p, name, Rect::NOTHING, &edit_initial, ro, clicked_value && editable) {
+                    Self::value_label(p, val_rect, &display, if ro { read_only() } else { text() });
+                    if let Some(t) = self.text_cell(p, name, Rect::NOTHING, &edit_initial, ro, open_edit) {
                         if let Some(nv) = parse_like(other, &t) {
                             edits.push(Edit::Prop(name.to_string(), nv));
                         }
                     }
-                } else if let Some(t) = self.text_cell(p, name, v, &edit_initial, ro, clicked_value && editable) {
+                } else if let Some(t) = self.text_cell(p, name, val_rect, &edit_initial, ro, open_edit) {
                     if let Some(nv) = parse_like(other, &t) {
                         edits.push(Edit::Prop(name.to_string(), nv));
                     }
@@ -6656,5 +6729,98 @@ mod tests {
         let h_undone = super::cf_of(ed.game.doc.prop(handle, "CFrame")).unwrap();
         assert!(c1_undone.pos.length() < 1e-4);
         assert!((h_undone.pos - hand_xf.pos).length() < 1e-3);
+    }
+
+    #[test]
+    fn mobile_asset_uri_copy_button_copies_without_editing_and_hides_on_desktop() {
+        use rbx_dom_weak::types::{ContentId, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let uri = "rbxtemp://rustudio/import/68e1a9f3b4c2/spin.png";
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let decal = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Decal")
+                .with_name("SpinDecal")
+                .with_property("Texture", Variant::ContentId(ContentId::from(uri))),
+        );
+        ed.game.doc.selection = vec![decal];
+
+        // Desktop: no inline copy button on asset URI rows.
+        {
+            let _desktop = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(false));
+            ed.ui_rects.clear();
+            let mut edits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut p = super::Painter { ui, width: 320.0, x0: 0.0 };
+                ed.prop_row(&mut p, &[decal], decal, "Decal", "Texture", false, &mut edits);
+            });
+            out.textures_delta.clear();
+            assert!(
+                !ed.ui_rects.contains_key("props.copy_uri"),
+                "desktop Properties must not show the mobile-only inline copy button"
+            );
+        }
+
+        // Mobile: inline copy button appears, copies full URI, and does not enter text edit mode.
+        {
+            let _mobile = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+            ed.ui_rects.clear();
+            let mut edits = Vec::new();
+            let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut p = super::Painter { ui, width: 320.0, x0: 0.0 };
+                ed.prop_row(&mut p, &[decal], decal, "Decal", "Texture", false, &mut edits);
+            });
+            out0.textures_delta.clear();
+            let copy_rect = *ed
+                .ui_rects
+                .get("props.copy_uri")
+                .expect("mobile Properties should draw inline copy button for non-empty Texture");
+            let center = copy_rect.center();
+
+            let mut press = egui::RawInput::default();
+            press.events.push(egui::Event::PointerMoved(center));
+            press.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out1 = ctx.run_ui(press, |ui| {
+                let mut p = super::Painter { ui, width: 320.0, x0: 0.0 };
+                ed.prop_row(&mut p, &[decal], decal, "Decal", "Texture", false, &mut edits);
+            });
+            out1.textures_delta.clear();
+
+            let mut release = egui::RawInput::default();
+            release.events.push(egui::Event::PointerMoved(center));
+            release.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(release, |ui| {
+                let mut p = super::Painter { ui, width: 320.0, x0: 0.0 };
+                ed.prop_row(&mut p, &[decal], decal, "Decal", "Texture", false, &mut edits);
+            });
+            out.textures_delta.clear();
+
+            let copied = out.platform_output.commands.iter().any(|c| {
+                matches!(c, egui::OutputCommand::CopyText(t) if t == uri)
+            });
+            assert!(copied, "tapping mobile copy button should copy full URI; got {:?}", out.platform_output.commands);
+            assert!(
+                !ed.props.editing_active(),
+                "tapping mobile copy button must not open inline text edit / keyboard"
+            );
+        }
     }
 }
