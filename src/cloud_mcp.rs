@@ -131,6 +131,7 @@ impl crate::app::Editor {
         let recent = live.sent.recent(Instant::now(), UNCONFIRMED_WINDOW);
         json!({
             "state": state,
+            "read_only": live.read_only,
             "universe_id": live.universe,
             "place_id": live.place,
             "place_name": live.origin.as_ref().map(|o| o.name.clone()),
@@ -164,6 +165,9 @@ impl crate::app::Editor {
             .class_of(reference)
             .is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
         let live = self.cloud.live.as_mut().filter(|l| l.document_id == Some(doc_id)).ok_or("This window isn't in a live Team Create session")?;
+        if live.read_only {
+            return Err("Team Create is in Read-Only mode; script edits stay local and cannot be committed to the server".into());
+        }
         if !is_script {
             return Err("That instance isn't a script".into());
         }

@@ -176,6 +176,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        or File > Experience Settings (settings)
   --play               start Play (F5) right after loading
   --team-create U P    join the live Team Create server for universe U, place P
+  --read-only          with --team-create, join in Read-Only safe mode (no outgoing edits)
   --no-ui              no rustudio UI: the window (exactly --window WxH) shows the
                        3D view alone, no menus, ribbon, Explorer, Properties,
                        Output or status bar (none of them is built). Without
@@ -838,6 +839,7 @@ pub fn run() -> eframe::Result<()> {
     let mut actions: Vec<(f32, app::HarnessAction)> = Vec::new();
     let mut open_roblox: Option<u64> = None;
     let mut team_create: Option<(u64, u64)> = None;
+    let mut team_create_read_only = false;
     let mut roblox_picker: Option<cloud_ui::PickerTab> = None;
     let mut roblox_settings = false;
     let mut local_copy = false;
@@ -1247,6 +1249,7 @@ pub fn run() -> eframe::Result<()> {
                     _ => { eprintln!("--team-create requires UNIVERSE_ID PLACE_ID"); std::process::exit(2); }
                 }
             }
+            "--read-only" => team_create_read_only = true,
             "--open-roblox" => {
                 let v = args.next().unwrap_or_default();
                 match rustudio_account::parse_place_ref(&v) {
@@ -1379,6 +1382,7 @@ pub fn run() -> eframe::Result<()> {
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
         team_create,
+        team_create_read_only,
         roblox_picker,
         roblox_settings,
         ui_due: Vec::new(),

@@ -78,6 +78,7 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
         rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
         transport_closed: Arc::new(AtomicBool::new(false)),
+        read_only: Arc::new(AtomicBool::new(false)),
     })
 }
 

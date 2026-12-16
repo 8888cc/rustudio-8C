@@ -227,6 +227,9 @@ pub struct LiveSession {
     /// Set once the underlying QUIC transport reports closure or a send/recv
     /// disconnect, so `on_app_resumed` knows immediately whether the socket died.
     pub(crate) transport_closed: Arc<AtomicBool>,
+    /// When true, blocks all outgoing place/script/annotation/publish mutations
+    /// at the session boundary while still allowing passive reads and presence.
+    pub(crate) read_only: Arc<AtomicBool>,
 }
 
 impl LiveSession {
@@ -317,6 +320,7 @@ impl LiveSession {
             rtt_ms,
             last_rx_wall_ms,
             transport_closed,
+            read_only: Arc::new(AtomicBool::new(false)),
         })
     }
     #[cfg(target_arch = "wasm32")]
@@ -346,6 +350,51 @@ impl LiveSession {
     pub fn is_transport_closed(&self) -> bool {
         self.transport_closed.load(Ordering::Acquire)
     }
+
+    /// Enables or disables protocol-level Read-Only (Safe) mode on this session.
+    /// While enabled, every outgoing instance, property, terrain, script,
+    /// annotation, and cloud-save mutation is rejected before it can enter the
+    /// transport queue.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::Release);
+    }
+
+    /// True when this Team Create session blocks all outgoing mutations.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
+
+    fn is_read_only_safe(edit: &LiveEdit) -> bool {
+        match edit {
+            LiveEdit::Property { class, name, .. } => {
+                class == "Player"
+                    && matches!(
+                        name.as_str(),
+                        "CloudEditCameraCoordinateFrame" | "CloudEditPlayerActive"
+                    )
+            }
+            LiveEdit::Event { class, name, .. } => matches!(
+                (class.as_str(), name.as_str()),
+                ("Player", "CloudEditSelectionChanged")
+                    | ("VersionControlService", "RequestAllEditorsSignal")
+                    | (
+                        "AnnotationsService",
+                        "ServerLoadAnnotations"
+                            | "ServerLoadAnnotationReplies"
+                            | "ServerLoadResolvedAnnotations"
+                    )
+                    | (
+                        "CollaboratorsService",
+                        "CollaboratorStatusUpdateRequestedSignal"
+                    )
+            ),
+            LiveEdit::Create { .. }
+            | LiveEdit::Delete(_)
+            | LiveEdit::ChangeAttribute { .. }
+            | LiveEdit::Reparent { .. }
+            | LiveEdit::Terrain { .. } => false,
+        }
+    }
     pub fn send_property(
         &self,
         id: u64,
@@ -364,6 +413,9 @@ impl LiveSession {
         self.send_edit(LiveEdit::Event {id,class,name,args})
     }
     pub fn allocate_id(&self) -> Result<u64> {
+        if self.is_read_only() {
+            return Err(NetError::Other("Team Create session is in Read-Only mode".into()));
+        }
         self.next_id
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
                 (id != 0 && id as u32 != u32::MAX).then_some(id + 1)
@@ -371,6 +423,9 @@ impl LiveSession {
             .map_err(|_| NetError::Other("Team Create instance namespace is unavailable".into()))
     }
     fn send_edit(&self, edit: LiveEdit) -> Result<()> {
+        if self.is_read_only() && !Self::is_read_only_safe(&edit) {
+            return Err(NetError::Other("Team Create session is in Read-Only mode".into()));
+        }
         self.commands
             .send(edit)
             .map_err(|_| NetError::Other("Team Create edit queue is unavailable".into()))
@@ -2159,6 +2214,75 @@ mod tests {
         r.buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x02, 0xaa, 0xbb]);
         assert!(r.has_complete_frame());
         assert!(r.pop_buffered_frame().unwrap().is_err());
+    }
+
+    #[test]
+    fn read_only_session_blocks_all_mutations_and_allows_reads_and_presence() {
+        let (_evt_tx, events) = mpsc::channel();
+        let (commands, cmd_rx) = mpsc::channel();
+        let session = LiveSession {
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            commands,
+            next_id: Arc::new(AtomicU64::new(100)),
+            rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
+            transport_closed: Arc::new(AtomicBool::new(false)),
+            read_only: Arc::new(AtomicBool::new(true)),
+        };
+
+        assert!(session.is_read_only());
+        assert!(session.allocate_id().is_err());
+        assert!(session.send_create(1, "Part".into(), 2, vec![]).is_err());
+        assert!(session.send_delete(1).is_err());
+        assert!(session.send_reparent(1, 2).is_err());
+        assert!(session.send_change_attribute(1, "Attr".into(), vec![1]).is_err());
+        assert!(session
+            .send_property(1, "Part".into(), "Name".into(), PropValue::String("X".into()))
+            .is_err());
+        assert!(session
+            .send_property(1, "Player".into(), "Name".into(), PropValue::String("X".into()))
+            .is_err());
+        assert!(session
+            .send_terrain(
+                1,
+                vec![crate::replicator::TerrainChunk {
+                    mode: None,
+                    origin: [0, 0, 0],
+                    size_log2: 4,
+                    lod: 0,
+                    runs: vec![],
+                    boxes: vec![],
+                }],
+            )
+            .is_err());
+        assert!(session
+            .send_event(
+                1,
+                "TeamCreatePublishService".into(),
+                "TeamCreatePlaceUploadRequest".into(),
+                vec![],
+            )
+            .is_err());
+        assert!(session
+            .send_event(1, "LiveScriptingService".into(), "SendAtomicOperation".into(), vec![])
+            .is_err());
+        assert!(session
+            .send_event(1, "AnnotationsService".into(), "AnnotationAdded".into(), vec![])
+            .is_err());
+        assert!(cmd_rx.try_recv().is_err(), "no mutation may enter the command queue");
+
+        // Harmless presence and read queries still pass through.
+        assert!(session
+            .send_property(1, "Player".into(), "CloudEditPlayerActive".into(), PropValue::Bool(true))
+            .is_ok());
+        assert!(session
+            .send_event(1, "VersionControlService".into(), "RequestAllEditorsSignal".into(), vec![])
+            .is_ok());
+        assert!(session
+            .send_event(1, "AnnotationsService".into(), "ServerLoadAnnotations".into(), vec![])
+            .is_ok());
+        assert_eq!(cmd_rx.try_iter().count(), 3);
     }
 }
 

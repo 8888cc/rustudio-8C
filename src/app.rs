@@ -148,6 +148,7 @@ pub struct Harness {
     /// is checked.
     pub open_roblox: Option<(u64, bool)>,
     pub team_create: Option<(u64, u64)>,
+    pub team_create_read_only: bool,
     /// `--roblox-picker TAB`: show File > Open from Roblox on that tab.
     pub roblox_picker: Option<crate::cloud_ui::PickerTab>,
     pub roblox_settings: bool,
@@ -221,6 +222,7 @@ impl Harness {
             ui_shots: None,
             open_roblox: None,
             team_create: None,
+            team_create_read_only: false,
             roblox_picker: None,
             roblox_settings: false,
             ui_due: Vec::new(),
@@ -782,6 +784,7 @@ impl RustudioApp {
             ui_shots: None,
             open_roblox: None,
             team_create: None,
+            team_create_read_only: false,
             roblox_picker: None,
             roblox_settings: false,
             ui_due: Vec::new(),
@@ -1054,7 +1057,13 @@ impl RustudioApp {
             // RUSTUDIO_NO_SESSION=1 keeps any run signed out.
             ed.game.account.restore();
         }
-        if let Some((u, p)) = ed.harness.team_create { ed.open_team_create(u, p); }
+        if let Some((u, p)) = ed.harness.team_create {
+            if ed.harness.team_create_read_only {
+                ed.open_team_create_read_only(u, p);
+            } else {
+                ed.open_team_create(u, p);
+            }
+        }
         if let Some((p, copy)) = ed.harness.open_roblox {
             ed.cloud.open_when_ready = Some((p, None, copy));
             let mut progress = crate::join_ui::JoinProgress::opening(p, None, copy);
@@ -2232,8 +2241,9 @@ impl Editor {
         if self.project.is_some() {
             return self.save_project();
         }
-        // A local copy of a Team Create place saves to a file.
-        if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
+        // A local copy of a Team Create place, or a Read-Only Team Create
+        // session, saves to a local file instead of touching Roblox.
+        if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) || self.live_team_create_read_only() {
             #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             return self.save_as();
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -4094,6 +4104,9 @@ impl Editor {
             let mut args: Vec<String> = Vec::new();
             if let Some((universe, place)) = self.live_team_create_ids() {
                 args = vec!["--team-create".into(), universe.to_string(), place.to_string()];
+                if self.live_team_create_read_only() {
+                    args.push("--read-only".into());
+                }
             } else if let Some(path) = &self.game.doc.path {
                 args.push(path.display().to_string());
             } else if let Some(origin) = &self.game.doc.cloud {

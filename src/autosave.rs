@@ -539,9 +539,9 @@ impl Editor {
             }
 
             // Live Team Create is autosaved by the server and script drafts are
-            // persisted by DraftStore. Disconnected Team Create or local copies
-            // still get local auto-recovery.
-            if self.live_team_create_ids().is_some() {
+            // persisted by DraftStore. Read-Only Team Create, disconnected Team
+            // Create, and local copies still get local auto-recovery.
+            if self.live_team_create_ids().is_some() && !self.live_team_create_read_only() {
                 self.autosave.dirty_since = None;
                 return;
             }
@@ -614,7 +614,7 @@ impl Editor {
             || self.start.visible
             || self.game.play.is_some()
             || self.place_loading()
-            || self.live_team_create_ids().is_some()
+            || (self.live_team_create_ids().is_some() && !self.live_team_create_read_only())
         {
             return;
         }
@@ -1034,7 +1034,7 @@ impl Editor {
             && !self.place_loading()
             && self.game.doc.dirty()
             && !is_saving
-            && self.live_team_create_ids().is_none();
+            && (self.live_team_create_ids().is_none() || self.live_team_create_read_only());
 
         let screen = ctx.content_rect();
         let win_size = egui::vec2(640.0, 440.0).min(screen.size() - egui::Vec2::splat(40.0));

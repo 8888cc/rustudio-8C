@@ -510,6 +510,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "team_create_read_only",
+        cat: "Team Create",
+        label: "Read-only safe mode",
+        desc: "Joins Team Create sessions without sending any edits, script commits, comments, or cloud saves to the server. Local edits stay in this window and Ctrl+S saves a local file. Applies on the next Team Create join.",
+        env: "RUSTUDIO_TEAM_CREATE_READ_ONLY",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "core_scripts",
         cat: "Play",
         label: "Roblox's CoreScripts",
@@ -1033,6 +1041,22 @@ pub fn project_any_path() -> bool {
     }
 }
 
+/// Join Team Create sessions in Read-Only (Safe) mode by default:
+/// `RUSTUDIO_TEAM_CREATE_READ_ONLY=1` when set, then saved, then off.
+pub fn resolve_team_create_read_only(env: Option<&str>, saved: Option<&Value>) -> bool {
+    match env {
+        Some(v) => v == "1",
+        None => saved.and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+pub fn team_create_read_only() -> bool {
+    resolve_team_create_read_only(
+        env("RUSTUDIO_TEAM_CREATE_READ_ONLY").as_deref(),
+        saved("team_create_read_only").as_ref(),
+    )
+}
+
 pub fn live_data_now() -> bool {
     resolve_live_data(env("RUSTUDIO_LIVE_DATA").as_deref(), saved("live_data").as_ref())
 }
@@ -1386,6 +1410,7 @@ pub fn shown(o: &Opt) -> Shown {
         "spin_guard" => Shown::Bool(spin_guard_now()),
         "client_link" => Shown::Bool(client_link_now()),
         "live_data" => Shown::Bool(live_data_now()),
+        "team_create_read_only" => Shown::Bool(team_create_read_only()),
         "core_scripts" => Shown::Bool(core_scripts()),
         "builtin_plugins" => Shown::Bool(builtin_plugins()),
         "builtin_toolbox" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Toolbox) == ToolImpl::Roblox)),
@@ -1442,6 +1467,7 @@ pub fn bool_default(key: &str) -> bool {
             | "explorer_increment_names"
             | "virtual_mouse"
             | "virtual_mouse_natural_scroll"
+            | "team_create_read_only"
     )
 }
 
@@ -2410,6 +2436,10 @@ mod tests {
         assert!(!resolve_live_data(Some("0"), Some(&json!(true))));
         assert!(!resolve_live_data(Some(""), Some(&json!(true))));
         assert!(resolve_live_data(Some("1"), Some(&json!(false))));
+        assert!(!resolve_team_create_read_only(None, None));
+        assert!(resolve_team_create_read_only(None, Some(&json!(true))));
+        assert!(!resolve_team_create_read_only(Some("0"), Some(&json!(true))));
+        assert!(resolve_team_create_read_only(Some("1"), Some(&json!(false))));
         // CoreScripts: on by default, off with "0" / "false" / "off" or saved false.
         assert!(resolve_core_scripts(None, None));
         assert!(!resolve_core_scripts(None, Some(&json!(false))));

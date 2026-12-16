@@ -2089,6 +2089,9 @@ impl Editor {
     /// Start Page template places, or places owned by a different Roblox user
     /// when not in a live Team Create session (routing instead to "Publish As").
     pub(crate) fn can_direct_publish_cloud(&self) -> bool {
+        if self.live_team_create_read_only() {
+            return false;
+        }
         can_direct_publish_cloud_origin(
             self.game.doc.cloud.as_ref(),
             self.live_team_create_ids().is_some(),

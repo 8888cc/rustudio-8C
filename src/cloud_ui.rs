@@ -305,6 +305,9 @@ struct LiveView {
     origin: Option<CloudOrigin>,
     place: u64,
     universe: u64,
+    /// When true, blocks all outgoing edits, script commits, comments, and
+    /// cloud saves so the session can safely inspect and playtest live state.
+    read_only: bool,
     document_id: Option<u64>,
     requested_document_id: u64,
     owner_user: Option<u64>,
@@ -495,6 +498,7 @@ pub(super) struct LiveReconnect {
     pub(super) universe: u64,
     pub(super) place: u64,
     pub(super) origin: Option<CloudOrigin>,
+    pub(super) read_only: bool,
     pub(super) doc_id: u64,
     pub(super) disconnect_revision: u64,
     pub(super) attempt: u8,
@@ -1402,10 +1406,26 @@ impl Editor {
 
     /// Join the server's live DataModel, with network work on its own thread.
     pub fn open_team_create(&mut self, universe: u64, place: u64) {
-        self.open_team_create_inner(universe, place, false);
+        self.open_team_create_inner(
+            universe,
+            place,
+            false,
+            rustudio_core::rustudio_settings::team_create_read_only(),
+        );
     }
 
-    fn open_team_create_inner(&mut self, universe: u64, place: u64, auto_reconnect: bool) {
+    /// Join the server's live DataModel in Read-Only (Safe) mode: receives live
+    /// state and supports playtesting, while blocking every outgoing edit,
+    /// script commit, annotation write, and cloud save.
+    pub fn open_team_create_read_only(&mut self, universe: u64, place: u64) {
+        self.open_team_create_inner(universe, place, false, true);
+    }
+
+    pub fn open_team_create_with_mode(&mut self, universe: u64, place: u64, read_only: bool) {
+        self.open_team_create_inner(universe, place, false, read_only);
+    }
+
+    fn open_team_create_inner(&mut self, universe: u64, place: u64, auto_reconnect: bool, read_only: bool) {
         rustudio_account::session::set_place_context(place);
         if !auto_reconnect {
             self.cloud.live_reconnect = None;
@@ -1417,6 +1437,7 @@ impl Editor {
         }
         match rustudio_net::live::LiveSession::connect_for_editor(universe, place) {
             Ok(session) => {
+                session.set_read_only(read_only);
                 self.cloud.open_error = None;
                 let requested_doc_id = if auto_reconnect {
                     self.cloud
@@ -1429,12 +1450,16 @@ impl Editor {
                 };
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
-                    origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: requested_doc_id,
+                    origin: self.cloud.live_origin.take(), place, universe, read_only, document_id: None, requested_document_id: requested_doc_id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
                     last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: SentEdits::default(), unsynced: Vec::new(), unsynced_keys: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
                 });
                 if !auto_reconnect {
-                    self.info(format!("Joining live Team Create place {place}…"));
+                    if read_only {
+                        self.info(format!("Joining live Team Create place {place} (Read-Only safe mode)…"));
+                    } else {
+                        self.info(format!("Joining live Team Create place {place}…"));
+                    }
                 }
             }
             Err(e) => {
@@ -1552,6 +1577,7 @@ impl Editor {
             universe: live.universe,
             place: live.place,
             origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+            read_only: live.read_only,
             doc_id,
             disconnect_revision: edit_rev,
             attempt: 0,
@@ -1584,6 +1610,15 @@ impl Editor {
     }
     pub fn live_team_create_ids(&self)->Option<(u64,u64)> {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|(l.universe,l.place))
+    }
+
+    /// True when the active document is in a live Team Create session running
+    /// in Read-Only (Safe) mode (receiving updates without sending mutations).
+    pub fn live_team_create_read_only(&self) -> bool {
+        self.cloud
+            .live
+            .as_ref()
+            .is_some_and(|l| l.document_id == Some(self.game.doc.id) && l.read_only)
     }
 
     pub fn live_team_create_root_place_id(&self) -> Option<u64> {
@@ -1852,6 +1887,15 @@ impl Editor {
         let author_color = self.collaborator_color_for_user(&live, author_id);
 
         for action in actions {
+            if live.read_only
+                && !matches!(
+                    action,
+                    AnnotationAction::LoadReplies { .. } | AnnotationAction::LoadResolved { .. }
+                )
+            {
+                self.warn("Team Create is in Read-Only mode; comments cannot be modified on the server.");
+                continue;
+            }
             match action {
                 AnnotationAction::CreateRoot {
                     adornee,
@@ -2318,6 +2362,9 @@ impl Editor {
         else {
             return;
         };
+        if live.read_only {
+            return;
+        }
         let Some(_server_id) = live.model.server_id(reference) else {
             return;
         };
@@ -2386,6 +2433,9 @@ impl Editor {
         else {
             return;
         };
+        if live.read_only {
+            return;
+        }
         if let Some(client) = live.live_ot_sessions.remove(&reference) {
             live.ot_by_session_id.remove(&client.session_id);
             live.remote_cursors.remove(&reference);
@@ -2455,6 +2505,9 @@ impl Editor {
         else {
             return;
         };
+        if live.read_only {
+            return;
+        }
         let Some(rcs) = live.remote_cursor_service else {
             return;
         };
@@ -2510,6 +2563,10 @@ impl Editor {
         else {
             return;
         };
+        if live.read_only {
+            self.warn("Team Create is in Read-Only mode; script edits stay local and cannot be committed to the server.");
+            return;
+        }
         let Some(reference) = live.model.reference(server_id) else {
             self.error("The script was removed on the server; use Restore in Drafts to recreate it.");
             return;
@@ -2576,6 +2633,7 @@ impl Editor {
 
     pub fn live_draft_toolbar(&mut self,ui:&mut egui::Ui,reference:rbx_types::Ref) {
         let Some(live)=self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)) else {return;};
+        if live.read_only { return; }
         let Some(id)=live.model.server_id(reference) else {return;};
         let Some(draft)=live.drafts.get(id).cloned() else {
             return;
@@ -2927,6 +2985,11 @@ impl Editor {
     }
 
     fn flush_live_marks(&mut self, live: &mut LiveView) {
+        if live.read_only {
+            self.terrain_ed.live_dirty_box = None;
+            let _ = self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+            return;
+        }
         self.flush_live_terrain_brush(live);
         match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
             rustudio_core::doc::Marks::Some(marks) if !marks.is_empty() => {
@@ -3297,7 +3360,9 @@ impl Editor {
             self.fail_live_save(&mut live, "Save blocked because some local edits have not synchronized; retain a local copy and reopen the live place");
         }
         if let Some(save) = live.save_pending.as_mut() {
-            if save.sent.is_none() {
+            if live.read_only {
+                self.fail_live_save(&mut live, "Team Create is in Read-Only mode; use File > Save As to save a local copy instead.");
+            } else if save.sent.is_none() {
                 // The document can change between queueing and the live RPC.
                 if let Err(error) = self.check_beta_publish(save.vt) {
                     self.fail_live_save(&mut live, error);
@@ -3993,7 +4058,12 @@ impl Editor {
                             rbx_dom_weak::InstanceBuilder::new("DataModel")));
                         let title = live.origin.as_ref().map(|o| o.name.clone())
                             .unwrap_or_else(|| format!("Place {}", live.place));
-                        let mut document = Document::from_play_dom(dom, format!("{title} (Live)"));
+                        let doc_title = if live.read_only {
+                            format!("{title} (Live, Read-Only)")
+                        } else {
+                            format!("{title} (Live)")
+                        };
+                        let mut document = Document::from_play_dom(dom, doc_title);
                         let origin = live.origin.clone().unwrap_or_else(|| CloudOrigin {
                             universe_id: live.universe,
                             place_id: live.place,
@@ -4089,10 +4159,11 @@ impl Editor {
                         }
                         Self::send_collab_status(&mut live, 1);
                         self.cloud.open = false;
+                        let ro_suffix = if live.read_only { " (Read-Only safe mode)" } else { "" };
                         if was_reconnect {
-                            self.info(format!("Reconnected to live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                            self.info(format!("Reconnected to live Team Create place {}{ro_suffix}: {} instances", live.place, live.model.instance_count()));
                         } else {
-                            self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                            self.info(format!("Joined live Team Create place {}{ro_suffix}: {} instances", live.place, live.model.instance_count()));
                         }
                         rustudio_core::platform::log_memory("after Team Create join");
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
@@ -4169,6 +4240,7 @@ impl Editor {
                             universe: live.universe,
                             place: live.place,
                             origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+                            read_only: live.read_only,
                             doc_id,
                             disconnect_revision: edit_rev,
                             attempt: 0,
@@ -4211,6 +4283,7 @@ impl Editor {
                             universe: live.universe,
                             place: live.place,
                             origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+                            read_only: live.read_only,
                             doc_id,
                             disconnect_revision: edit_rev,
                             attempt: 0,
@@ -4379,11 +4452,12 @@ impl Editor {
         let universe = rec.universe;
         let place = rec.place;
         let origin = rec.origin.clone();
+        let read_only = rec.read_only;
         log::info!(
-            "Team Create auto-reconnect attempt {attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS} (place={place}, universe={universe})"
+            "Team Create auto-reconnect attempt {attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS} (place={place}, universe={universe}, read_only={read_only})"
         );
         self.cloud.live_origin = origin;
-        self.open_team_create_inner(universe, place, true);
+        self.open_team_create_inner(universe, place, true, read_only);
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
@@ -4870,6 +4944,9 @@ impl Editor {
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
         self.check_cloud_submission(vt)?;
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
+            if live.read_only {
+                return Err("Team Create is in Read-Only mode. Use File > Save As to save a local copy, or Save/Publish As to choose another destination.".into());
+            }
             if live.sync_failed {
                 return Err("Some local edits have not synchronized; retain a local copy and reopen the live place before saving".into());
             }
@@ -5073,7 +5150,14 @@ impl Editor {
         self.cloud.toasts.ui(ctx);
     }
 
-    pub(crate) fn begin_team_create_join(&mut self, mut o: CloudOrigin) {
+    pub(crate) fn begin_team_create_join(&mut self, o: CloudOrigin) {
+        self.begin_team_create_join_with_mode(
+            o,
+            rustudio_core::rustudio_settings::team_create_read_only(),
+        );
+    }
+
+    pub(crate) fn begin_team_create_join_with_mode(&mut self, mut o: CloudOrigin, read_only: bool) {
         o.team_create = Some(true);
         o.local_copy = false;
         let j = self.cloud.join.get_or_insert_with(|| crate::join_ui::JoinProgress::new(o.place_id));
@@ -5081,11 +5165,17 @@ impl Editor {
         let api = self.cloud.factory(self.game.account.shared_client());
         self.cloud.request_icons(api, vec![o.universe_id]);
         self.info(format!(
-            "Team Create is on for {} (universe {}): joining the live session",
-            o.experience, o.universe_id
+            "Team Create is on for {} (universe {}): joining the live session{}",
+            o.experience,
+            o.universe_id,
+            if read_only { " (Read-Only safe mode)" } else { "" }
         ));
         self.cloud.live_origin = Some(o.clone());
-        self.open_team_create(o.universe_id, o.place_id);
+        if read_only {
+            self.open_team_create_read_only(o.universe_id, o.place_id);
+        } else {
+            self.open_team_create_inner(o.universe_id, o.place_id, false, false);
+        }
     }
 
     fn tc_confirm_modal(&mut self, ctx: &egui::Context) {
@@ -5096,7 +5186,7 @@ impl Editor {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([440.0, 0.0])
+            .fixed_size([480.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(format!(
@@ -5111,12 +5201,37 @@ impl Editor {
                      of Roblox's live replication protocol. Using it may risk account moderation or \
                      unexpected sync issues compared to opening a local copy.",
                 );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Join Read-Only connects to receive live state and playtest, while blocking all \
+                         outgoing edits, script commits, comments, and cloud saves.",
+                    )
+                    .small()
+                    .color(theme::text_dim()),
+                );
                 ui.add_space(8.0);
                 ui.checkbox(&mut self.cloud.tc_dont_show_again, "Don't show this warning again");
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Open Local Copy (Safe)").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Open Local Copy (Safe)")
+                        .on_hover_text("Download a disconnected local copy without connecting to Team Create")
+                        .clicked()
+                    {
                         choice = Some("copy");
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Join Read-Only (Safe)")
+                                    .color(egui::Color32::from_rgb(95, 185, 240)),
+                            ),
+                        )
+                        .on_hover_text("Join live Team Create without sending any edits, script commits, comments, or cloud saves")
+                        .clicked()
+                    {
+                        choice = Some("read_only");
                     }
                     if ui
                         .add(
@@ -5141,7 +5256,11 @@ impl Editor {
                 if self.cloud.tc_dont_show_again {
                     persist_tc_warning_accepted();
                 }
-                self.begin_team_create_join(origin);
+                self.begin_team_create_join_with_mode(origin, false);
+            }
+            Some("read_only") => {
+                self.cloud.tc_confirm = None;
+                self.begin_team_create_join_with_mode(origin, true);
             }
             Some("copy") => {
                 self.cloud.tc_confirm = None;
@@ -5347,6 +5466,13 @@ impl Editor {
     }
 
     pub(crate) fn reconnect_team_create(&mut self, universe: u64, place: u64) {
+        let read_only = self
+            .cloud
+            .ended_live
+            .as_ref()
+            .filter(|e| e.place == place && (e.universe == 0 || e.universe == universe))
+            .map(|e| e.read_only)
+            .unwrap_or_else(rustudio_core::rustudio_settings::team_create_read_only);
         if self.cloud.live_origin.is_none() {
             self.cloud.live_origin = self
                 .game
@@ -5360,7 +5486,7 @@ impl Editor {
         self.cloud.live_banner_dismissed = false;
         self.cloud.live_reconnected_at = None;
         self.cloud.live_reconnect_manual = true;
-        self.open_team_create(universe, place);
+        self.open_team_create_inner(universe, place, false, read_only);
     }
 
     fn conflict_modal(&mut self, ctx: &egui::Context) {

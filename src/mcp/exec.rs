@@ -1155,7 +1155,11 @@ impl Editor {
     fn mcp_join(&mut self, a: &J) -> R<Step> {
         let universe = a.get("universe_id").and_then(|p| p.as_u64()).ok_or("universe_id: a number")?;
         let place = a.get("place_id").and_then(|p| p.as_u64()).ok_or("place_id: a number")?;
-        if self.live_team_create_ids() == Some((universe, place)) {
+        let read_only = a
+            .get("read_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(rustudio_core::rustudio_settings::team_create_read_only);
+        if self.live_team_create_ids() == Some((universe, place)) && self.live_team_create_read_only() == read_only {
             return Ok(Step::Done(ToolResult::text("Already in that Team Create session")));
         }
         self.mcp_may_replace(a)?;
@@ -1163,7 +1167,7 @@ impl Editor {
             self.stop_play();
         }
         self.cloud.open_error = None;
-        self.open_team_create(universe, place);
+        self.open_team_create_with_mode(universe, place, read_only);
         Ok(Step::Wait(Op::Load { live: true, frames: 0 }, Duration::from_secs(180)))
     }
 
