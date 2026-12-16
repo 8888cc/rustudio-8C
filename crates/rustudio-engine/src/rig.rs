@@ -1341,6 +1341,32 @@ fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     }
 }
 
+/// Whether a joint endpoint belongs to a Tool carried by this character.
+/// Tool parts are posed from the hand's grip separately; including their
+/// internal welds in the skeleton can make the rig solver traverse a second,
+/// unrelated joint tree.
+fn part_is_inside_tool(doc: &Document, model: Ref, part: Ref) -> bool {
+    let mut at = part;
+    while at.is_some() && at != model {
+        if doc.class_of(at).is_some_and(|class| doc::is_a(&class, "Tool")) {
+            return true;
+        }
+        let Some(parent) = doc.dom.get_by_ref(at).map(|i| i.parent()) else {
+            break;
+        };
+        at = parent;
+    }
+    false
+}
+
+/// A grip weld is parented to the hand, not the Tool, so inspect both joint
+/// endpoints rather than only the joint's ancestry.
+fn joint_belongs_to_tool(doc: &Document, model: Ref, joint: Ref) -> bool {
+    joint_frames(doc, joint).is_some_and(|(part0, part1, _, _)| {
+        part_is_inside_tool(doc, model, part0) || part_is_inside_tool(doc, model, part1)
+    })
+}
+
 /// The classes `Rig::read` builds a rig's joints from.
 fn is_rig_joint(class: &str) -> bool {
     matches!(class, "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
@@ -1356,7 +1382,9 @@ fn is_rig_joint(class: &str) -> bool {
 pub fn joints_key(doc: &Document, model: Ref) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for i in doc.dom.descendants_of(model).filter(|i| is_rig_joint(&i.class)) {
+    for i in doc.dom.descendants_of(model).filter(|i| {
+        is_rig_joint(&i.class) && !joint_belongs_to_tool(doc, model, i.referent())
+    }) {
         if !rustudio_core::body::joint_enabled(doc, i.referent()) {
             continue;
         }
@@ -1399,7 +1427,7 @@ impl Rig {
         let mut motors: Vec<(Joint, bool)> = doc
             .dom
             .descendants_of(model)
-            .filter(|i| is_rig_joint(&i.class))
+            .filter(|i| is_rig_joint(&i.class) && !joint_belongs_to_tool(doc, model, i.referent()))
             .filter_map(|i| {
                 let r = i.referent();
                 if !rustudio_core::body::joint_enabled(doc, r) {
@@ -1951,6 +1979,36 @@ mod tests {
         assert!(!bent.rot.abs_diff_eq(rest.rot, 1e-4));
         d.dom.get_by_ref_mut(duplicate).unwrap().properties.insert(ustr("Enabled"), Variant::Bool(true));
         assert_ne!(joints_key(&d, model), key);
+    }
+
+    #[test]
+    fn tools_and_their_grip_welds_do_not_join_the_character_skeleton() {
+        let (mut d, model) = spawn(RigType::R6);
+        let before = Rig::read(&d, model);
+        let before_key = joints_key(&d, model);
+        let hand = d.find_named(model, "Right Arm").unwrap();
+        let identity = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe();
+        let tool = d.dom.insert(model, InstanceBuilder::new("Tool").with_name("TestTool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        let blade = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Blade"));
+        // Roblox parents RightGrip under the hand, even though Part1 is in the Tool.
+        d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip")
+            .with_property("Part0", Variant::Ref(hand))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", Variant::CFrame(identity))
+            .with_property("C1", Variant::CFrame(identity)));
+        // Multi-part Toolbox Tools can also have their own internal weld tree.
+        d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("BladeWeld")
+            .with_property("Part0", Variant::Ref(handle))
+            .with_property("Part1", Variant::Ref(blade))
+            .with_property("C0", Variant::CFrame(identity))
+            .with_property("C1", Variant::CFrame(identity)));
+
+        let after = Rig::read(&d, model);
+        assert_eq!(joints_key(&d, model), before_key);
+        assert_eq!(after.joints.len(), before.joints.len());
+        assert!(!after.joints.iter().any(|j| j.part0 == handle || j.part1 == handle
+            || j.part0 == blade || j.part1 == blade));
     }
 
     #[test]

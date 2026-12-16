@@ -123,7 +123,9 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
     };
     let orig = [img.width, img.height];
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
+    let img = if (crate::rustudio_settings::mobile_ui() || cfg!(target_os = "android"))
+        && mobile_max_dim > 0
+    {
         downsample_max(img, mobile_max_dim)
     } else {
         img
@@ -135,13 +137,12 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
 
 /// Decodes PNG, JPEG or DDS bytes, detected by magic number.
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    let max_dim = if cfg!(target_os = "ios") {
-        if crate::platform::ios_is_low_ram() { 256 } else { 512 }
-    } else if cfg!(target_os = "android") {
-        512
-    } else {
-        256
-    };
+    #[cfg(target_os = "ios")]
+    let max_dim = if crate::platform::ios_is_low_ram() { 256 } else { 512 };
+    #[cfg(target_os = "android")]
+    let max_dim = if crate::android_ffi::low_memory() { 256 } else { 512 };
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let max_dim = 256;
     decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
 }
 
