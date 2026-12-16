@@ -914,6 +914,16 @@ pub mod gpu_check {
             ))),
             surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
+        let quality = Some(crate::quality::Profile::at(1));
+        let slot = sample_slot(r.viewport_samples(&rs, quality, true));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let pending = r.pipelines_pending[slot].replace(receiver);
+        assert!(r.preparing_viewport(&rs, quality));
+        drop(sender);
+        assert!(!r.preparing_viewport(&rs, quality));
+        assert!(r.pipelines_pending[slot].is_none());
+        r.pipelines_pending[slot] = pending;
+
         let cam = Vec3::new(0.0, 20.0, 40.0);
         let view = Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, -cam.normalize(), Vec3::Y);
@@ -1882,10 +1892,15 @@ mod cull_tests {
 
     /// One frame from `cam` looking along `dir`, the sun straight overhead.
     fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        draw_with_fog(r, rs, cam, dir, [0.0; 4])
+    }
+
+    fn draw_with_fog(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, fog: [f32; 4]) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.fog = fog;
         globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
@@ -1910,6 +1925,20 @@ mod cull_tests {
         r.finish_frame(rs);
         crate::render_thread::wait();
         r.stats.clone()
+    }
+
+    #[test]
+    fn distant_wall_is_drawn_in_lighting_fog_and_culled_in_dense_atmosphere() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let wall = part(block, MeshKind::Block, Vec3::new(0.0, 6.0, -210.0), Vec3::new(45.0, 12.0, 6.0));
+        r.set_item(Ref::new(), vec![wall]);
+        let mut drawn = |fog| draw_with_fog(&mut r, &rs, Vec3::Y * 6.0, -Vec3::Z, fog).drawn_instances;
+        let lighting = [5.0, 90.0, 1.0, 1.0];
+        let atmosphere = [0.0, 0.05, 3.0, 1.0];
+        assert_eq!(drawn(lighting), 1);
+        assert_eq!(drawn(atmosphere), 0);
+        assert_eq!(drawn(lighting), 1);
     }
 
     #[test]
@@ -2877,6 +2906,46 @@ pub fn sphere_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, c: Vec3, r: f3
 
 fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
     (p.clamp(lo, hi) - p).length()
+}
+
+/// Only Atmosphere fades surfaces toward the sky along the view ray.
+/// With Lighting fog, geometry beyond FogEnd still masks the sky with FogColor.
+fn fog_cull_distance(fog: [f32; 4]) -> f32 {
+    if fog[2] > 2.5 && fog[1] > 0.0 {
+        // In shader.wgsl, Atmosphere visibility 2^(x − y·d) reaches 1/512 here.
+        (fog[0] + 9.0) / fog[1]
+    } else {
+        f32::INFINITY
+    }
+}
+
+#[cfg(test)]
+mod fog_cull_tests {
+    use super::fog_cull_distance;
+
+    #[test]
+    fn atmosphere_fog_hides_past_its_opaque_distance() {
+        // Horror Map: Atmosphere.Density 0.76 → k = 0.1 · 0.76⁴ per stud.
+        let k = 0.1 * 0.76f32.powi(4);
+        let fog = [0.0, k / std::f32::consts::LN_2, 3.0, 1.0];
+        let d = fog_cull_distance(fog);
+        assert!((180.0..195.0).contains(&d), "{d}");
+        let visible = |d: f32| (fog[0] - fog[1] * d).exp2();
+        assert!(visible(d) <= 1.0 / 511.0);
+        assert!(visible(d * 0.8) > 1.0 / 511.0);
+    }
+
+    #[test]
+    fn lighting_fog_preserves_sky_occluders_beyond_fog_end() {
+        assert_eq!(fog_cull_distance([5.0, 90.0, 1.0, 1.0]), f32::INFINITY);
+    }
+
+    #[test]
+    fn water_and_clear_air_do_not_limit_draw_distance() {
+        assert_eq!(fog_cull_distance([0.0, 0.05, 2.0, 1.0]), f32::INFINITY);
+        assert_eq!(fog_cull_distance([0.0, 1e9, 0.0, 1.0]), f32::INFINITY);
+        assert_eq!(fog_cull_distance([0.0, 0.0, 3.0, 1.0]), f32::INFINITY);
+    }
 }
 
 const HIDDEN: InstanceRaw = InstanceRaw {
@@ -7939,6 +8008,17 @@ impl Renderer {
         }
     }
 
+    /// Triangles of each level of detail mesh `index` holds, finest first.
+    pub fn mesh_lod_triangles(&self, index: u32) -> Vec<u32> {
+        let Some(mesh) = self.meshes.get(index as usize + BUILTIN_MESHES) else {
+            return Vec::new();
+        };
+        match &mesh.lod_offsets {
+            Some(offsets) if offsets.len() > 1 => offsets.windows(2).map(|w| (w[1] - w[0]) / 3).collect(),
+            _ => vec![mesh.count / 3],
+        }
+    }
+
     /// Triangles in the drawn terrain chunks.
     pub fn terrain_triangles(&self) -> usize {
         self.terrain_chunks.values().map(|c| c.count as usize / 3).sum()
@@ -7993,11 +8073,11 @@ impl Renderer {
         if layer >= self.materials.capacity || self.materials.size != target_size {
             let _grow = rustudio_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
-            let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
-                need.div_ceil(8) * 8
-            } else {
-                need.next_power_of_two().max(4)
-            };
+            // Past 16 layers the arrays grow in steps, not by doubling: at
+            // 16 MB a layer, a place with 70 materials held 128 layers, 900 MB
+            // of them never used (system RAM on an integrated GPU).
+            let step = if low_vram || cfg!(any(target_os = "ios", target_os = "android")) { 8 } else { 16 };
+            let cap = if need > 16 { need.div_ceil(step) * step } else { need.next_power_of_two().max(4) };
             let param_layers = self.materials.param_layers;
             let params = std::mem::take(&mut self.materials.params);
             let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);
@@ -8377,6 +8457,45 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
+    }
+
+    fn viewport_samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, low_detail: bool) -> u32 {
+        // Shading detail Low draws one sample a pixel, as Studio does at
+        // every quality level up to 16 (quality.rs samples(); a weak GPU's
+        // levels): 4x MSAA multiplied the raster, the see-through encode
+        // and decode (both per sample) and the resolve.
+        let manual = if low_detail { 1 } else { SAMPLES };
+        let mut samples = quality.map_or(manual, |profile| profile.samples());
+        if samples == 2 && !supports_two_samples(rs) {
+            samples = 1;
+        }
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+        {
+            samples = 1;
+        }
+        samples
+    }
+
+    pub fn preparing_viewport(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
+        if self.target.is_some() || self.pipelines_pending.iter().all(Option::is_none) {
+            return false;
+        }
+        let low_detail = rustudio_core::rustudio_settings::performance_value("detail") == "low";
+        let slot = sample_slot(self.viewport_samples(rs, quality, low_detail));
+        let Some(rx) = &self.pipelines_pending[slot] else { return false };
+        match rx.try_recv() {
+            Ok(pipelines) => self.pipelines[slot] = Some(pipelines),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pipelines_pending[slot] = None;
+        false
     }
 
     fn pipelines(&self, samples: u32) -> &ViewportPipelines {
@@ -9428,26 +9547,8 @@ impl Renderer {
         if rustudio_core::profiler::active() {
             rustudio_core::profiler::counter("lights", rustudio_core::profiler::Cat::Render, frame.lights.len() as f64);
         }
-        // Shading detail Low draws one sample a pixel, as Studio does at
-        // every quality level up to 16 (quality.rs samples(); a weak GPU's
-        // levels): 4x MSAA multiplied the raster, the see-through encode
-        // and decode (both per sample) and the resolve.
         let low_detail = rustudio_core::rustudio_settings::performance_value("detail") == "low";
-        let manual = if low_detail { 1 } else { SAMPLES };
-        let mut samples = frame.quality.map_or(manual, |profile| profile.samples());
-        if samples == 2 && !supports_two_samples(rs) {
-            samples = 1;
-        }
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        if cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-        {
-            samples = 1;
-        }
+        let mut samples = self.viewport_samples(rs, frame.quality, low_detail);
         self.ensure_target(rs, size, samples);
         for p in self.highlight.iter_mut().flatten() {
             p.begin_frame();
@@ -9574,7 +9675,11 @@ impl Renderer {
         let draw_distance = if off.distance {
             f32::INFINITY
         } else {
-            frame.quality.unwrap_or_else(|| crate::quality::Profile::at(21)).distance()
+            frame
+                .quality
+                .unwrap_or_else(|| crate::quality::Profile::at(21))
+                .distance()
+                .min(fog_cull_distance(globals.fog))
         };
 
         if !off.occlusion && !frame.wireframe {
