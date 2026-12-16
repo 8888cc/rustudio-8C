@@ -27,7 +27,7 @@ use rustudio_core::time::{Duration, Instant};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_core::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc, Arc, Mutex,
 };
 
@@ -61,13 +61,85 @@ pub(crate) fn initial_stream_request(schema: &Schema, player: u64) -> std::resul
 pub(crate) const BATCH_SIZE: usize = 2048;
 pub(crate) const MAX_FRAME_SIZE: usize = 64 << 20;
 pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(1500);
-/// Edits written to the replication stream per 20 ms tick, at most: a
-/// plugin's burst (hundreds of creates, megabytes of Source) goes out over
-/// several ticks, so pings and replication control keep their turn.
-pub(crate) const EDITS_PER_TICK: usize = 64;
-pub(crate) const BYTES_PER_TICK: usize = 1 << 20;
+/// Outgoing replication tick interval (~60 Hz, matching Studio's data sender).
+pub(crate) const DATA_SENDER_TICK_MS: u64 = 16;
+/// Steady-state outgoing data bandwidth target (~378.5 KiB/s, matching Studio's
+/// default data sender cap).
+pub(crate) const DATA_SENDER_MAX_BPS: usize = 387_600;
+/// Maximum single-tick burst budget (5× the per-tick steady budget).
+pub(crate) const DATA_SENDER_MAX_BURST_BYTES: usize = 32_300;
+/// Hard cap on dequeued items per tick so heartbeats and incoming reads stay responsive.
+pub(crate) const DATA_SENDER_MAX_ITEMS_PER_TICK: usize = 256;
 /// Written edits kept for the log line a server-ended session prints.
 pub(crate) const RECENT_EDITS: usize = 32;
+
+/// Token-bucket pacer matching Studio's 60 Hz / 387.6 KB/s outgoing data budget
+/// with bounded catch-up burst and debt payback for oversized single items.
+pub(crate) struct BandwidthPacer {
+    rate_bps: f64,
+    max_burst: f64,
+    budget: f64,
+    last: Instant,
+}
+
+impl BandwidthPacer {
+    pub(crate) fn new(rate_bps: usize, max_burst: usize, now: Instant) -> Self {
+        let rate = rate_bps.max(10_000) as f64;
+        let burst = max_burst.max(crate::writer::ADJUSTED_MTU) as f64;
+        Self {
+            rate_bps: rate,
+            max_burst: burst,
+            budget: burst,
+            last: now,
+        }
+    }
+
+    pub(crate) fn studio_default(now: Instant) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let rate_bps = std::env::var("RUSTUDIO_TC_MAX_BPS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(10_000, 10_000_000))
+            .unwrap_or(DATA_SENDER_MAX_BPS);
+        #[cfg(target_arch = "wasm32")]
+        let rate_bps = DATA_SENDER_MAX_BPS;
+        let max_burst = if rate_bps == DATA_SENDER_MAX_BPS {
+            DATA_SENDER_MAX_BURST_BYTES
+        } else {
+            (rate_bps / 60).saturating_mul(5).max(crate::writer::ADJUSTED_MTU)
+        };
+        Self::new(rate_bps, max_burst, now)
+    }
+
+    pub(crate) fn replenish(&mut self, now: Instant) {
+        let dt = now.duration_since(self.last).as_secs_f64().min(2.5);
+        self.last = now;
+        self.budget = (self.budget + dt * self.rate_bps).min(self.max_burst);
+    }
+
+    /// Whether another edit may be dequeued on this tick. Once `budget` goes
+    /// negative from an oversized single item, subsequent ticks wait until the
+    /// debt is paid back before sending more.
+    pub(crate) fn can_send(&self, items_this_tick: usize) -> bool {
+        if items_this_tick == 0 {
+            self.budget >= 0.0
+        } else {
+            self.budget > 0.0
+        }
+    }
+
+    pub(crate) fn consume(&mut self, wire_bytes: usize) {
+        self.budget -= wire_bytes as f64;
+    }
+}
+
+pub(crate) fn maybe_compress_outgoing(packet: Vec<u8>) -> Vec<u8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("RUSTUDIO_TC_NO_COMPRESS").is_some_and(|v| v == "1") {
+        return packet;
+    }
+    crate::writer::compress_packet(&packet).unwrap_or(packet)
+}
 
 /// The initial place snapshot built off the UI thread during join.
 #[cfg(not(target_arch = "wasm32"))]
@@ -182,7 +254,47 @@ pub(crate) enum LiveEdit {
     },
 }
 
+fn estimate_prop_bytes(v: &PropValue) -> usize {
+    match v {
+        PropValue::String(s) => s.len() + 8,
+        PropValue::BinaryString(b) | PropValue::SharedString(b) | PropValue::Raw(b) => b.len() + 8,
+        PropValue::CachedSharedString { bytes, .. } => bytes.len() + 24,
+        PropValue::Typed { bytes, .. } => bytes.len() + 8,
+        PropValue::Array(items) => 8 + items.iter().map(estimate_prop_bytes).sum::<usize>(),
+        PropValue::Dictionary(entries) => {
+            8 + entries
+                .iter()
+                .map(|(k, v)| k.len() + 4 + estimate_prop_bytes(v))
+                .sum::<usize>()
+        }
+        PropValue::CFrame { .. } => 48,
+        _ => 16,
+    }
+}
+
 impl LiveEdit {
+    /// Approximate outgoing payload bytes for queue backlog tracking.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match self {
+            LiveEdit::Event { args, .. } => {
+                24 + args.iter().map(estimate_prop_bytes).sum::<usize>()
+            }
+            LiveEdit::Property { value, .. } => 24 + estimate_prop_bytes(value),
+            LiveEdit::Create { props, .. } => {
+                32 + props
+                    .iter()
+                    .map(|(_, v)| 4 + estimate_prop_bytes(v))
+                    .sum::<usize>()
+            }
+            LiveEdit::Delete(_) => 12,
+            LiveEdit::ChangeAttribute { name, value_bytes, .. } => {
+                20 + name.len() + value_bytes.len()
+            }
+            LiveEdit::Reparent { .. } => 16,
+            LiveEdit::Terrain { chunks, .. } => 32 + chunks.len() * 128,
+        }
+    }
+
     /// One line for the log: kind, class, referent and property names.
     pub(crate) fn describe(&self) -> String {
         match self {
@@ -230,6 +342,10 @@ pub struct LiveSession {
     /// When true, blocks all outgoing place/script/annotation/publish mutations
     /// at the session boundary while still allowing passive reads and presence.
     pub(crate) read_only: Arc<AtomicBool>,
+    /// Number of queued outgoing edits not yet drained by the network worker.
+    pub(crate) pending_edits: Arc<AtomicUsize>,
+    /// Approximate queued outgoing payload bytes not yet drained by the worker.
+    pub(crate) pending_bytes: Arc<AtomicUsize>,
 }
 
 impl LiveSession {
@@ -284,6 +400,10 @@ impl LiveSession {
         let worker_last_rx = last_rx_wall_ms.clone();
         let transport_closed = Arc::new(AtomicBool::new(false));
         let worker_closed = transport_closed.clone();
+        let pending_edits = Arc::new(AtomicUsize::new(0));
+        let worker_pending_edits = pending_edits.clone();
+        let pending_bytes = Arc::new(AtomicUsize::new(0));
+        let worker_pending_bytes = pending_bytes.clone();
         std::thread::Builder::new()
             .name("rustudio-team-create".into())
             .spawn(move || {
@@ -300,6 +420,8 @@ impl LiveSession {
                     worker_rtt,
                     worker_last_rx,
                     worker_closed.clone(),
+                    worker_pending_edits,
+                    worker_pending_bytes,
                 );
                 if let Err(error) = result {
                     worker_closed.store(true, Ordering::Release);
@@ -321,6 +443,8 @@ impl LiveSession {
             last_rx_wall_ms,
             transport_closed,
             read_only: Arc::new(AtomicBool::new(false)),
+            pending_edits,
+            pending_bytes,
         })
     }
     #[cfg(target_arch = "wasm32")]
@@ -349,6 +473,16 @@ impl LiveSession {
     /// True once the underlying transport closed or errored out.
     pub fn is_transport_closed(&self) -> bool {
         self.transport_closed.load(Ordering::Acquire)
+    }
+
+    /// Number of queued outgoing edits waiting in the network worker channel.
+    pub fn pending_edits(&self) -> usize {
+        self.pending_edits.load(Ordering::Relaxed)
+    }
+
+    /// Approximate queued outgoing payload bytes waiting in the network worker channel.
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes.load(Ordering::Relaxed)
     }
 
     /// Enables or disables protocol-level Read-Only (Safe) mode on this session.
@@ -426,9 +560,19 @@ impl LiveSession {
         if self.is_read_only() && !Self::is_read_only_safe(&edit) {
             return Err(NetError::Other("Team Create session is in Read-Only mode".into()));
         }
-        self.commands
-            .send(edit)
-            .map_err(|_| NetError::Other("Team Create edit queue is unavailable".into()))
+        let est = edit.estimated_bytes();
+        self.pending_edits.fetch_add(1, Ordering::Relaxed);
+        self.pending_bytes.fetch_add(est, Ordering::Relaxed);
+        if self.commands.send(edit).is_err() {
+            let _ = self.pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+            let _ = self.pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(est))
+            });
+            return Err(NetError::Other("Team Create edit queue is unavailable".into()));
+        }
+        Ok(())
     }
     pub fn send_create(
         &self,
@@ -486,6 +630,7 @@ pub(crate) fn templates() -> (ProtocolSyncTemplate, TicketTemplate) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn prepare_and_run(
     universe: u64,
     place: u64,
@@ -498,6 +643,8 @@ fn prepare_and_run(
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
     last_rx_wall_ms: Arc<AtomicU64>,
     transport_closed: Arc<AtomicBool>,
+    pending_edits: Arc<AtomicUsize>,
+    pending_bytes: Arc<AtomicUsize>,
 ) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -584,7 +731,7 @@ fn prepare_and_run(
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
     runtime
-        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, last_rx_wall_ms, transport_closed, session.profile.id))
+        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, last_rx_wall_ms, transport_closed, pending_edits, pending_bytes, session.profile.id))
         .map_err(|_| NetError::Other("The Team Create network session failed".into()))
 }
 
@@ -864,6 +1011,8 @@ async fn receive_lane(
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
     shared_sent: Arc<Mutex<crate::writer::SharedSent>>,
+    shared_received: Arc<Mutex<crate::writer::SharedReceived>>,
+    control_reason: Arc<AtomicU64>,
     next_id: Arc<AtomicU64>,
     reply_tx: tokio::sync::mpsc::UnboundedSender<ProtocolReply>,
     last_rx_wall_ms: Arc<AtomicU64>,
@@ -877,6 +1026,7 @@ async fn receive_lane(
     let rep_ctrl = channel == CH_REPLICATION && tag == TAG_CTRL;
     let mut decoder = Decoder::new();
     decoder.set_sent_shared(shared_sent);
+    decoder.set_received_shared(shared_received);
     let mut reader = FrameReader::new();
     let mut pending: Vec<RepOp> = Vec::with_capacity(BATCH_SIZE);
     let mut schema_frame = Vec::new();
@@ -929,7 +1079,13 @@ async fn receive_lane(
                     if !pending.is_empty() {
                         let _ = emit(&tx, &cancel, LiveEvent::Batch(std::mem::take(&mut pending))).await;
                     }
-                    emit(&tx, &cancel, LiveEvent::Disconnected(error.to_string())).await;
+                    let mut msg = error.to_string();
+                    let ctrl = control_reason.load(Ordering::Acquire);
+                    if ctrl != 0 && !msg.contains("error ") {
+                        let name = rtcio::disconnect_reason_name(ctrl).unwrap_or("Disconnect");
+                        msg = format!("{msg} ({name}: error {ctrl})");
+                    }
+                    emit(&tx, &cancel, LiveEvent::Disconnected(msg)).await;
                     lane_ended.store(true, Ordering::Release);
                 }
                 return;
@@ -1002,12 +1158,26 @@ async fn receive_lane(
                         }
                     }
                 }
-            } else if rep_ctrl && frame[0] == 0x01 {
-                let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
-                log::warn!(
-                    "Team Create control stream notice (place={place}, len={}, head={hex})",
-                    frame.len()
-                );
+            } else if rep_ctrl {
+                if let Some(notice) = rtcio::decode_control_notice(&frame) {
+                    if notice.reason != 0 {
+                        control_reason.store(notice.reason, Ordering::Release);
+                    }
+                    let name = rtcio::disconnect_reason_name(notice.reason).unwrap_or("Unknown");
+                    log::warn!(
+                        "Team Create control stream notice (place={place}, kind={}, channel={}, reason={name} ({:#x} / {}))",
+                        notice.kind,
+                        notice.channel,
+                        notice.reason,
+                        notice.reason
+                    );
+                } else if frame[0] == 0x01 {
+                    let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                    log::warn!(
+                        "Team Create control stream notice (place={place}, len={}, head={hex})",
+                        frame.len()
+                    );
+                }
             } else if channel == CH_REPLICATION && !rep_ctrl {
                 log::debug!(
                     "Team Create non-primary replication lane frame (place={place}, lane={tag:02x?}, packet={:#04x}, bytes={})",
@@ -1323,6 +1493,8 @@ async fn run(
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
     last_rx_wall_ms: Arc<AtomicU64>,
     transport_closed: Arc<AtomicBool>,
+    pending_edits: Arc<AtomicUsize>,
+    pending_bytes: Arc<AtomicUsize>,
     local_user: u64,
 ) -> Result<()> {
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
@@ -1367,6 +1539,8 @@ async fn run(
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
     let shared_sent = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+    let shared_received = Arc::new(Mutex::new(crate::writer::SharedReceived::default()));
+    let control_reason = Arc::new(AtomicU64::new(0));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
     let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
@@ -1407,14 +1581,17 @@ async fn run(
     for message in opening {
         rtcio::send(&mut replication, &message).await?;
     }
-    let mut interval = tokio::time::interval(Duration::from_millis(20));
+    let mut interval = tokio::time::interval(Duration::from_millis(DATA_SENDER_TICK_MS));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_ping = Instant::now();
+    let mut pacer = BandwidthPacer::studio_default(Instant::now());
+    let mut packetizer = crate::writer::ItemPacketizer::default();
+    let mut out_packets: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut control_started = false;
     let mut ready = false;
     let mut sent_stream_request = false;
     let mut rejected_document_edit = false;
-    let mut gate = EditGate::with_shared(shared_sent.clone());
+    let mut gate = EditGate::with_shared_and_received(shared_sent.clone(), shared_received.clone());
     // The last edits written, logged if the server ends the session, so a
     // reset ("Error while receiving data") can be traced to an item.
     let mut recent: std::collections::VecDeque<(Instant, String)> = Default::default();
@@ -1510,7 +1687,7 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), next_id.clone(), reply_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), shared_received.clone(), control_reason.clone(), next_id.clone(), reply_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
                     }
                     Err(_) => {
                         transport_closed.store(true, Ordering::Release);
@@ -1584,10 +1761,20 @@ async fn run(
                     connection.rtt().as_millis().min(u32::MAX as u128 - 1) as u32,
                     Ordering::Relaxed,
                 );
-                let mut written = 0;
-                for _ in 0..EDITS_PER_TICK {
-                    if written >= BYTES_PER_TICK { break; }
+                pacer.replenish(Instant::now());
+                let mut items_this_tick = 0usize;
+                out_packets.clear();
+                while items_this_tick < DATA_SENDER_MAX_ITEMS_PER_TICK
+                    && pacer.can_send(items_this_tick)
+                {
                     let Ok(edit) = commands.try_recv() else { break; };
+                    let est = edit.estimated_bytes();
+                    let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+                    let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(est))
+                    });
                     if rejected_document_edit && matches!(&edit,LiveEdit::Event {class,name,..} if class=="TeamCreatePublishService" && name=="TeamCreatePlaceUploadRequest") {
                         emit(&tx,&cancel,LiveEvent::EditRejected("Save blocked because a local edit could not be synchronized; retain a local copy and reopen the live place".into())).await;
                         continue;
@@ -1602,14 +1789,19 @@ async fn run(
                     for outcome in outcomes {
                         match outcome {
                             Outcome::Frame(frame) => {
-                                written += frame.len();
+                                items_this_tick += 1;
                                 if recent.len() == RECENT_EDITS { recent.pop_front(); }
                                 recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
-                                log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
-                                if let Err(error) = rtcio::send(&mut replication, &frame).await {
-                                    transport_closed.store(true, Ordering::Release);
-                                    emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
-                                    break 'session;
+                                log::debug!("Team Create queued {what} ({} bytes)", frame.len());
+                                packetizer.push(frame, &mut out_packets);
+                                for pkt in out_packets.drain(..) {
+                                    let wire = maybe_compress_outgoing(pkt);
+                                    pacer.consume(wire.len() + 4);
+                                    if let Err(error) = rtcio::send(&mut replication, &wire).await {
+                                        transport_closed.store(true, Ordering::Release);
+                                        emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                                        break 'session;
+                                    }
                                 }
                             }
                             Outcome::Failed { id, error } => {
@@ -1623,6 +1815,16 @@ async fn run(
                                 emit(&tx, &cancel, LiveEvent::Notice(message)).await;
                             }
                         }
+                    }
+                }
+                packetizer.flush(&mut out_packets);
+                for pkt in out_packets.drain(..) {
+                    let wire = maybe_compress_outgoing(pkt);
+                    pacer.consume(wire.len() + 4);
+                    if let Err(error) = rtcio::send(&mut replication, &wire).await {
+                        transport_closed.store(true, Ordering::Release);
+                        emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                        break 'session;
                     }
                 }
                 if last_ping.elapsed() >= Duration::from_secs(1) {
@@ -1714,6 +1916,9 @@ pub(crate) struct EditGate {
     /// to the server on this connection (never populated from server-received
     /// strings, because the server keeps separate sent/received dictionaries).
     shared: Arc<Mutex<crate::writer::SharedSent>>,
+    /// Hashes of shared strings received inline from the server on this
+    /// connection, eligible for compact `<hash> 0x01` echo markers.
+    received: Option<Arc<Mutex<crate::writer::SharedReceived>>>,
     /// Mirrors `SET_GLOBALS` byte 0 (streaming enabled): gates the `0x8d` mode byte.
     terrain_streaming: bool,
 }
@@ -1724,6 +1929,19 @@ impl EditGate {
         Self {
             failed: std::collections::HashSet::new(),
             shared,
+            received: None,
+            terrain_streaming: false,
+        }
+    }
+
+    pub(crate) fn with_shared_and_received(
+        shared: Arc<Mutex<crate::writer::SharedSent>>,
+        received: Arc<Mutex<crate::writer::SharedReceived>>,
+    ) -> Self {
+        Self {
+            failed: std::collections::HashSet::new(),
+            shared,
+            received: Some(received),
             terrain_streaming: false,
         }
     }
@@ -1762,8 +1980,17 @@ impl EditGate {
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
                 }
-                let mut shared = self.shared.lock().unwrap();
-                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut shared) {
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let recv_guard = self.received.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
+                vec![match crate::writer::property_with_received(
+                    schema,
+                    id,
+                    &class,
+                    &name,
+                    &value,
+                    &mut shared,
+                    recv_guard.as_deref(),
+                ) {
                     Ok(frame) => Outcome::Frame(frame),
                     Err(error) if document => Outcome::Failed { id, error },
                     Err(error) => Outcome::Notice(error),
@@ -1782,8 +2009,17 @@ impl EditGate {
                     }
                     keep
                 });
-                let mut shared = self.shared.lock().unwrap();
-                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut shared) {
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let recv_guard = self.received.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
+                match crate::writer::create_partial_with_received(
+                    schema,
+                    id,
+                    &class,
+                    parent,
+                    &props,
+                    &mut shared,
+                    recv_guard.as_deref(),
+                ) {
                     Ok((frame, skipped)) => {
                         out.extend(skipped.into_iter().map(|(name, reason)| Outcome::Skipped { id, name, reason }));
                         out.insert(0, Outcome::Frame(frame));
@@ -2229,6 +2465,8 @@ mod tests {
             last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
             transport_closed: Arc::new(AtomicBool::new(false)),
             read_only: Arc::new(AtomicBool::new(true)),
+            pending_edits: Arc::new(AtomicUsize::new(0)),
+            pending_bytes: Arc::new(AtomicUsize::new(0)),
         };
 
         assert!(session.is_read_only());
@@ -2283,6 +2521,53 @@ mod tests {
             .send_event(1, "AnnotationsService".into(), "ServerLoadAnnotations".into(), vec![])
             .is_ok());
         assert_eq!(cmd_rx.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn edit_gate_blocks_non_creatable_service_class_and_its_descendants() {
+        let mut s = schema();
+        s.classes.push(SchemaClass {
+            name: "Packages".into(),
+            props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+            events: vec![],
+        });
+        let mut gate = EditGate::default();
+        let out = gate.encode(
+            Some(&s),
+            create(100, "Packages", 1, vec![("Name", PropValue::String("Packages".into()))]),
+        );
+        assert!(matches!(out.as_slice(), [Outcome::Failed { id: 100, error }] if error.contains("not creatable")));
+        let child = gate.encode(
+            Some(&s),
+            create(101, "ModuleScript", 100, vec![("Name", PropValue::String("GoodSignal".into()))]),
+        );
+        assert!(matches!(child.as_slice(), [Outcome::Failed { id: 101, .. }]), "{child:?}");
+        // Unrelated creatable folder still encodes cleanly.
+        let ok = gate.encode(
+            Some(&s),
+            create(102, "Folder", 1, vec![("Name", PropValue::String("Good".into()))]),
+        );
+        assert_eq!(frames(&ok), 1);
+    }
+
+    #[test]
+    fn bandwidth_pacer_enforces_burst_cap_and_oversized_item_debt_payback() {
+        let t0 = Instant::now();
+        let mut pacer = BandwidthPacer::new(387_600, 32_300, t0);
+        assert!(pacer.can_send(0));
+        // Consuming an oversized 64 KiB item pushes budget negative.
+        pacer.consume(65_536);
+        assert!(!pacer.can_send(1));
+        assert!(!pacer.can_send(0), "debt must pause next tick until paid back");
+        // After 50 ms (~19,380 B), still in debt.
+        pacer.replenish(t0 + Duration::from_millis(50));
+        assert!(!pacer.can_send(0));
+        // After another 100 ms (~38,760 B), debt is paid off and sending resumes.
+        pacer.replenish(t0 + Duration::from_millis(150));
+        assert!(pacer.can_send(0));
+        // Long idle clamps to max_burst, never accumulating unbounded credit.
+        pacer.replenish(t0 + Duration::from_secs(10));
+        assert!((pacer.budget - 32_300.0).abs() < 1.0);
     }
 }
 
