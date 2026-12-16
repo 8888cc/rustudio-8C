@@ -11974,6 +11974,7 @@ end
 -- actor_vm), where a module runs again.
 local loaded_by, loading_by = {}, {}
 local starting = {}
+local cyclic_placeholders = {}
 local asset_modules, asset_loading = {}, {}
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
@@ -12127,7 +12128,17 @@ local function require_impl(m, script)
     -- "coroutine-yield").
     local loader = loading[m]
     if loader then
-        if starting[loader] then error("Requested module was required recursively", 0) end
+        if starting[loader] then
+            if __rs_cyclic_require_enabled() then
+                local ph = cyclic_placeholders[loader]
+                if not ph then
+                    ph = __rs_new_cyclic_placeholder()
+                    cyclic_placeholders[loader] = ph
+                end
+                return ph
+            end
+            error("Requested module was required recursively", 0)
+        end
         can_yield("thread is not yieldable")
         __rs_module_wait(loader, false)
         while loading[m] == loader do yield() end
@@ -12143,13 +12154,25 @@ local function require_impl(m, script)
         -- generic message, as every later require does.
         loader = rs_module_thread(m, f)
         local function ended(ok, ...)
+            local ph = cyclic_placeholders[loader]
+            cyclic_placeholders[loader] = nil
             local n = select("#", ...)
             if not ok then
                 loaded[m] = FAILED
             elseif n == 1 then
                 -- One value, which may be nil (a types-only module ends `return nil`).
                 local v = ...
-                loaded[m] = if v == nil then NIL_RESULT else v
+                if ph ~= nil then
+                    if type(v) == "table" then
+                        __rs_populate_cyclic_placeholder(ph, v)
+                        loaded[m] = ph
+                    else
+                        loaded[m] = FAILED
+                        rs_output("error", "Requested module with cyclic dependency must return a table")
+                    end
+                else
+                    loaded[m] = if v == nil then NIL_RESULT else v
+                end
             else
                 loaded[m] = BAD_RET
             end
@@ -12971,6 +12994,19 @@ pub fn luau_flags() {
             }
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CYCLIC_REQUIRE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn cyclic_require_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_CYCLIC_REQUIRE_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    beta::enabled(&beta::LUAU_EXPORT_CYCLIC)
 }
 
 impl Runtime {
@@ -13904,6 +13940,62 @@ impl Runtime {
                 for th in list.unwrap_or_default() {
                     resume(lua, &th, Vec::new());
                 }
+                Ok(())
+            })?,
+        )?;
+        g.set(
+            "__rs_cyclic_require_enabled",
+            lua.create_function(|_, ()| Ok(cyclic_require_enabled()))?,
+        )?;
+        g.set(
+            "__rs_new_cyclic_placeholder",
+            lua.create_function(|lua, ()| {
+                let ph = lua.create_table()?;
+                let mt = lua.create_table()?;
+                mt.set(
+                    "__index",
+                    lua.create_function(|_, (_t, k): (Value, Value)| -> mlua::Result<Value> {
+                        let key = match k {
+                            Value::String(s) => s.to_string_lossy().to_string(),
+                            Value::Integer(i) => i.to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => "unknown".to_string(),
+                        };
+                        Err(mlua::Error::RuntimeError(format!(
+                            "Cannot access the exported field '{key}' because it has a cyclic dependency on its requiring module"
+                        )))
+                    })?,
+                )?;
+                mt.set(
+                    "__newindex",
+                    lua.create_function(|_, (_t, k, _v): (Value, Value, Value)| -> mlua::Result<()> {
+                        let key = match k {
+                            Value::String(s) => s.to_string_lossy().to_string(),
+                            Value::Integer(i) => i.to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => "unknown".to_string(),
+                        };
+                        Err(mlua::Error::RuntimeError(format!(
+                            "Cannot set the exported field '{key}' because it has a cyclic dependency on its requiring module"
+                        )))
+                    })?,
+                )?;
+                mt.set("__metatable", "The metatable is locked")?;
+                ph.set_metatable(Some(mt))?;
+                ph.set_readonly(true);
+                Ok(ph)
+            })?,
+        )?;
+        g.set(
+            "__rs_populate_cyclic_placeholder",
+            lua.create_function(|_, (ph, result): (Table, Table)| {
+                ph.set_readonly(false);
+                for pair in result.pairs::<Value, Value>() {
+                    let (k, v) = pair?;
+                    ph.raw_set(k, v)?;
+                }
+                ph.set_metatable(result.metatable())?;
+                ph.set_readonly(true);
                 Ok(())
             })?,
         )?;
@@ -21965,6 +22057,84 @@ mod legacy_tests {
         assert!(
             text.iter().any(|t| t.starts_with("prefix") && t.contains("must start with a valid prefix")),
             "{text:?}"
+        );
+    }
+
+    #[test]
+    fn cyclic_require_placeholder_populates_and_rejects_early_access() {
+        struct Guard {
+            prev_export_flag: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_CYCLIC_REQUIRE_OVERRIDE.with(|c| c.set(None));
+                let _ = Lua::set_fflag("LuauExportValueSyntax", self.prev_export_flag);
+            }
+        }
+        luau_flags();
+        let prev_export_flag = beta::enabled(&beta::LUAU_EXPORT_CYCLIC);
+        TEST_CYCLIC_REQUIRE_OVERRIDE.with(|c| c.set(Some(true)));
+        Lua::set_fflag("LuauExportValueSyntax", true).expect("LuauExportValueSyntax flag");
+        let _guard = Guard { prev_export_flag };
+
+        let module = |name: &str, src: &str| {
+            InstanceBuilder::new("ModuleScript")
+                .with_name(name)
+                .with_property("Source", src.to_string())
+        };
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = "local A = require('@self/A')\n\
+            print('vals', A.fromB(), A.value, A == A.getSelfViaB(), table.isfrozen(A))\n\
+            local ok_early, err_early = pcall(function() return require('@self/EarlyA') end)\n\
+            print('early', ok_early, err_early)\n";
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("CyclicTest")
+                .with_property("Source", src.to_string())
+                .with_child(module(
+                    "A",
+                    "local B = require('./B')\n\
+                     export local value = 42\n\
+                     export function fromB() return B.readA() end\n\
+                     export function getSelfViaB() return B.refA() end\n",
+                ))
+                .with_child(module(
+                    "B",
+                    "local A = require('./A')\n\
+                     export function readA() return A.value + 1 end\n\
+                     export function refA() return A end\n",
+                ))
+                .with_child(module(
+                    "EarlyA",
+                    "local _ = require('./EarlyB')\n\
+                     export local x = 1\n",
+                ))
+                .with_child(module(
+                    "EarlyB",
+                    "local A = require('./EarlyA')\n\
+                     export local bad = A.x\n",
+                )),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            text.iter().any(|t| t.starts_with("vals 43 42 true true")),
+            "expected populated cyclic export modules, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("early false")),
+            "expected early access during cyclic load to fail, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("cyclic dependency on its requiring module")),
+            "expected cyclic dependency error message, got {text:?}"
         );
     }
 

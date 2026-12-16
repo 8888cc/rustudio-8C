@@ -33,7 +33,7 @@ pub const UI_BLUR: Feature = Feature {
 pub const LUAU_EXPORT_CYCLIC: Feature = Feature {
     id: "luau_export_cyclic",
     title: "Luau Export Requires",
-    description: "Enables Luau scripting support for exporting values from modules",
+    description: "Enables Luau scripting support for exporting values from modules and cyclic requires",
     docs_url: "https://devforum.roblox.com/t/studio-beta-luau-modularity-export-values-and-cyclic-requires/4988432",
     default_enabled: false,
     publish_restricted_classes: &[],
