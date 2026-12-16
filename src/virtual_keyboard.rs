@@ -446,6 +446,8 @@ struct PersistedVirtualKeyboard {
     panel_pos: Option<[f32; 2]>,
     #[serde(default)]
     panel_scale: Option<f32>,
+    #[serde(default)]
+    launcher_pos: Option<[f32; 2]>,
 }
 
 impl Default for PersistedVirtualKeyboard {
@@ -459,6 +461,7 @@ impl Default for PersistedVirtualKeyboard {
             bar_scale: None,
             panel_pos: None,
             panel_scale: None,
+            launcher_pos: None,
         }
     }
 }
@@ -618,6 +621,8 @@ pub struct VirtualKeyboardState {
     pub bar_scale: f32,
     pub panel_pos: Option<Pos2>,
     pub panel_scale: f32,
+    /// User-positioned launcher kept clear of the mobile Properties shortcut.
+    pub launcher_pos: Option<Pos2>,
     pub panel_rect: Rect,
     /// True during any frame where `inject_into_raw_input` delivered virtual
     /// keyboard keys or modifier transitions, allowing `plugin_keys` to route
@@ -668,6 +673,7 @@ impl Default for VirtualKeyboardState {
             bar_scale: opt_scale(cfg.bar_scale),
             panel_pos: opt_pos(cfg.panel_pos),
             panel_scale: cfg.panel_scale.map(|v| v.clamp(VIRTUAL_KEY_MIN_SCALE, VIRTUAL_KEY_MAX_SCALE)).unwrap_or(0.84),
+            launcher_pos: opt_pos(cfg.launcher_pos),
             panel_rect: Rect::NOTHING,
             frame_has_virtual_keys: false,
             pin_edit_ctrl: false,
@@ -717,6 +723,7 @@ impl VirtualKeyboardState {
         self.bar_scale = opt_scale(cfg.bar_scale);
         self.panel_pos = opt_pos(cfg.panel_pos);
         self.panel_scale = opt_scale(cfg.panel_scale);
+        self.launcher_pos = opt_pos(cfg.launcher_pos);
         self.panel_rect = Rect::NOTHING;
         self.pin_edit_mode = false;
         self.drag_touch = None;
@@ -738,6 +745,7 @@ impl VirtualKeyboardState {
                 bar_scale: Some(self.bar_scale),
                 panel_pos: self.panel_pos.map(|p| [p.x, p.y]),
                 panel_scale: Some(self.panel_scale),
+                launcher_pos: self.launcher_pos.map(|p| [p.x, p.y]),
             },
         );
     }
@@ -1166,16 +1174,33 @@ impl VirtualKeyboardState {
     /// panel lets users hide the whole keyboard without losing the way back.
     pub fn show_toggle_button(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4]) {
         let size = 42.0;
-        let x = (screen.max.x - insets[2].max(8.0) - size - 12.0).max(screen.min.x + 8.0);
-        let y = (screen.min.y + insets[1].max(8.0) + 76.0).min(screen.max.y - size - 8.0);
-        let pos = Pos2::new(x, y);
+        // Default to the left edge: the right edge is occupied by the Mobile
+        // UI's Properties shortcut. Users can drag the launcher anywhere and
+        // its position is saved independently for Mobile/Desktop UI.
+        let default_pos = Pos2::new(
+            (screen.min.x + insets[0].max(8.0) + 12.0).min(screen.max.x - size - 8.0),
+            (screen.min.y + insets[1].max(8.0) + 76.0).min(screen.max.y - size - 8.0),
+        );
+        let clamp_pos = |p: Pos2| Pos2::new(
+            p.x.clamp(screen.min.x + 8.0, (screen.max.x - size - 8.0).max(screen.min.x + 8.0)),
+            p.y.clamp(screen.min.y + 8.0, (screen.max.y - size - 8.0).max(screen.min.y + 8.0)),
+        );
+        let pos = clamp_pos(self.launcher_pos.unwrap_or(default_pos));
         let enabled = self.enabled;
         let area = egui::Area::new(egui::Id::new("rustudio_virtual_keyboard_launcher"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .interactable(true)
             .show(ctx, |ui| {
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
+                if response.dragged() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        self.launcher_pos = Some(clamp_pos(pointer - Vec2::splat(size * 0.5)));
+                    }
+                }
+                if response.drag_stopped() {
+                    self.persist();
+                }
                 let p = ui.painter();
                 let accent = theme::accent().to_array();
                 let fill = if enabled {
@@ -1199,7 +1224,7 @@ impl VirtualKeyboardState {
                 if response.hovered() || response.is_pointer_button_down_on() {
                     p.circle_stroke(rect.center(), size * 0.5 - 2.0, Stroke::new(1.0, Color32::from_white_alpha(90)));
                 }
-                response.clicked()
+                response.clicked() && !response.dragged()
             });
         if area.inner {
             self.set_enabled(!self.enabled);
@@ -2593,6 +2618,7 @@ mod tests {
                 bar_scale: Some(1.25),
                 panel_pos: Some([120.0, 200.0]),
                 panel_scale: Some(1.15),
+                launcher_pos: Some([24.0, 24.0]),
             };
             save_virtual_keyboard_to_path(&path, &cfg);
             let loaded = load_virtual_keyboard_from_path(&path);
