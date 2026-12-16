@@ -6730,6 +6730,7 @@ impl Game {
     /// the character respawns after Players.RespawnTime.
     fn kill_character(&mut self) {
         let auto = self.character_auto_loads();
+        let respawn_in = self.respawn_time();
         let (model, humanoid, parts) = {
             let Some(s) = self.play.as_mut() else { return };
             let Some(ch) = s.character.as_mut() else {
@@ -6740,7 +6741,7 @@ impl Game {
             }
             ch.dead = true;
             ch.state = State::Dead;
-            s.respawn_at = auto.then(|| s.time + mech::RESPAWN_TIME as f64);
+            s.respawn_at = auto.then(|| s.time + respawn_in as f64);
             let mut parts: Vec<Ref> = self
                 .doc
                 .dom
@@ -6840,10 +6841,11 @@ impl Game {
             self.record(RepOp::Parent(m));
         }
         if auto {
+            let secs = format!("{respawn_in:.2}");
+            let secs = secs.trim_end_matches('0').trim_end_matches('.');
             self.warn(format!(
-                "{} died; respawning in {:.0} s",
-                self.player_name(),
-                mech::RESPAWN_TIME
+                "{} died; respawning in {secs} s",
+                self.player_name()
             ));
         } else {
             self.warn(format!(
@@ -7653,6 +7655,17 @@ impl Game {
             let seat = inst.parent();
             self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat").then_some(seat)
         })
+    }
+
+    /// Players.RespawnTime in seconds (default 5); non-finite values fall back
+    /// to the default and negative values clamp to 0.
+    pub(super) fn respawn_time(&self) -> f32 {
+        let root = self.doc.dom.root_ref();
+        self.doc
+            .find_child(root, "Players")
+            .and_then(|p| f32_of(self.doc.prop(p, "RespawnTime")))
+            .filter(|t| t.is_finite())
+            .map_or(mech::RESPAWN_TIME, |t| t.max(0.0))
     }
 
     /// Players.CharacterAutoLoads (default true).
@@ -13876,6 +13889,157 @@ mod respawn_gui_tests {
             "#),
             None
         );
+    }
+
+    /// A death schedules and executes respawn at Players.RespawnTime (default
+    /// 5 s, .rbxl property value, and live Luau updates; negative clamps to 0).
+    #[test]
+    fn respawn_delay_follows_players_respawn_time() {
+        for (configured, expected_luau, seconds, expected_warn) in [
+            (Some(0.5f32), 0.5f64, 0.5f64, "respawning in 0.5 s"),
+            (None, 5.0, 5.0, "respawning in 5 s"),
+        ] {
+            let mut game = Game::new(None);
+            let root = game.doc.dom.root_ref();
+            let players = match game.doc.find_child(root, "Players") {
+                Some(p) => p,
+                None => game
+                    .doc
+                    .dom
+                    .insert(root, InstanceBuilder::new("Players").with_name("Players")),
+            };
+            if let Some(t) = configured {
+                if let Some(i) = game.doc.dom.get_by_ref_mut(players) {
+                    i.properties
+                        .insert(rbx_dom_weak::ustr("RespawnTime"), Variant::Float32(t));
+                }
+            }
+            let ws = game.doc.workspace().unwrap();
+            game.doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Floor")
+                    .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                    .with_property("Anchored", Variant::Bool(true)),
+            );
+            game.start_play_joined();
+            let ctx = egui::Context::default();
+            let tick = |game: &mut Game| game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            let time = |game: &Game| game.play.as_ref().expect("playing").time;
+            let dead = |game: &Game| game.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dead);
+            for _ in 0..30 {
+                tick(&mut game);
+            }
+            assert_eq!(
+                game.run_luau(
+                    Side::Server,
+                    &format!(
+                        "local rt = game:GetService('Players').RespawnTime; assert(math.abs(rt - {expected_luau}) < 1e-4, 'got ' .. tostring(rt))"
+                    ),
+                ),
+                None
+            );
+            assert_eq!(
+                game.run_luau(
+                    Side::Client,
+                    "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Dead)"
+                ),
+                None
+            );
+            let mut bracket = None;
+            for _ in 0..30 {
+                let before = time(&game);
+                tick(&mut game);
+                if dead(&game) {
+                    bracket = Some((before, time(&game)));
+                    break;
+                }
+            }
+            let (before, after) = bracket.expect("the character died");
+            let due = game
+                .play
+                .as_ref()
+                .and_then(|s| s.respawn_at)
+                .expect("auto-loading character schedules a respawn");
+            assert!(
+                due >= before + seconds - 1e-9 && due <= after + seconds + 1e-9,
+                "RespawnTime {configured:?}: respawn due at {due}, death within [{before}, {after}]"
+            );
+            assert!(
+                game.log.iter().any(|e| e.text.contains(expected_warn)),
+                "expected warning containing {expected_warn:?}, log: {:?}",
+                game.log.iter().map(|e| e.text.as_str()).collect::<Vec<_>>()
+            );
+            if configured == Some(0.5) {
+                // Wait for the 0.5 s respawn to finish, then update RespawnTime
+                // from Luau at runtime and confirm the next death uses 0.25 s.
+                for _ in 0..45 {
+                    tick(&mut game);
+                    if !dead(&game) {
+                        break;
+                    }
+                }
+                assert!(!dead(&game), "character should have respawned after 0.5 s");
+                assert_eq!(
+                    game.run_luau(
+                        Side::Server,
+                        "game:GetService('Players').RespawnTime = 0.25; assert(math.abs(game:GetService('Players').RespawnTime - 0.25) < 1e-4)"
+                    ),
+                    None
+                );
+                assert_eq!(
+                    game.run_luau(
+                        Side::Server,
+                        "game:GetService('Players'):GetPlayers()[1].Character.Humanoid.Health = 0"
+                    ),
+                    None
+                );
+                let mut bracket2 = None;
+                for _ in 0..30 {
+                    let before2 = time(&game);
+                    tick(&mut game);
+                    if dead(&game) {
+                        bracket2 = Some((before2, time(&game)));
+                        break;
+                    }
+                }
+                let (b2, a2) = bracket2.expect("second death");
+                let due2 = game.play.as_ref().and_then(|s| s.respawn_at).expect("second respawn_at");
+                assert!(
+                    due2 >= b2 + 0.25 - 1e-9 && due2 <= a2 + 0.25 + 1e-9,
+                    "live RespawnTime 0.25: due at {due2}, death within [{b2}, {a2}]"
+                );
+                assert!(
+                    game.log.iter().any(|e| e.text.contains("respawning in 0.25 s")),
+                    "expected 0.25 s warning in log"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn respawn_time_clamps_negative_values_to_zero() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let players = match game.doc.find_child(root, "Players") {
+            Some(p) => p,
+            None => game
+                .doc
+                .dom
+                .insert(root, InstanceBuilder::new("Players").with_name("Players")),
+        };
+        if let Some(i) = game.doc.dom.get_by_ref_mut(players) {
+            i.properties
+                .insert(rbx_dom_weak::ustr("RespawnTime"), Variant::Float32(-2.0));
+        }
+        assert_eq!(game.respawn_time(), 0.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            if let Some(i) = game.doc.dom.get_by_ref_mut(players) {
+                i.properties
+                    .insert(rbx_dom_weak::ustr("RespawnTime"), Variant::Float32(bad));
+            }
+            assert_eq!(game.respawn_time(), 5.0);
+        }
     }
 
     /// The server sees its player's Humanoid as the client drives it: the
