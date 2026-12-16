@@ -16,7 +16,8 @@ use crate::app::{Editor, Tab};
 use crate::mcp::tree;
 
 use super::{
-    ActiveToolKind, AssistantProvider, ConnState, ContextSnapshot, ToolCallRecord, ToolCallStatus,
+    ActiveToolKind, AssistantProvider, ConnState, ContextSnapshot, OpenAiApiMode, ProviderKey,
+    ReasoningEffort, ToolCallRecord, ToolCallStatus,
 };
 
 const OK_GREEN: Color32 = Color32::from_rgb(78, 201, 120);
@@ -432,42 +433,84 @@ fn render_selectable_message_box(ui: &mut egui::Ui, msg_key: &str, text: &str) {
     }
 }
 
-fn render_message_actions(ui: &mut egui::Ui, msg_key: &str, text: &str, align_right: bool) {
-    if text.trim().is_empty() {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageAction {
+    Retry,
+    Edit,
+}
+
+fn render_message_actions(
+    ui: &mut egui::Ui,
+    msg_key: &str,
+    text: &str,
+    align_right: bool,
+    allow_prompt_actions: bool,
+) -> Option<MessageAction> {
+    let has_text = !text.trim().is_empty();
+    if !has_text && !allow_prompt_actions {
+        return None;
     }
     let copied = assistant_is_copied(ui.ctx(), msg_key);
+    let mut action: Option<MessageAction> = None;
     let draw_btns = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let copy_lbl = if copied { "Copied" } else { "Copy" };
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(copy_lbl)
-                        .size(10.5)
-                        .color(if copied { OK_GREEN } else { text_faint() }),
-                )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4)),
-            )
-            .clicked()
-        {
-            assistant_copy_text(ui.ctx(), text.to_string());
-            assistant_mark_copied(ui.ctx(), msg_key);
-        }
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Select").size(10.5).color(text_faint()))
+        if has_text {
+            let copy_lbl = if copied { "Copied" } else { "Copy" };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(copy_lbl)
+                            .size(10.5)
+                            .color(if copied { OK_GREEN } else { text_faint() }),
+                    )
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(4)),
-            )
-            .clicked()
-        {
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(egui::Id::new(ASSISTANT_SELECT_MSG_KEY), msg_key.to_string());
-            });
+                )
+                .clicked()
+            {
+                assistant_copy_text(ui.ctx(), text.to_string());
+                assistant_mark_copied(ui.ctx(), msg_key);
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Select").size(10.5).color(text_faint()))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4)),
+                )
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new(ASSISTANT_SELECT_MSG_KEY), msg_key.to_string());
+                });
+            }
+        }
+        if allow_prompt_actions {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Edit").size(10.5).color(text_faint()))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Edit this prompt and resend")
+                .clicked()
+            {
+                action = Some(MessageAction::Edit);
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Retry").size(10.5).color(text_faint()))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Retry from this prompt")
+                .clicked()
+            {
+                action = Some(MessageAction::Retry);
+            }
         }
     };
     if align_right {
@@ -476,6 +519,113 @@ fn render_message_actions(ui: &mut egui::Ui, msg_key: &str, text: &str, align_ri
         });
     } else {
         ui.horizontal(draw_btns);
+    }
+    action
+}
+
+fn render_user_prompt_editor(
+    ui: &mut egui::Ui,
+    edit_id: egui::Id,
+    draft: &mut String,
+    max_w: f32,
+) -> Option<bool> {
+    let mut decision: Option<bool> = None;
+    let card_w = max_w.max(120.0);
+    let can_submit = !draft.trim().is_empty();
+
+    let enter_submit = ui.memory(|m| m.has_focus(edit_id))
+        && ui.input_mut(|i| {
+            !i.modifiers.shift
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+                && !i.modifiers.alt
+                && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        });
+    let esc_cancel = ui.memory(|m| m.has_focus(edit_id))
+        && ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    Frame::new()
+        .fill(composer_bg())
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, composer_border_focus()))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width((card_w - 18.0).max(100.0));
+            let resp = ui.add(
+                egui::TextEdit::multiline(draft)
+                    .id(edit_id)
+                    .frame(Frame::NONE)
+                    .font(FontId::proportional(13.0))
+                    .text_color(text_bright())
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2)
+                    .hint_text("Edit prompt…"),
+            );
+            assistant_text_edit_long_press_menu(ui, &resp, draft, false, false);
+            if resp.has_focus() {
+                crate::android_bridge::mark_autocorrect_enabled_for_frame(ui.ctx());
+                if resp.clicked() && !resp.gained_focus() {
+                    crate::android_bridge::keep_keyboard_alive();
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (bg, fg) = if can_submit {
+                        (theme::accent(), theme::text_on(theme::accent()))
+                    } else {
+                        (pill_bg(), text_faint())
+                    };
+                    if pill_button(ui, "Save & Send", bg, fg).clicked() && can_submit {
+                        decision = Some(true);
+                    }
+                    if pill_button(ui, "Cancel", pill_bg(), text_muted()).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        });
+
+    if esc_cancel {
+        decision = Some(false);
+    } else if enter_submit && can_submit {
+        decision = Some(true);
+    }
+    decision
+}
+
+fn render_api_mode_selector(ui: &mut egui::Ui, mode: &mut OpenAiApiMode) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("API").size(10.5).color(text_muted()));
+        for opt in OpenAiApiMode::ALL {
+            let selected = *mode == opt;
+            let (bg, fg) = if selected {
+                (theme::accent(), theme::text_on(theme::accent()))
+            } else {
+                (pill_bg(), text_muted())
+            };
+            if pill_button(ui, opt.short_label(), bg, fg)
+                .on_hover_text(opt.label())
+                .clicked()
+                && !selected
+            {
+                *mode = opt;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn maybe_infer_api_mode_from_url(url: &str, mode: &mut OpenAiApiMode) {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/responses") {
+        *mode = OpenAiApiMode::Responses;
+    } else if trimmed.ends_with("/chat/completions") {
+        *mode = OpenAiApiMode::ChatCompletions;
     }
 }
 
@@ -529,7 +679,7 @@ impl Editor {
             return (theme::select(), "Working…".into());
         }
         if self.assistant.byok.provider.is_byok() {
-            let prov = self.assistant.byok.provider.label();
+            let prov = self.assistant.byok.active_provider_label();
             let model = self.assistant.byok.active_model();
             return if self.assistant.byok.is_byok_ready() {
                 (OK_GREEN, format!("{prov} ({model}) · Full MCP"))
@@ -623,6 +773,10 @@ impl Editor {
         ui.painter().rect_filled(panel_rect, 0.0, canvas_bg());
 
         let mut send_prompt: Option<String> = None;
+        let mut retry_user_msg: Option<usize> = None;
+        let mut edit_user_msg: Option<(usize, String)> = None;
+        let mut start_edit_msg: Option<(String, usize, String)> = None;
+        let mut cancel_edit_msg = false;
         let mut tool_decision: Option<(usize, usize, bool, bool)> = None;
         let mut submit_questions = false;
         let mut switch_to_agent_and_implement = false;
@@ -647,15 +801,14 @@ impl Editor {
 
         // ── Signed-out state (only blocks when no Roblox session AND no BYOK key) ─
         if !self.assistant.byok.provider.is_byok() && self.game.account.active_id().is_none() {
-            if let Some(first_prov) = [
-                AssistantProvider::Anthropic,
-                AssistantProvider::OpenAI,
-                AssistantProvider::Gemini,
-            ]
-            .into_iter()
-            .find(|&p| self.assistant.byok.has_credentials_for(p))
+            if let Some(first_key) = self
+                .assistant
+                .byok
+                .all_byok_keys()
+                .into_iter()
+                .find(|k| self.assistant.byok.has_credentials_for_key(k))
             {
-                self.assistant.byok.provider = first_prov;
+                self.assistant.byok.select_provider_key(Some(&first_key), None);
                 self.assistant.byok.save();
             } else {
                 ui.add_space(36.0);
@@ -909,11 +1062,56 @@ impl Editor {
                                             let msg_key = format!("u:{}:{}", thread.id, msg_idx);
                                             let msg_text = &thread.messages[*msg_idx].text;
                                             let att_labels = &thread.messages[*msg_idx].attachment_labels;
-                                            if active_select_key.as_deref() == Some(msg_key.as_str()) {
+                                            let is_editing = self
+                                                .assistant
+                                                .editing_message
+                                                .as_ref()
+                                                .is_some_and(|(tid, idx, _)| {
+                                                    tid == &thread.id && *idx == *msg_idx
+                                                });
+                                            if is_editing {
+                                                if let Some((_, _, draft)) =
+                                                    self.assistant.editing_message.as_mut()
+                                                {
+                                                    let edit_id = egui::Id::new((
+                                                        "assistant_edit_prompt",
+                                                        &thread.id,
+                                                        *msg_idx,
+                                                    ));
+                                                    match render_user_prompt_editor(
+                                                        ui, edit_id, draft, content_w,
+                                                    ) {
+                                                        Some(true) => {
+                                                            edit_user_msg =
+                                                                Some((*msg_idx, draft.clone()));
+                                                        }
+                                                        Some(false) => {
+                                                            cancel_edit_msg = true;
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                            } else if active_select_key.as_deref()
+                                                == Some(msg_key.as_str())
+                                            {
                                                 render_selectable_message_box(ui, &msg_key, msg_text);
                                             } else {
                                                 render_user_bubble(ui, msg_text, att_labels, content_w);
-                                                render_message_actions(ui, &msg_key, msg_text, true);
+                                                match render_message_actions(
+                                                    ui, &msg_key, msg_text, true, true,
+                                                ) {
+                                                    Some(MessageAction::Retry) => {
+                                                        retry_user_msg = Some(*msg_idx);
+                                                    }
+                                                    Some(MessageAction::Edit) => {
+                                                        start_edit_msg = Some((
+                                                            thread.id.clone(),
+                                                            *msg_idx,
+                                                            msg_text.clone(),
+                                                        ));
+                                                    }
+                                                    None => {}
+                                                }
                                             }
                                             if !is_last {
                                                 ui.add_space(10.0);
@@ -927,7 +1125,9 @@ impl Editor {
                                             } else {
                                                 render_markdown(ui, msg_text);
                                                 if streaming_msg_idx != Some(*msg_idx) {
-                                                    render_message_actions(ui, &msg_key, msg_text, false);
+                                                    render_message_actions(
+                                                        ui, &msg_key, msg_text, false, false,
+                                                    );
                                                 }
                                             }
                                             if !is_last {
@@ -1090,6 +1290,17 @@ impl Editor {
         self.assistant_composer_ui(ui, panel_rect.width(), compact_ime, composer_input_h, &mut send_prompt);
 
         // Apply deferred actions cleanly outside borrows
+        if cancel_edit_msg {
+            self.assistant.editing_message = None;
+        }
+        if let Some((tid, idx, text)) = start_edit_msg {
+            ui.ctx().data_mut(|d| {
+                d.remove_temp::<String>(egui::Id::new(ASSISTANT_SELECT_MSG_KEY));
+            });
+            let edit_id = egui::Id::new(("assistant_edit_prompt", &tid, idx));
+            self.assistant.editing_message = Some((tid, idx, text));
+            ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+        }
         if let Some((mi, ti, allow, always)) = tool_decision {
             self.assistant_decide_tool(mi, ti, allow, always);
         }
@@ -1103,7 +1314,21 @@ impl Editor {
             }
             send_prompt = Some("Implement the finalized plan step by step.".into());
         }
-        if let Some(prompt) = send_prompt {
+        if let Some(idx) = retry_user_msg {
+            if self.assistant.worker.is_none() {
+                if let Some(uid) = self.game.account.active_id() {
+                    self.assistant_start_worker(uid, ui.ctx().clone());
+                }
+            }
+            self.assistant_retry_user_message(idx);
+        } else if let Some((idx, new_text)) = edit_user_msg {
+            if self.assistant.worker.is_none() {
+                if let Some(uid) = self.game.account.active_id() {
+                    self.assistant_start_worker(uid, ui.ctx().clone());
+                }
+            }
+            self.assistant_edit_and_resend_user_message(idx, new_text);
+        } else if let Some(prompt) = send_prompt {
             if self.assistant.worker.is_none() {
                 if let Some(uid) = self.game.account.active_id() {
                     self.assistant_start_worker(uid, ui.ctx().clone());
@@ -1331,7 +1556,7 @@ impl Editor {
                     }
 
                     ui.separator();
-                    if menu_row_btn(ui, W, "adjustments-horizontal", "API keys…", false) {
+                    if menu_row_btn(ui, W, "adjustments-horizontal", "Providers & API keys…", false) {
                         open_byok_settings = true;
                         ui.close();
                     }
@@ -1384,7 +1609,9 @@ impl Editor {
     fn assistant_settings_ui(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut refresh_now = false;
-        let mut switched_prov: Option<AssistantProvider> = None;
+        let mut switched_key: Option<ProviderKey> = None;
+        let mut add_custom = false;
+        let mut remove_custom_id: Option<String> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1402,13 +1629,22 @@ impl Editor {
                             }
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("API keys")
+                                RichText::new("Providers & API keys")
                                     .size(13.5)
                                     .strong()
                                     .color(text_bright()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_btn(ui, "refresh", 14.0, 24.0, text_muted(), "Refresh models from API keys").clicked() {
+                                if icon_btn(
+                                    ui,
+                                    "refresh",
+                                    14.0,
+                                    24.0,
+                                    text_muted(),
+                                    "Refresh models from all configured providers",
+                                )
+                                .clicked()
+                                {
                                     refresh_now = true;
                                 }
                             });
@@ -1420,11 +1656,17 @@ impl Editor {
                             AssistantProvider::OpenAI,
                             AssistantProvider::Gemini,
                         ] {
+                            let key = match prov {
+                                AssistantProvider::Anthropic => ProviderKey::Anthropic,
+                                AssistantProvider::OpenAI => ProviderKey::OpenAI,
+                                AssistantProvider::Gemini => ProviderKey::Gemini,
+                                _ => unreachable!(),
+                            };
                             let env_present = self.assistant.byok.has_env_key(prov);
-                            let is_loading = self.assistant.models_loading.contains(&prov);
-                            let model_cnt = self.assistant.models.get(&prov).map(|v| v.len());
-                            let err_msg = self.assistant.models_error.get(&prov).cloned();
-                            let has_creds = self.assistant.byok.has_credentials_for(prov);
+                            let is_loading = self.assistant.models_loading.contains(&key);
+                            let model_cnt = self.assistant.models.get(&key).map(|v| v.len());
+                            let err_msg = self.assistant.models_error.get(&key).cloned();
+                            let has_creds = self.assistant.byok.has_credentials_for_key(&key);
 
                             Frame::new()
                                 .fill(composer_bg())
@@ -1464,13 +1706,13 @@ impl Editor {
                                         AssistantProvider::Gemini => {
                                             &mut self.assistant.byok.gemini_api_key
                                         }
-                                        AssistantProvider::Roblox => unreachable!(),
+                                        _ => unreachable!(),
                                     };
                                     let hint = match prov {
                                         AssistantProvider::Anthropic => "sk-ant-…",
                                         AssistantProvider::OpenAI => "sk-…",
                                         AssistantProvider::Gemini => "AIza…",
-                                        AssistantProvider::Roblox => "",
+                                        _ => "",
                                     };
                                     let key_resp = ui.add_sized(
                                         Vec2::new(inner_w, 26.0),
@@ -1486,7 +1728,7 @@ impl Editor {
                                         if self.assistant.byok.provider == AssistantProvider::Roblox
                                             && self.game.account.active_id().is_none()
                                         {
-                                            switched_prov = Some(prov);
+                                            switched_key = Some(key.clone());
                                         }
                                     }
 
@@ -1515,6 +1757,41 @@ impl Editor {
                                             false,
                                         );
                                         if url_resp.changed() || url_edited {
+                                            maybe_infer_api_mode_from_url(
+                                                &self.assistant.byok.openai_base_url,
+                                                &mut self.assistant.byok.openai_api_mode,
+                                            );
+                                            changed = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if render_api_mode_selector(
+                                            ui,
+                                            &mut self.assistant.byok.openai_api_mode,
+                                        ) {
+                                            changed = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Model ID (auto-filled or manual)")
+                                                .size(10.5)
+                                                .color(text_muted()),
+                                        );
+                                        ui.add_space(2.0);
+                                        let oai_model_resp = ui.add_sized(
+                                            Vec2::new(inner_w, 24.0),
+                                            egui::TextEdit::singleline(
+                                                &mut self.assistant.byok.openai_model,
+                                            )
+                                            .hint_text("e.g. gpt-5.4"),
+                                        );
+                                        let oai_model_edited = assistant_text_edit_long_press_menu(
+                                            ui,
+                                            &oai_model_resp,
+                                            &mut self.assistant.byok.openai_model,
+                                            true,
+                                            false,
+                                        );
+                                        if oai_model_resp.changed() || oai_model_edited {
                                             changed = true;
                                         }
                                     }
@@ -1559,6 +1836,199 @@ impl Editor {
                             ui.add_space(8.0);
                         }
 
+                        // Additional OpenAI-compatible providers
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("OpenAI-Compatible Providers")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(text_bright()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pill_button(
+                                    ui,
+                                    "+ Add provider",
+                                    theme::accent(),
+                                    theme::text_on(theme::accent()),
+                                )
+                                .clicked()
+                                {
+                                    add_custom = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        if self.assistant.byok.custom_providers.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Add multiple OpenAI-compatible endpoints (OpenRouter, DeepSeek, Groq, Ollama, LM Studio, or custom /responses proxies).",
+                                )
+                                .size(11.0)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(8.0);
+                        }
+
+                        let custom_ids: Vec<String> = self
+                            .assistant
+                            .byok
+                            .custom_providers
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
+                        for cid in custom_ids {
+                            let key = ProviderKey::Custom(cid.clone());
+                            let is_loading = self.assistant.models_loading.contains(&key);
+                            let model_cnt = self.assistant.models.get(&key).map(|v| v.len());
+                            let err_msg = self.assistant.models_error.get(&key).cloned();
+                            let has_creds = self.assistant.byok.has_credentials_for_key(&key);
+
+                            let Some(prov) = self.assistant.byok.custom_provider_mut(&cid) else {
+                                continue;
+                            };
+
+                            Frame::new()
+                                .fill(composer_bg())
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0, border_subtle()))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    let inner_w = ui.available_width().max(120.0);
+                                    ui.set_width(inner_w);
+
+                                    // Name + remove button
+                                    ui.horizontal(|ui| {
+                                        let name_w = (inner_w - 30.0).max(80.0);
+                                        let name_resp = ui.add_sized(
+                                            Vec2::new(name_w, 24.0),
+                                            egui::TextEdit::singleline(&mut prov.name)
+                                                .id(egui::Id::new(("custom_prov_name", &cid)))
+                                                .hint_text("Provider name (e.g. OpenRouter, Ollama)"),
+                                        );
+                                        let name_edited = assistant_text_edit_long_press_menu(
+                                            ui, &name_resp, &mut prov.name, true, false,
+                                        );
+                                        if name_resp.changed() || name_edited {
+                                            changed = true;
+                                        }
+                                        if icon_btn(
+                                            ui,
+                                            "trash",
+                                            13.5,
+                                            24.0,
+                                            text_faint(),
+                                            "Remove provider",
+                                        )
+                                        .clicked()
+                                        {
+                                            remove_custom_id = Some(cid.clone());
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("Base URL").size(10.5).color(text_muted()));
+                                    ui.add_space(2.0);
+                                    let url_resp = ui.add_sized(
+                                        Vec2::new(inner_w, 24.0),
+                                        egui::TextEdit::singleline(&mut prov.base_url)
+                                            .id(egui::Id::new(("custom_prov_url", &cid)))
+                                            .hint_text("https://openrouter.ai/api/v1"),
+                                    );
+                                    let url_edited = assistant_text_edit_long_press_menu(
+                                        ui, &url_resp, &mut prov.base_url, true, false,
+                                    );
+                                    if url_resp.changed() || url_edited {
+                                        maybe_infer_api_mode_from_url(
+                                            &prov.base_url,
+                                            &mut prov.api_mode,
+                                        );
+                                        changed = true;
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("API Key").size(10.5).color(text_muted()));
+                                    ui.add_space(2.0);
+                                    let key_resp = ui.add_sized(
+                                        Vec2::new(inner_w, 24.0),
+                                        egui::TextEdit::singleline(&mut prov.api_key)
+                                            .id(egui::Id::new(("custom_prov_key", &cid)))
+                                            .password(true)
+                                            .hint_text("sk-… (optional for local servers)"),
+                                    );
+                                    let key_edited = assistant_text_edit_long_press_menu(
+                                        ui, &key_resp, &mut prov.api_key, true, true,
+                                    );
+                                    if key_resp.changed() || key_edited {
+                                        changed = true;
+                                    }
+
+                                    ui.add_space(6.0);
+                                    if render_api_mode_selector(ui, &mut prov.api_mode) {
+                                        changed = true;
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Model ID (auto-filled or manual)")
+                                            .size(10.5)
+                                            .color(text_muted()),
+                                    );
+                                    ui.add_space(2.0);
+                                    let model_resp = ui.add_sized(
+                                        Vec2::new(inner_w, 24.0),
+                                        egui::TextEdit::singleline(&mut prov.model)
+                                            .id(egui::Id::new(("custom_prov_model", &cid)))
+                                            .hint_text("e.g. openai/gpt-5.4 or llama3.2"),
+                                    );
+                                    let model_edited = assistant_text_edit_long_press_menu(
+                                        ui, &model_resp, &mut prov.model, true, false,
+                                    );
+                                    if model_resp.changed() || model_edited {
+                                        changed = true;
+                                    }
+
+                                    // Live model discovery status
+                                    if is_loading {
+                                        ui.add_space(5.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Fetching available models…")
+                                                    .size(11.0)
+                                                    .color(text_muted()),
+                                            );
+                                        });
+                                    } else if let Some(err) = err_msg {
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            RichText::new(truncate_label(&err, 120))
+                                                .size(11.0)
+                                                .color(theme::error()),
+                                        );
+                                    } else if let Some(cnt) = model_cnt {
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{cnt} model{} available in chat picker",
+                                                if cnt == 1 { "" } else { "s" }
+                                            ))
+                                            .size(11.0)
+                                            .color(OK_GREEN),
+                                        );
+                                    } else if !has_creds {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Enter Base URL and API key (or local http:// URL)")
+                                                .size(10.5)
+                                                .color(text_faint()),
+                                        );
+                                    }
+                                });
+                            ui.add_space(8.0);
+                        }
+
                         ui.add_space(4.0);
                         let storage_note = if cfg!(target_arch = "wasm32") {
                             "Stored locally in your browser (localStorage). Requests go directly to the provider API."
@@ -1569,8 +2039,15 @@ impl Editor {
                     });
             });
 
-        if let Some(p) = switched_prov {
-            self.assistant.byok.provider = p;
+        if add_custom {
+            self.assistant.byok.add_custom_provider();
+            self.assistant.byok.save();
+        }
+        if let Some(id) = remove_custom_id {
+            self.assistant.remove_custom_provider(&id);
+        }
+        if let Some(k) = switched_key {
+            self.assistant.byok.select_provider_key(Some(&k), None);
         }
         if changed {
             self.assistant.mark_byok_keys_changed();
@@ -1582,19 +2059,40 @@ impl Editor {
 
     fn assistant_footer_caption(&self) -> Option<String> {
         if self.assistant.byok.provider.is_byok() {
-            let prov_enum = self.assistant.byok.provider;
-            let prov = prov_enum.label();
+            let prov = self.assistant.byok.active_provider_label();
             let model = self.assistant.byok.active_model();
+            let key_opt = self.assistant.byok.active_provider_key();
             if self.assistant.byok.is_byok_ready() {
-                Some(format!("{prov} · {model}"))
-            } else if self.assistant.byok.has_credentials_for(prov_enum) {
-                if self.assistant.models_loading.contains(&prov_enum) {
+                let is_responses = match key_opt.as_ref() {
+                    Some(ProviderKey::OpenAI) => {
+                        self.assistant.byok.openai_api_mode == OpenAiApiMode::Responses
+                    }
+                    Some(ProviderKey::Custom(id)) => self
+                        .assistant
+                        .byok
+                        .custom_provider(id)
+                        .is_some_and(|p| p.api_mode == OpenAiApiMode::Responses),
+                    _ => false,
+                };
+                if is_responses {
+                    Some(format!("{prov} (Responses) · {model}"))
+                } else {
+                    Some(format!("{prov} · {model}"))
+                }
+            } else if key_opt
+                .as_ref()
+                .is_some_and(|k| self.assistant.byok.has_credentials_for_key(k))
+            {
+                if key_opt
+                    .as_ref()
+                    .is_some_and(|k| self.assistant.models_loading.contains(k))
+                {
                     Some(format!("{prov} · Loading available models…"))
                 } else {
                     Some(format!("{prov} · Pick a model from the model selector"))
                 }
             } else {
-                Some(format!("{prov} selected — add your API key in API keys"))
+                Some(format!("{prov} selected — configure credentials in API keys"))
             }
         } else {
             roblox_footer_caption(&self.assistant.conn_state)
@@ -1970,7 +2468,130 @@ impl Editor {
                                     }
                                 }
 
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
+
+                                // Reasoning effort pill dropdown ("Effort ▾" or active level)
+                                let cur_effort = self.assistant.byok.reasoning_effort;
+                                let effort_custom = cur_effort != ReasoningEffort::Auto;
+                                let effort_lbl = if effort_custom {
+                                    cur_effort.short_label()
+                                } else {
+                                    "Effort"
+                                };
+                                let effort_col = if effort_custom {
+                                    text_bright()
+                                } else {
+                                    text_muted()
+                                };
+                                let eg = ui.painter().layout_no_wrap(
+                                    effort_lbl.into(),
+                                    FontId::proportional(11.5),
+                                    effort_col,
+                                );
+                                let (er, eresp) = ui.allocate_exact_size(
+                                    Vec2::new(eg.size().x + 24.0, 26.0),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    er,
+                                    13.0,
+                                    if eresp.hovered() {
+                                        pill_hover()
+                                    } else if effort_custom {
+                                        if theme::is_dark() {
+                                            Color32::from_rgb(36, 46, 62)
+                                        } else {
+                                            Color32::from_rgb(219, 232, 248)
+                                        }
+                                    } else {
+                                        pill_bg()
+                                    },
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(er.min.x + 9.0, er.center().y - eg.size().y / 2.0),
+                                    eg,
+                                    theme::text(),
+                                );
+                                let ecr = Rect::from_center_size(
+                                    Pos2::new(er.max.x - 9.0, er.center().y + 0.5),
+                                    Vec2::splat(10.0),
+                                );
+                                ti::paint(ui.painter(), ecr, "chevron-down", text_muted());
+                                let eresp = eresp.on_hover_text(format!(
+                                    "Reasoning effort: {} — {}",
+                                    cur_effort.label(),
+                                    cur_effort.description()
+                                ));
+
+                                let mut picked_effort: Option<ReasoningEffort> = None;
+                                let is_roblox_prov = !self.assistant.byok.provider.is_byok();
+                                egui::Popup::menu(&eresp)
+                                    .width(232.0)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                    .show(|ui| {
+                                        const W: f32 = 216.0;
+                                        ui.set_width(W);
+                                        for opt in ReasoningEffort::ALL {
+                                            let sel = cur_effort == opt;
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(W, 36.0),
+                                                Sense::click(),
+                                            );
+                                            if sel || resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    6.0,
+                                                    if sel { pill_bg() } else { theme::hover_bg() },
+                                                );
+                                            }
+                                            let g1 = ui.painter().layout_no_wrap(
+                                                opt.label().into(),
+                                                FontId::proportional(12.5),
+                                                text_bright(),
+                                            );
+                                            let g2 = ui.painter().layout_no_wrap(
+                                                opt.description().into(),
+                                                FontId::proportional(10.5),
+                                                text_muted(),
+                                            );
+                                            ui.painter().galley(
+                                                Pos2::new(r.min.x + 8.0, r.min.y + 3.0),
+                                                g1,
+                                                text_bright(),
+                                            );
+                                            ui.painter().galley(
+                                                Pos2::new(r.min.x + 8.0, r.min.y + 19.0),
+                                                g2,
+                                                text_muted(),
+                                            );
+                                            if sel {
+                                                let cr = Rect::from_center_size(
+                                                    Pos2::new(r.max.x - 12.0, r.center().y),
+                                                    Vec2::splat(13.0),
+                                                );
+                                                ti::paint(ui.painter(), cr, "check", theme::accent());
+                                            }
+                                            if resp.clicked() {
+                                                picked_effort = Some(opt);
+                                            }
+                                        }
+                                        if is_roblox_prov {
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new(
+                                                    "Applies to Anthropic, OpenAI & Gemini models (Roblox uses Auto).",
+                                                )
+                                                .size(10.5)
+                                                .color(text_faint()),
+                                            );
+                                        }
+                                    });
+                                if let Some(eff) = picked_effort {
+                                    self.assistant.byok.reasoning_effort = eff;
+                                    self.assistant.byok.save();
+                                }
+
+                                ui.add_space(4.0);
 
                                 // Model picker pill dropdown ("Roblox ▾" or active BYOK model),
                                 // clamped to the remaining horizontal space so it never overlaps
@@ -2046,12 +2667,13 @@ impl Editor {
                                     self.assistant.refresh_all_configured_models(false);
                                 }
 
-                                let mut pick_selection: Option<(AssistantProvider, String)> = None;
+                                let mut pick_selection: Option<(Option<ProviderKey>, String)> = None;
                                 let mut refresh_models = false;
                                 let mut open_cfg = false;
-                                let cur_prov = self.assistant.byok.provider;
+                                let cur_key = self.assistant.byok.active_provider_key();
                                 let cur_model = self.assistant.byok.active_model().to_string();
                                 let signed_in_rbx = self.game.account.active_id().is_some();
+                                let all_keys = self.assistant.byok.all_byok_keys();
 
                                 egui::Popup::menu(&presp)
                                     .width(292.0)
@@ -2102,7 +2724,7 @@ impl Editor {
                                                         || "roblox assistant auto"
                                                             .contains(&filter_lc))
                                                 {
-                                                    let sel = cur_prov == AssistantProvider::Roblox;
+                                                    let sel = cur_key.is_none();
                                                     if model_picker_row(
                                                         ui,
                                                         ROW_W,
@@ -2110,38 +2732,85 @@ impl Editor {
                                                         Some("auto"),
                                                         sel,
                                                     ) {
-                                                        pick_selection = Some((
-                                                            AssistantProvider::Roblox,
-                                                            "auto".into(),
-                                                        ));
+                                                        pick_selection =
+                                                            Some((None, "auto".into()));
                                                         close_menu = true;
                                                     }
                                                 }
 
                                                 let mut any_byok = false;
-                                                for prov in [
-                                                    AssistantProvider::Anthropic,
-                                                    AssistantProvider::OpenAI,
-                                                    AssistantProvider::Gemini,
-                                                ] {
-                                                    if !self.assistant.byok.has_credentials_for(prov)
+                                                for key in &all_keys {
+                                                    if !self.assistant.byok.has_credentials_for_key(key)
                                                     {
                                                         continue;
                                                     }
                                                     any_byok = true;
+                                                    let prov_name =
+                                                        self.assistant.byok.provider_label(key);
+                                                    let is_responses = match key {
+                                                        ProviderKey::OpenAI => {
+                                                            self.assistant.byok.openai_api_mode
+                                                                == OpenAiApiMode::Responses
+                                                        }
+                                                        ProviderKey::Custom(id) => self
+                                                            .assistant
+                                                            .byok
+                                                            .custom_provider(id)
+                                                            .is_some_and(|p| {
+                                                                p.api_mode
+                                                                    == OpenAiApiMode::Responses
+                                                            }),
+                                                        _ => false,
+                                                    };
+                                                    let section_hdr = if is_responses {
+                                                        format!(
+                                                            "{} · RESPONSES",
+                                                            prov_name.to_ascii_uppercase()
+                                                        )
+                                                    } else {
+                                                        prov_name.to_ascii_uppercase()
+                                                    };
                                                     ui.add_space(6.0);
                                                     ui.label(
-                                                        RichText::new(
-                                                            prov.label().to_ascii_uppercase(),
-                                                        )
-                                                        .size(10.0)
-                                                        .strong()
-                                                        .color(text_faint()),
+                                                        RichText::new(section_hdr)
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(text_faint()),
                                                     );
                                                     ui.add_space(2.0);
 
-                                                    if self.assistant.models_loading.contains(&prov)
+                                                    let manual_model =
+                                                        self.assistant.byok.model_for_key(key);
+                                                    let discovered = self.assistant.models.get(key);
+                                                    let manual_in_list = discovered.is_some_and(|l| {
+                                                        l.iter().any(|m| m.id == manual_model)
+                                                    });
+
+                                                    if !manual_model.is_empty()
+                                                        && !manual_in_list
+                                                        && (filter_lc.is_empty()
+                                                            || manual_model
+                                                                .to_ascii_lowercase()
+                                                                .contains(&filter_lc))
                                                     {
+                                                        let sel = cur_key.as_ref() == Some(key)
+                                                            && cur_model == manual_model;
+                                                        if model_picker_row(
+                                                            ui,
+                                                            ROW_W,
+                                                            manual_model,
+                                                            Some("configured"),
+                                                            sel,
+                                                        ) {
+                                                            pick_selection = Some((
+                                                                Some(key.clone()),
+                                                                manual_model.to_string(),
+                                                            ));
+                                                            close_menu = true;
+                                                        }
+                                                    }
+
+                                                    if self.assistant.models_loading.contains(key) {
                                                         ui.horizontal(|ui| {
                                                             ui.spinner();
                                                             ui.label(
@@ -2151,16 +2820,14 @@ impl Editor {
                                                             );
                                                         });
                                                     } else if let Some(err) =
-                                                        self.assistant.models_error.get(&prov)
+                                                        self.assistant.models_error.get(key)
                                                     {
                                                         ui.label(
                                                             RichText::new(truncate_label(err, 90))
                                                                 .size(11.0)
                                                                 .color(theme::error()),
                                                         );
-                                                    } else if let Some(list) =
-                                                        self.assistant.models.get(&prov)
-                                                    {
+                                                    } else if let Some(list) = discovered {
                                                         let mut shown = 0usize;
                                                         for m in list {
                                                             if !filter_lc.is_empty()
@@ -2172,10 +2839,13 @@ impl Editor {
                                                                     .display_name
                                                                     .to_ascii_lowercase()
                                                                     .contains(&filter_lc)
+                                                                && !prov_name
+                                                                    .to_ascii_lowercase()
+                                                                    .contains(&filter_lc)
                                                             {
                                                                 continue;
                                                             }
-                                                            let sel = cur_prov == prov
+                                                            let sel = cur_key.as_ref() == Some(key)
                                                                 && cur_model == m.id;
                                                             let primary = if m.display_name != m.id
                                                             {
@@ -2191,13 +2861,15 @@ impl Editor {
                                                             if model_picker_row(
                                                                 ui, ROW_W, primary, sub, sel,
                                                             ) {
-                                                                pick_selection =
-                                                                    Some((prov, m.id.clone()));
+                                                                pick_selection = Some((
+                                                                    Some(key.clone()),
+                                                                    m.id.clone(),
+                                                                ));
                                                                 close_menu = true;
                                                             }
                                                             shown += 1;
                                                         }
-                                                        if shown == 0 {
+                                                        if shown == 0 && manual_model.is_empty() {
                                                             ui.label(
                                                                 RichText::new(if list.is_empty() {
                                                                     "No models returned by API key."
@@ -2215,7 +2887,7 @@ impl Editor {
                                                     ui.add_space(6.0);
                                                     ui.label(
                                                         RichText::new(
-                                                            "Add an Anthropic, OpenAI, or Gemini API key to list all models on your key with full MCP access.",
+                                                            "Add an Anthropic, OpenAI, Gemini, or custom OpenAI-compatible provider to list all models with full MCP access.",
                                                         )
                                                         .size(11.0)
                                                         .color(text_faint()),
@@ -2228,7 +2900,7 @@ impl Editor {
                                             ui,
                                             W,
                                             "adjustments-horizontal",
-                                            "API keys…",
+                                            "Providers & API keys…",
                                             false,
                                         ) {
                                             open_cfg = true;
@@ -2239,11 +2911,11 @@ impl Editor {
                                         }
                                     });
 
-                                if let Some((prov, model_id)) = pick_selection {
-                                    self.assistant.byok.provider = prov;
-                                    if prov.is_byok() {
-                                        self.assistant.byok.set_model_for(prov, model_id);
-                                    }
+                                if let Some((key_opt, model_id)) = pick_selection {
+                                    let model_opt = key_opt.is_some().then_some(model_id);
+                                    self.assistant
+                                        .byok
+                                        .select_provider_key(key_opt.as_ref(), model_opt);
                                     self.assistant.byok.save();
                                     self.assistant.last_error = None;
                                 }
@@ -4963,13 +5635,13 @@ mod tests {
                     ui.set_min_height(416.0);
                     render_user_bubble(ui, "Inspect the current place.", &[], 320.0);
                     let y0 = ui.cursor().min.y;
-                    render_message_actions(ui, "u:t1:0", "Inspect the current place.", true);
+                    render_message_actions(ui, "u:t1:0", "Inspect the current place.", true, true);
                     let y1 = ui.cursor().min.y;
                     user_actions_h = y1 - y0;
 
                     render_markdown(ui, "All done.\n\n\n");
                     let y2 = ui.cursor().min.y;
-                    render_message_actions(ui, "a:t1:1", "All done.", false);
+                    render_message_actions(ui, "a:t1:1", "All done.", false, false);
                     let y3 = ui.cursor().min.y;
                     assistant_actions_h = y3 - y2;
                 });

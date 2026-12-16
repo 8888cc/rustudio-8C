@@ -34,7 +34,10 @@ use crate::account::client_snapshot;
 use crate::app::Editor;
 use crate::mcp::Op;
 
-pub use byok::{AssistantProvider, ByokConfig, ModelOption};
+pub use byok::{
+    AssistantProvider, ByokConfig, CustomOpenAiProvider, ModelOption, OpenAiApiMode, ProviderKey,
+    ReasoningEffort,
+};
 
 #[cfg(target_os = "ios")]
 const MAX_SAVED_THREADS: usize = 20;
@@ -596,7 +599,7 @@ enum ActiveToolKind {
     },
 }
 
-type ModelsFetchMsg = (AssistantProvider, String, Result<Vec<ModelOption>, String>);
+type ModelsFetchMsg = (ProviderKey, String, Result<Vec<ModelOption>, String>);
 
 /// Editor-owned state for the native Roblox + BYOK AI Assistant panel.
 pub struct Assistant {
@@ -607,15 +610,16 @@ pub struct Assistant {
     pub auto_approve: bool,
     pub byok: ByokConfig,
     pub settings_open: bool,
-    pub models: HashMap<AssistantProvider, Vec<ModelOption>>,
-    pub models_loading: HashSet<AssistantProvider>,
-    pub models_error: HashMap<AssistantProvider, String>,
+    pub models: HashMap<ProviderKey, Vec<ModelOption>>,
+    pub models_loading: HashSet<ProviderKey>,
+    pub models_error: HashMap<ProviderKey, String>,
     pub model_filter: String,
-    models_fingerprint: HashMap<AssistantProvider, String>,
+    models_fingerprint: HashMap<ProviderKey, String>,
     models_dirty_since: Option<Instant>,
     models_tx: Option<Sender<ModelsFetchMsg>>,
     models_rx: Option<Receiver<ModelsFetchMsg>>,
     pub input: String,
+    pub editing_message: Option<(String, usize, String)>,
     pub pending_attachments: Vec<ComposerAttachment>,
     pub conn_state: ConnState,
     pub quota: Option<QuotaSummary>,
@@ -655,6 +659,7 @@ impl Default for Assistant {
             models_tx: None,
             models_rx: None,
             input: String::new(),
+            editing_message: None,
             pending_attachments: Vec::new(),
             conn_state: ConnState::SignedOut,
             quota: None,
@@ -700,6 +705,7 @@ impl Assistant {
         if self.threads.len() > MAX_SAVED_THREADS {
             self.threads.truncate(MAX_SAVED_THREADS);
         }
+        self.editing_message = None;
         self.last_error = None;
         self.save_store();
     }
@@ -712,6 +718,7 @@ impl Assistant {
         if let Some(t) = self.threads.iter().find(|t| t.id == id) {
             self.active_thread_id = t.id.clone();
             self.mode = t.mode;
+            self.editing_message = None;
             self.last_error = None;
             self.scroll_to_bottom = true;
         }
@@ -740,31 +747,38 @@ impl Assistant {
         self.models_dirty_since = Some(Instant::now());
     }
 
+    pub fn remove_custom_provider(&mut self, id: &str) {
+        let key = ProviderKey::Custom(id.to_string());
+        self.byok.remove_custom_provider(id);
+        self.byok.save();
+        self.models.remove(&key);
+        self.models_loading.remove(&key);
+        self.models_error.remove(&key);
+        self.models_fingerprint.remove(&key);
+    }
+
     pub fn refresh_all_configured_models(&mut self, force: bool) {
-        for prov in [
-            AssistantProvider::Anthropic,
-            AssistantProvider::OpenAI,
-            AssistantProvider::Gemini,
-        ] {
-            self.refresh_provider_models(prov, force);
+        let keys = self.byok.all_byok_keys();
+        let valid: HashSet<ProviderKey> = keys.iter().cloned().collect();
+        self.models.retain(|k, _| valid.contains(k));
+        self.models_loading.retain(|k| valid.contains(k));
+        self.models_error.retain(|k, _| valid.contains(k));
+        self.models_fingerprint.retain(|k, _| valid.contains(k));
+        for key in keys {
+            self.refresh_provider_models(&key, force);
         }
     }
 
-    pub fn refresh_provider_models(&mut self, provider: AssistantProvider, force: bool) {
-        if !provider.is_byok() {
+    pub fn refresh_provider_models(&mut self, key: &ProviderKey, force: bool) {
+        if !self.byok.has_credentials_for_key(key) {
+            self.models.remove(key);
+            self.models_error.remove(key);
+            self.models_loading.remove(key);
+            self.models_fingerprint.remove(key);
             return;
         }
-        if !self.byok.has_credentials_for(provider) {
-            self.models.remove(&provider);
-            self.models_error.remove(&provider);
-            self.models_loading.remove(&provider);
-            self.models_fingerprint.remove(&provider);
-            return;
-        }
-        let fp = self.byok.credential_fingerprint(provider);
-        if !force
-            && self.models_fingerprint.get(&provider).map(String::as_str) == Some(fp.as_str())
-        {
+        let fp = self.byok.credential_fingerprint_for_key(key);
+        if !force && self.models_fingerprint.get(key).map(String::as_str) == Some(fp.as_str()) {
             return;
         }
         if self.models_tx.is_none() {
@@ -775,20 +789,22 @@ impl Assistant {
         let Some(tx) = self.models_tx.clone() else {
             return;
         };
-        self.models_fingerprint.insert(provider, fp.clone());
-        self.models_loading.insert(provider);
-        self.models_error.remove(&provider);
+        self.models_fingerprint.insert(key.clone(), fp.clone());
+        self.models_loading.insert(key.clone());
+        self.models_error.remove(key);
 
         let cfg = self.byok.clone();
+        let key_owned = key.clone();
+        let thread_label = cfg.provider_label(key);
         let ctx_opt = self.egui_ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = std::thread::Builder::new()
-                .name(format!("rustudio-models-{}", provider.label()))
+                .name(format!("rustudio-models-{thread_label}"))
                 .stack_size(ASSISTANT_WORKER_STACK_BYTES)
                 .spawn(move || {
-                    let res = byok::fetch_models_native(&cfg, provider);
-                    let _ = tx.send((provider, fp, res));
+                    let res = byok::fetch_models_native(&cfg, &key_owned);
+                    let _ = tx.send((key_owned, fp, res));
                     if let Some(c) = &ctx_opt {
                         c.request_repaint();
                     }
@@ -796,9 +812,10 @@ impl Assistant {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = thread_label;
             wasm_bindgen_futures::spawn_local(async move {
-                let res = byok::fetch_models_web(&cfg, provider).await;
-                let _ = tx.send((provider, fp, res));
+                let res = byok::fetch_models_web(&cfg, &key_owned).await;
+                let _ = tx.send((key_owned, fp, res));
                 if let Some(c) = &ctx_opt {
                     c.request_repaint();
                 }
@@ -809,26 +826,26 @@ impl Assistant {
     fn poll_model_fetches(&mut self, panel_open: bool) {
         if let Some(rx) = &self.models_rx {
             let msgs: Vec<ModelsFetchMsg> = rx.try_iter().collect();
-            for (prov, fp, res) in msgs {
+            for (key, fp, res) in msgs {
                 // Ignore stale responses if the key changed while in flight.
-                if self.byok.credential_fingerprint(prov) != fp {
+                if self.byok.credential_fingerprint_for_key(&key) != fp {
                     continue;
                 }
-                self.models_loading.remove(&prov);
+                self.models_loading.remove(&key);
                 match res {
                     Ok(list) => {
-                        self.models_error.remove(&prov);
-                        if self.byok.model_for(prov).is_empty() {
+                        self.models_error.remove(&key);
+                        if self.byok.model_for_key(&key).is_empty() {
                             if let Some(first) = list.first() {
-                                self.byok.set_model_for(prov, first.id.clone());
+                                self.byok.set_model_for_key(&key, first.id.clone());
                                 self.byok.save();
                             }
                         }
-                        self.models.insert(prov, list);
+                        self.models.insert(key, list);
                     }
                     Err(e) => {
-                        self.models.remove(&prov);
-                        self.models_error.insert(prov, e);
+                        self.models.remove(&key);
+                        self.models_error.insert(key, e);
                     }
                 }
             }
@@ -858,6 +875,7 @@ impl Assistant {
             self.active_thread_id = self.threads[0].id.clone();
             self.mode = self.threads[0].mode;
         }
+        self.editing_message = None;
         self.last_error = None;
         self.save_store();
     }
@@ -1025,10 +1043,11 @@ impl Editor {
     /// Computes live context window occupancy for the active thread and model.
     pub fn assistant_context_snapshot(&self) -> ContextSnapshot {
         let prov = self.assistant.byok.provider;
+        let active_key = self.assistant.byok.active_provider_key();
         let active_model = self.assistant.byok.active_model();
         let model_label = if prov.is_byok() {
             if active_model.is_empty() {
-                prov.label().to_string()
+                self.assistant.byok.active_provider_label()
             } else {
                 active_model.to_string()
             }
@@ -1036,10 +1055,10 @@ impl Editor {
             "Roblox Assistant".to_string()
         };
 
-        let discovered_window = if prov.is_byok() && !active_model.is_empty() {
-            self.assistant
-                .models
-                .get(&prov)
+        let discovered_window = if !active_model.is_empty() {
+            active_key
+                .as_ref()
+                .and_then(|k| self.assistant.models.get(k))
                 .and_then(|list| list.iter().find(|m| m.id == active_model))
                 .and_then(|m| m.context_window)
         } else {
@@ -1333,6 +1352,41 @@ impl Editor {
         }
     }
 
+    fn assistant_check_ready_to_send(&mut self) -> bool {
+        if self.assistant.byok.provider.is_byok() {
+            let Some(key) = self.assistant.byok.active_provider_key() else {
+                self.assistant.settings_open = true;
+                self.assistant.last_error =
+                    Some("Configure an API provider in API keys to send messages.".into());
+                return false;
+            };
+            if !self.assistant.byok.has_credentials_for_key(&key) {
+                self.assistant.settings_open = true;
+                self.assistant.last_error = Some(format!(
+                    "Add your {} credentials in API keys to send messages.",
+                    self.assistant.byok.provider_label(&key)
+                ));
+                return false;
+            }
+            if self.assistant.byok.active_model().is_empty() {
+                self.assistant.refresh_all_configured_models(false);
+                self.assistant.last_error = Some(
+                    "Pick a model from the model selector (or set a model ID in API keys).".into(),
+                );
+                return false;
+            }
+            true
+        } else if self.game.account.active_id().is_none() {
+            self.assistant.last_error = Some(
+                "Sign in to your Roblox account (or configure your own API key in the model menu) to use AI Assistant."
+                    .into(),
+            );
+            false
+        } else {
+            true
+        }
+    }
+
     /// Sends a new user prompt in the active thread.
     pub fn assistant_send_user_message(&mut self, raw_text: String) {
         let mut text = raw_text.trim().to_string();
@@ -1343,31 +1397,11 @@ impl Editor {
         if text.is_empty() && has_attachments {
             text = "Please inspect the attached file(s).".into();
         }
-        if self.assistant.byok.provider.is_byok() {
-            let prov = self.assistant.byok.provider;
-            if !self.assistant.byok.has_credentials_for(prov) {
-                self.assistant.settings_open = true;
-                self.assistant.last_error = Some(format!(
-                    "Add your {} API key in API keys to send messages.",
-                    prov.display_name()
-                ));
-                return;
-            }
-            if self.assistant.byok.active_model().is_empty() {
-                self.assistant.refresh_all_configured_models(false);
-                self.assistant.last_error = Some(
-                    "Pick a model from the model selector (models may still be loading).".into(),
-                );
-                return;
-            }
-        } else if self.game.account.active_id().is_none() {
-            self.assistant.last_error = Some(
-                "Sign in to your Roblox account (or configure your own API key in the model menu) to use AI Assistant."
-                    .into(),
-            );
+        if !self.assistant_check_ready_to_send() {
             return;
         }
         self.assistant.cancel_active();
+        self.assistant.editing_message = None;
         self.assistant.last_error = None;
 
         let attachments = std::mem::take(&mut self.assistant.pending_attachments);
@@ -1413,6 +1447,72 @@ impl Editor {
         self.assistant.scroll_to_bottom = true;
         self.assistant.save_store();
         self.assistant_dispatch_turn(is_first);
+    }
+
+    /// Retries from a specific user prompt in the active thread, discarding all
+    /// subsequent replies and regenerating from that prompt.
+    pub fn assistant_retry_user_message(&mut self, msg_idx: usize) {
+        if !self.assistant_check_ready_to_send() {
+            return;
+        }
+        self.assistant.cancel_active();
+        self.assistant.editing_message = None;
+        self.assistant.last_error = None;
+        self.assistant.pending_retry = None;
+
+        let now = now_ms();
+        let mode = self.assistant.mode;
+        let Some(first_message) = self
+            .assistant
+            .active_thread_mut()
+            .and_then(|t| truncate_thread_for_user_prompt(t, msg_idx, None, mode, now))
+        else {
+            return;
+        };
+
+        self.assistant.scroll_to_bottom = true;
+        self.assistant.save_store();
+        self.assistant_dispatch_turn_with_retry(first_message, 0);
+    }
+
+    /// Updates a specific user prompt in the active thread, discards all subsequent
+    /// replies, and immediately sends the edited prompt.
+    pub fn assistant_edit_and_resend_user_message(&mut self, msg_idx: usize, raw_text: String) {
+        let trimmed = raw_text.trim().to_string();
+        let has_attachments = self
+            .assistant
+            .active_thread()
+            .and_then(|t| t.messages.get(msg_idx))
+            .is_some_and(|m| !m.attachments.is_empty() || !m.attachment_labels.is_empty());
+        if trimmed.is_empty() && !has_attachments {
+            return;
+        }
+        if !self.assistant_check_ready_to_send() {
+            return;
+        }
+        self.assistant.cancel_active();
+        self.assistant.editing_message = None;
+        self.assistant.last_error = None;
+        self.assistant.pending_retry = None;
+
+        let text = if trimmed.is_empty() {
+            "Please inspect the attached file(s).".to_string()
+        } else {
+            trimmed
+        };
+        let now = now_ms();
+        let mode = self.assistant.mode;
+        let Some(first_message) = self
+            .assistant
+            .active_thread_mut()
+            .and_then(|t| truncate_thread_for_user_prompt(t, msg_idx, Some(text), mode, now))
+        else {
+            return;
+        };
+
+        self.assistant.scroll_to_bottom = true;
+        self.assistant.save_store();
+        self.assistant_dispatch_turn_with_retry(first_message, 0);
     }
 
     /// Retries the latest failed or incomplete assistant turn in the active thread.
@@ -1468,19 +1568,23 @@ impl Editor {
         let has_roblox_session = self.game.account.active_id().is_some();
 
         if is_byok {
-            let prov = self.assistant.byok.provider;
-            if !self.assistant.byok.has_credentials_for(prov) {
+            let Some(key) = self.assistant.byok.active_provider_key() else {
+                self.assistant.settings_open = true;
+                self.assistant.last_error = Some("Configure an API provider first.".into());
+                return;
+            };
+            if !self.assistant.byok.has_credentials_for_key(&key) {
                 self.assistant.settings_open = true;
                 self.assistant.last_error = Some(format!(
-                    "Configure your {} API key first.",
-                    prov.display_name()
+                    "Configure your {} credentials first.",
+                    self.assistant.byok.provider_label(&key)
                 ));
                 return;
             }
             if self.assistant.byok.active_model().is_empty() {
                 self.assistant.refresh_all_configured_models(false);
                 self.assistant.last_error = Some(
-                    "Pick a model from the model selector (models may still be loading).".into(),
+                    "Pick a model from the model selector (or set a model ID in API keys).".into(),
                 );
                 return;
             }
@@ -4591,4 +4695,98 @@ mod tests {
             .unwrap()
             .contains("truncated 500 chars"));
     }
+
+    #[test]
+    fn truncate_thread_for_user_prompt_retries_and_edits_cleanly() {
+        let mut t = Thread::new(AssistantMode::Agent);
+        t.title = "First question".into();
+        t.agentic_mode = true;
+        t.usage.last_input_tokens = Some(1200);
+        t.usage.last_output_tokens = Some(300);
+        t.usage.last_usage_msg_count = 4;
+        for (id, role, text) in [
+            ("u1", "user", "First question"),
+            ("a1", "assistant", "First answer"),
+            ("u2", "user", "Second question"),
+            ("a2", "assistant", "Second answer"),
+        ] {
+            t.messages.push(ChatMessage {
+                id: id.into(),
+                role: role.into(),
+                text: text.into(),
+                thinking: String::new(),
+                thinking_signature: None,
+                thinking_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+                model_name: None,
+                context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
+                thinking_expanded: false,
+            });
+        }
+
+        // Retrying the second user message drops a2 and keeps u1, a1, u2.
+        let is_first =
+            truncate_thread_for_user_prompt(&mut t, 2, None, AssistantMode::Agent, 100).unwrap();
+        assert!(!is_first);
+        assert_eq!(t.messages.len(), 3);
+        assert_eq!(t.messages[2].text, "Second question");
+        assert_eq!(t.usage.last_input_tokens, None);
+
+        // Editing the first user message updates text + title and resets agentic_mode.
+        let is_first = truncate_thread_for_user_prompt(
+            &mut t,
+            0,
+            Some("Edited first prompt".into()),
+            AssistantMode::Plan,
+            200,
+        )
+        .unwrap();
+        assert!(is_first);
+        assert_eq!(t.messages.len(), 1);
+        assert_eq!(t.messages[0].text, "Edited first prompt");
+        assert_eq!(t.title, "Edited first prompt");
+        assert!(!t.agentic_mode);
+        assert_eq!(t.mode, AssistantMode::Plan);
+
+        // Passing an assistant index or out-of-bounds index returns None.
+        assert!(truncate_thread_for_user_prompt(&mut t, 5, None, AssistantMode::Agent, 300).is_none());
+    }
+}
+
+/// Truncates `thread` to end right at user message `msg_idx` (optionally replacing its text),
+/// returning `Some(first_message)` if `msg_idx` is a valid user message.
+fn truncate_thread_for_user_prompt(
+    thread: &mut Thread,
+    msg_idx: usize,
+    new_text: Option<String>,
+    mode: AssistantMode,
+    now_ms: u64,
+) -> Option<bool> {
+    let msg = thread.messages.get_mut(msg_idx)?;
+    if msg.role != "user" {
+        return None;
+    }
+    if let Some(text) = new_text {
+        msg.text = text;
+        if msg_idx == 0 {
+            thread.title = make_thread_title(&msg.text);
+        }
+    }
+    thread.messages.truncate(msg_idx + 1);
+    thread.mode = mode;
+    thread.updated_ms = now_ms;
+    if msg_idx == 0 {
+        thread.agentic_mode = false;
+        thread.plan = None;
+    }
+    if thread.usage.last_usage_msg_count > msg_idx {
+        thread.usage.last_input_tokens = None;
+        thread.usage.last_output_tokens = None;
+        thread.usage.last_cache_read_tokens = None;
+        thread.usage.last_usage_msg_count = 0;
+    }
+    let first_message = !thread.messages.iter().any(|m| m.role == "assistant");
+    Some(first_message)
 }
