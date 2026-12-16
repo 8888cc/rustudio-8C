@@ -504,7 +504,9 @@ impl StudioSolver {
                     if no_collide.contains(&(ci.min(hi), ci.max(hi))) {
                         return false;
                     }
-                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact()) {
+                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact())
+                        || self.contacts.has_active_pair(ch, h)
+                    {
                         return false;
                     }
                     let ctx = rp::PairFilterContext {
@@ -539,9 +541,15 @@ impl StudioSolver {
                 continue;
             }
             let safe_toi = (toi - 1e-3).max(0.0);
-            let shift = delta * (safe_toi - 1.0);
-            self.bodies.pos[s] += shift;
-            self.bodies.com[s] += shift;
+            // Project out only the normal penetration past the impact plane so grazing
+            // slides preserve tangential motion, while head-on wall impacts clamp fully.
+            let remaining = delta * (1.0 - safe_toi);
+            let pen_n = remaining.dot(n);
+            if pen_n < 0.0 {
+                let shift = -n * pen_n;
+                self.bodies.pos[s] += shift;
+                self.bodies.com[s] += shift;
+            }
 
             if let (Some(c1), Some(c2)) = (world.colliders.get(hit_self), world.colliders.get(hit_other)) {
                 let (mu, e) = contact::mix(c1, c2);
@@ -555,7 +563,8 @@ impl StudioSolver {
                     let inv_m2 = other_dyn.map_or(0.0, |sl| self.bodies.inv_mass[sl as usize]);
                     let inv_sum = inv_m1 + inv_m2;
                     if inv_sum > 0.0 {
-                        let jn = -(1.0 + e) * vn / inv_sum;
+                        let e_eff = if -vn >= crate::physics::hum_body::RESTITUTION_MIN_SPEED { e } else { 0.0 };
+                        let jn = -(1.0 + e_eff) * vn / inv_sum;
                         let mut impulse = n * jn;
                         let vt = v_rel - n * vn;
                         let vt_len = vt.length();

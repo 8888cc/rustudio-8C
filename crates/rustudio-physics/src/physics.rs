@@ -8462,10 +8462,40 @@ impl Physics {
         let by_collider = &self.by_collider;
         let link = &self.link;
         let keep = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !link.hides_from(h, by_collider, own);
-        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep));
-        let hit = |local: Vec3| {
+        let base_qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep));
+        let hit = |local: Vec3| -> bool {
             let ray = rp::Ray::new(rv(root + rot * local), rp::Vector::new(0.0, 1.0, 0.0));
-            qp.cast_ray(&ray, len, true).is_some()
+            let Some((h0, toi0)) = base_qp.cast_ray(&ray, len, true) else {
+                return false;
+            };
+            if toi0 > 1e-5 {
+                return true;
+            }
+            // Ignore colliders the ray origin starts inside (matching Roblox raycasts
+            // and `find_floor_len_with`), then check for an actual overhead obstacle.
+            let mut inside = [h0; 4];
+            let mut inside_len = 1usize;
+            for _ in 1..4 {
+                let slice = &inside[..inside_len];
+                let keep_next = |h: rp::ColliderHandle, _: &rp::Collider| {
+                    by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                        && !slice.contains(&h)
+                        && !link.hides_from(h, by_collider, own)
+                };
+                let qp = self.world.query_pipeline_with_filter(
+                    rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep_next),
+                );
+                let Some((h, toi)) = qp.cast_ray(&ray, len, true) else {
+                    return false;
+                };
+                if toi <= 1e-5 {
+                    inside[inside_len] = h;
+                    inside_len += 1;
+                    continue;
+                }
+                return true;
+            }
+            false
         };
         let s = size * 0.4;
         hit(Vec3::new(0.0, -s.y, 0.0))
@@ -12797,6 +12827,69 @@ mod tests {
         let pos = xform_of(&doc, bullet).unwrap().pos;
         assert!(pos.x < 10.0, "fast bullet tunneled past thin wall at x=10: pos={pos:?}");
         assert!(saw_touch, "expected Touched event on CCD wall impact");
+    }
+
+    #[test]
+    fn ccd_grazing_slide_preserves_tangential_motion_at_high_speed() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        // Long floor at y = 0 (top surface at y = 0.5).
+        let _floor = doc.dom.insert(
+            ws,
+            part("Floor", Vec3::new(50.0, 0.0, 0.0), true)
+                .with_property("Size", Vector3::new(200.0, 1.0, 20.0)),
+        );
+        // Fast body (300 studs/s horizontally) grazing downward at -0.5 studs/s
+        // just above the floor surface (below RESTITUTION_MIN_SPEED).
+        let slider = doc.dom.insert(
+            ws,
+            part("Slider", Vec3::new(0.0, 1.0005, 0.0), false)
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0)),
+        );
+        doc.mark_all();
+        let mut phys = Physics::new(&mut doc);
+        phys.set_velocity(slider, Vec3::new(300.0, -0.5, 0.0));
+        phys.sync(&mut doc);
+        phys.step(&mut doc, 1.0 / 60.0);
+        let pos = xform_of(&doc, slider).unwrap().pos;
+        // Over 1/60s at 300 studs/s, tangential travel should be ~5 studs (not snagged near x=0).
+        assert!(pos.x > 4.0, "high-speed grazing slide should preserve tangential motion: pos={pos:?}");
+        // Gentle downward approach (< 1 stud/s) must not bounce upward elastically.
+        let v = phys.velocities().get(&slider).copied().unwrap_or(Vec3::ZERO);
+        assert!(v.y < 0.25, "sub-threshold grazing contact should not bounce upward: v={v:?}");
+    }
+
+    #[test]
+    fn jump_ceiling_ignores_origin_inside_overlapping_part() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Part overlapping the root ray origin at (0, 5, 0).
+        let _overlap = doc.dom.insert(
+            ws,
+            part("Overlap", Vec3::new(0.0, 4.5, 0.0), true)
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0)),
+        );
+        doc.mark_all();
+        let phys = Physics::new(&mut doc);
+        let own = std::collections::HashSet::new();
+        assert!(
+            !phys.jump_ceiling(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::new(2.0, 2.0, 1.0), Some(1.2), &own),
+            "ray origin starting inside a part must not report a false ceiling hit"
+        );
+        // Add an actual overhead ceiling 2.5 studs above the root center.
+        let _ceil = doc.dom.insert(
+            ws,
+            part("Ceiling", Vec3::new(0.0, 7.5, 0.0), true)
+                .with_property("Size", Vector3::new(8.0, 1.0, 8.0)),
+        );
+        doc.mark_all();
+        let mut phys = phys;
+        phys.sync(&mut doc);
+        assert!(
+            phys.jump_ceiling(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::new(2.0, 2.0, 1.0), Some(1.2), &own),
+            "actual overhead ceiling must still block jump takeoff"
+        );
     }
 
     #[test]
