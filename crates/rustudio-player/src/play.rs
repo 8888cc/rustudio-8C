@@ -11781,6 +11781,7 @@ mod client_start_order_tests {
     #[test]
     fn mouse_and_keys_on_a_console() {
         use rustudio_core::devices::Preferred;
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = Game::new(None);
         game.device = Some(device_view("xbox"));
         let f = game.device_input().flags;
@@ -12014,6 +12015,7 @@ mod client_start_order_tests {
 
     #[test]
     fn multi_touch_tap_activates_equipped_tool() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if rustudio_core::default_scripts::studio_dir().is_none() {
             return;
         }
