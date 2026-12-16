@@ -119,10 +119,16 @@ impl Editor {
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "shot_path" => self.mcp_shot_path(a),
-            "frame_shot" => self.mcp_frame_shot(a).map(|_| {
-                Step::Wait(
+            "frame_shot" => (|| -> R<Step> {
+                let save = if a.get("path").is_some_and(|v| !v.is_null()) {
+                    Some(path_arg(a, "path")?)
+                } else {
+                    None
+                };
+                self.mcp_frame_shot(a)?;
+                Ok(Step::Wait(
                     Op::Shot {
-                        save: s(a, "path").map(PathBuf::from),
+                        save,
                         requested: false,
                         settled: false,
                         asked: Instant::now(),
@@ -131,8 +137,8 @@ impl Editor {
                         readback: None,
                     },
                     Duration::from_secs(40),
-                )
-            }),
+                ))
+            })(),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             "open_roblox_place" => self.mcp_open_roblox(a),
@@ -1326,6 +1332,15 @@ impl Editor {
             return Err("give 1 to 3000 poses".into());
         }
         let dir = path_arg(a, "dir")?;
+        let overwrite = flag(a, "overwrite", false);
+        if !overwrite && dir.exists() {
+            if let Some(existing) = (0..poses.len()).map(|i| dir.join(format!("{i:04}.png"))).find(|p| p.exists()) {
+                return Err(format!(
+                    "{} already exists; pass overwrite: true or use a fresh folder",
+                    existing.display()
+                ));
+            }
+        }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let (eye, at) = poses[0];
         self.aim_camera(eye, at);
@@ -1874,8 +1889,8 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             Op::ShotPath { poses, dir, next, after } => self.mcp_poll_shot_path(ctx, poses, dir, next, after),
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, readback, .. } => {
-                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
+            Op::Shot { save, requested, settled, asked, after, readback } => {
+                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback)
             }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
@@ -2280,9 +2295,14 @@ impl Editor {
         requested: &mut bool,
         settled: &mut bool,
         asked: Instant,
+        after: u64,
         readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     ) -> Option<ToolResult> {
         if !*requested {
+            if self.game.frame_no < after + 2 {
+                ctx.request_repaint();
+                return None;
+            }
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
@@ -2750,5 +2770,62 @@ mod tests {
         assert!(min_out.len() < 1500, "minified output must stay bounded, got {} bytes", min_out.len());
         assert!(min_out.contains("[line truncated]"));
         assert!(min_out.contains("Truncated line 1 of 1"));
+    }
+
+    #[test]
+    fn frame_shot_rejects_relative_path_and_frames_point() {
+        use crate::mcp::{Op, Step};
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let before = app.ed.game.cam.pos;
+        match app.ed.mcp_call(&ctx, "frame_shot", &json!({ "point": [10, 5, -20], "path": "relative.png" })) {
+            Step::Done(r) => {
+                assert!(r.is_error, "relative path must fail");
+                assert!(r.content[0]["text"].as_str().unwrap_or("").contains("absolute path"));
+            }
+            Step::Wait(..) => panic!("relative path should not queue a shot"),
+        }
+        assert_eq!(app.ed.game.cam.pos, before, "camera must not move on invalid path");
+
+        match app.ed.mcp_call(&ctx, "frame_shot", &json!({ "point": [10, 5, -20], "radius": 6 })) {
+            Step::Wait(Op::Shot { .. }, _) => {}
+            Step::Done(r) => panic!("expected Wait(Op::Shot), got Done: {r:?}"),
+            Step::Wait(..) => panic!("expected Wait(Op::Shot)"),
+        }
+        assert_eq!(app.ed.game.cam.focus, glam::Vec3::new(10.0, 5.0, -20.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shot_path_refuses_overwrite_by_default() {
+        use crate::mcp::{Op, Step};
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!("rustudio-shot-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0000.png"), b"existing").unwrap();
+
+        let poses = json!([{ "position": [0, 10, 20], "look_at": [0, 0, 0] }]);
+        let err = app.ed.mcp_shot_path(&json!({ "poses": poses, "dir": dir.to_string_lossy() })).err().expect("should refuse overwrite");
+        assert!(err.contains("already exists"), "{err}");
+
+        let ok = app.ed.mcp_shot_path(&json!({ "poses": poses, "dir": dir.to_string_lossy(), "overwrite": true }));
+        assert!(matches!(ok, Ok(Step::Wait(Op::ShotPath { .. }, _))), "expected ShotPath with overwrite=true");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
