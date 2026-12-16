@@ -1276,67 +1276,103 @@ impl Walk<'_, '_> {
             group_color[2] * me.tint[2],
         ];
 
-        // True GPU offscreen compositing for ScreenGui CanvasGroups whenever a
-        // wgpu RenderState is available: handles ViewportFrame, VideoFrame,
-        // nested CanvasGroups, UICorner SDF masking, and up to 4096 px targets
-        // with atomic group-alpha blending and zero CPU rasterization.
-        if self.screen.is_some() {
-            if let Some(rs) = self.input.render_state {
-                if let Some(old) = self.gui.canvas_groups.remove(&r) {
-                    self.gui.canvas_group_cpu.remove(&old.id());
-                }
-                let max_dim = rs.device.limits().max_texture_dimension_2d.min(4096) as f32;
-                let gw = (rect.width() * ppp).ceil().clamp(1.0, max_dim) as u32;
-                let gh = (rect.height() * ppp).ceil().clamp(1.0, max_dim) as u32;
-                let clamped = clamp_corner_radii(rect, corner);
-                let dynamic = meshes.iter().any(|m| match m.texture_id {
-                    egui::TextureId::User(_) => self
-                        .gui
-                        .gpu_canvas_by_tex
-                        .get(&m.texture_id)
-                        .and_then(|c| self.gui.gpu_canvas_groups.get(c))
-                        .map_or(true, |t| t.job.dynamic),
-                    _ => false,
-                });
-                let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
-                let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
-                    Some(t) if t.size == [gw, gh] => {
-                        t.update_job(rect, clamped, arc_meshes, dynamic);
-                        t.tex_id
-                    }
-                    _ => {
-                        if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
-                            self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
-                        }
-                        let target = super::canvas_gpu::GpuCanvasTarget::new(
-                            rs,
-                            [gw, gh],
-                            rect,
-                            clamped,
-                            arc_meshes,
-                            dynamic,
-                        );
-                        let id = target.tex_id;
-                        self.gui.gpu_canvas_groups.insert(r, target);
-                        self.gui.gpu_canvas_by_tex.insert(id, r);
-                        id
-                    }
-                };
-                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                let mesh = match gradient {
-                    Some(g) => {
-                        let gr = Grad::new(d, g, rect);
-                        let col_fn = |p: Pos2| {
-                            let (gc, gt) = gr.at(p);
-                            rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
-                        };
-                        gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
-                    }
-                    None => quad_mesh(rect, uv, tex_id, &|_| rgba(tint, a), 1),
-                };
-                self.push_item(Shape::Mesh(mesh.into()), me);
-                return;
+        // Fast path: an opaque, untinted, non-gradient CanvasGroup (with no
+        // outer ancestor alpha/tint) only uses CanvasGroup for rounded corner
+        // clipping. Since SrcOver with outer alpha=1 and tint=1 is associative,
+        // clipping child meshes directly to the rounded rect is visually
+        // identical to offscreen compositing while avoiding both VRAM targets
+        // and multi-ms CPU software rasterization (e.g. animated SurfaceGuis).
+        let direct_opaque_clip = group_t <= 1e-3
+            && (group_color[0] - 1.0).abs() <= 1e-3
+            && (group_color[1] - 1.0).abs() <= 1e-3
+            && (group_color[2] - 1.0).abs() <= 1e-3
+            && gradient.is_none()
+            && me.alpha >= 1.0 - 1e-3
+            && (me.tint[0] - 1.0).abs() <= 1e-3
+            && (me.tint[1] - 1.0).abs() <= 1e-3
+            && (me.tint[2] - 1.0).abs() <= 1e-3;
+        if direct_opaque_clip {
+            if let Some(old) = self.gui.canvas_groups.remove(&r) {
+                self.gui.canvas_group_cpu.remove(&old.id());
             }
+            if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
+                self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
+            }
+            let has_corner = corner.iter().any(|&rad| rad >= 0.5);
+            for mut m in meshes {
+                if has_corner {
+                    m = clip_mesh_rounded(m, rect, corner);
+                    if m.indices.is_empty() {
+                        continue;
+                    }
+                }
+                self.push_item(Shape::Mesh(m.into()), me);
+            }
+            return;
+        }
+
+        // True GPU offscreen compositing for both ScreenGui and World GUI
+        // CanvasGroups whenever a wgpu RenderState is available: handles
+        // ViewportFrame, VideoFrame, nested CanvasGroups, UICorner SDF masking,
+        // and up to 4096 px targets with atomic group-alpha blending and zero
+        // CPU rasterization.
+        if let Some(rs) = self.input.render_state {
+            if let Some(old) = self.gui.canvas_groups.remove(&r) {
+                self.gui.canvas_group_cpu.remove(&old.id());
+            }
+            let is_world = self.screen.is_none();
+            let max_dim = rs.device.limits().max_texture_dimension_2d.min(4096) as f32;
+            let gw = (rect.width() * ppp).ceil().clamp(1.0, max_dim) as u32;
+            let gh = (rect.height() * ppp).ceil().clamp(1.0, max_dim) as u32;
+            let clamped = clamp_corner_radii(rect, corner);
+            let dynamic = meshes.iter().any(|m| match m.texture_id {
+                egui::TextureId::User(_) => self
+                    .gui
+                    .gpu_canvas_by_tex
+                    .get(&m.texture_id)
+                    .and_then(|c| self.gui.gpu_canvas_groups.get(c))
+                    .map_or(true, |t| t.job.dynamic),
+                _ => false,
+            });
+            let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
+            let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
+                Some(t) if t.size == [gw, gh] && t.world == is_world => {
+                    t.update_job(rect, clamped, arc_meshes, dynamic);
+                    t.tex_id
+                }
+                _ => {
+                    if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
+                        self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
+                    }
+                    let target = super::canvas_gpu::GpuCanvasTarget::new(
+                        rs,
+                        [gw, gh],
+                        rect,
+                        clamped,
+                        arc_meshes,
+                        dynamic,
+                        is_world,
+                    );
+                    let id = target.tex_id;
+                    self.gui.gpu_canvas_groups.insert(r, target);
+                    self.gui.gpu_canvas_by_tex.insert(id, r);
+                    id
+                }
+            };
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            let mesh = match gradient {
+                Some(g) => {
+                    let gr = Grad::new(d, g, rect);
+                    let col_fn = |p: Pos2| {
+                        let (gc, gt) = gr.at(p);
+                        rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
+                    };
+                    gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
+                }
+                None => quad_mesh(rect, uv, tex_id, &|_| rgba(tint, a), 1),
+            };
+            self.push_item(Shape::Mesh(mesh.into()), me);
+            return;
         }
 
         // GPU-only textures (e.g. live `ViewportFrame` targets registered via

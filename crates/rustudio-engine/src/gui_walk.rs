@@ -7921,6 +7921,101 @@ mod layout_tests {
     }
 
     #[test]
+    fn opaque_untinted_canvas_group_uses_direct_rounded_clip_fast_path() {
+        use rbx_dom_weak::types::Color3;
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 120)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.0f32)
+                .with_property("GroupColor3", Color3::new(1.0, 1.0, 1.0)),
+        );
+        doc.dom.insert(cg, InstanceBuilder::new("UICorner").with_property("CornerRadius", UDim::new(0.0, 24)));
+        let child = doc.dom.insert(
+            cg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, -20), UDim::new(0.0, -20)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 160)))
+                .with_property("BackgroundColor3", Color3::new(0.2, 0.6, 0.9)),
+        );
+        doc.dom.insert(
+            child,
+            InstanceBuilder::new("UIShadow")
+                .with_property("BlurRadius", UDim::new(0.0, 8))
+                .with_property("Transparency", 0.5f32),
+        );
+
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: false,
+            fixed_step: true,
+            roots: Default::default(),
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx: ui.ctx(),
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: None,
+                fullscreen_ext: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            // Opaque, untinted, non-gradient CanvasGroup must skip CPU offscreen rasterization.
+            assert!(!walk.gui.canvas_groups.contains_key(&cg));
+            assert!(!walk.items.is_empty());
+            // Every emitted vertex must stay clipped within the rounded-corner bounds of `cg` (200x120).
+            for it in &walk.items {
+                if let Shape::Mesh(m) = &it.shape {
+                    for v in &m.vertices {
+                        assert!(
+                            v.pos.x >= -0.5 && v.pos.x <= 200.5 && v.pos.y >= -0.5 && v.pos.y <= 120.5,
+                            "vertex escaped CanvasGroup bounds: {:?}",
+                            v.pos,
+                        );
+                        // Corner pixel (0, 0) must be clipped off by the 24px UICorner.
+                        assert!(
+                            v.pos.x + v.pos.y > 5.0,
+                            "top-left corner was not clipped by UICorner: {:?}",
+                            v.pos,
+                        );
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+
+        // Setting GroupTransparency > 0 must fall back to offscreen compositing.
+        doc.set_prop(cg, "GroupTransparency", Variant::Float32(0.4));
+        gui.sync_roots(&mut doc);
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&cg));
+    }
+
+    #[test]
     fn canvas_group_with_viewport_frame_preserves_live_texture_silhouette_and_gradient() {
         use rbx_dom_weak::types::{Color3, NumberSequence, NumberSequenceKeypoint};
         let (mut doc, pg) = player_gui_doc();

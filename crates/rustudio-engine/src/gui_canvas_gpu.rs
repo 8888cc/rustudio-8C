@@ -106,12 +106,16 @@ pub(crate) struct GpuCanvasTarget {
     _texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     pub(crate) size: [u32; 2],
+    pub(crate) world: bool,
     pub(crate) job: Arc<GpuCanvasJob>,
     renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
 }
 
 impl Drop for GpuCanvasTarget {
     fn drop(&mut self) {
+        if self.world {
+            rustudio_render::world_gui::unregister_native(self.tex_id);
+        }
         self.renderer.write().free_texture(&self.tex_id);
     }
 }
@@ -124,6 +128,7 @@ impl GpuCanvasTarget {
         radii: [f32; 4],
         meshes: Vec<Arc<Mesh>>,
         dynamic: bool,
+        world: bool,
     ) -> Self {
         let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("canvas_group_offscreen"),
@@ -145,6 +150,9 @@ impl GpuCanvasTarget {
             &view,
             wgpu::FilterMode::Linear,
         );
+        if world {
+            rustudio_render::world_gui::register_native(tex_id, texture.clone());
+        }
         let job = Arc::new(GpuCanvasJob {
             tex_id,
             view: view.clone(),
@@ -160,6 +168,7 @@ impl GpuCanvasTarget {
             _texture: texture,
             view,
             size,
+            world,
             job,
             renderer: rs.renderer.clone(),
         }
@@ -405,19 +414,21 @@ fn push_f32(dst: &mut Vec<u8>, v: f32) {
     dst.extend_from_slice(&v.to_le_bytes());
 }
 
-impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
-    fn prepare_with_textures(
-        &self,
+impl GpuCanvasBatch {
+    /// Encodes all dirty/dynamic `passes` into `encoder`, returning the
+    /// rendered `TextureId`s and whether any draw referenced a texture not yet
+    /// uploaded to `egui_wgpu::Renderer` (in which case that pass stays dirty).
+    fn encode_passes(
+        passes: &[Arc<GpuCanvasJob>],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        egui_encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
         textures: &egui_wgpu::TextureLookup<'_>,
-    ) -> Vec<wgpu::CommandBuffer> {
+    ) -> (Vec<egui::TextureId>, bool) {
         let mut rendered_ids: HashSet<egui::TextureId> = HashSet::new();
         let mut to_run: Vec<&Arc<GpuCanvasJob>> = Vec::new();
-        for pass in &self.passes {
+        for pass in passes {
             let child_updated = pass
                 .meshes
                 .iter()
@@ -428,7 +439,7 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
             }
         }
         if to_run.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         if !callback_resources.contains::<GpuCanvasPipeline>() {
@@ -559,44 +570,102 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
             queue.write_buffer(&pipeline.index_buf, 0, &index_bytes);
         }
 
+        let mut rendered = Vec::with_capacity(plans.len());
+        let mut any_missing = false;
         for plan in &plans {
-            let mut rpass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("canvas_group_offscreen"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &plan.job.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if !plan.draws.is_empty() {
-                rpass.set_pipeline(&pipeline.mesh_pipeline);
-                rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
-                rpass.set_vertex_buffer(0, pipeline.vertex_buf.slice(..));
-                rpass.set_index_buffer(pipeline.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                for &(tex_id, start, end) in &plan.draws {
-                    let Some(bg) = textures.bind_group(&tex_id) else {
-                        continue;
-                    };
-                    rpass.set_bind_group(1, bg, &[]);
-                    rpass.draw_indexed(start..end, 0, 0..1);
+            let mut missing = false;
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("canvas_group_offscreen"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &plan.job.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if !plan.draws.is_empty() {
+                    rpass.set_pipeline(&pipeline.mesh_pipeline);
+                    rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
+                    rpass.set_vertex_buffer(0, pipeline.vertex_buf.slice(..));
+                    rpass.set_index_buffer(pipeline.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    for &(tex_id, start, end) in &plan.draws {
+                        let Some(bg) = textures.bind_group(&tex_id) else {
+                            missing = true;
+                            continue;
+                        };
+                        rpass.set_bind_group(1, bg, &[]);
+                        rpass.draw_indexed(start..end, 0, 0..1);
+                    }
+                }
+                if plan.job.radii.iter().any(|&r| r >= 0.5) {
+                    rpass.set_pipeline(&pipeline.mask_pipeline);
+                    rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
+                    rpass.draw(0..3, 0..1);
                 }
             }
-            if plan.job.radii.iter().any(|&r| r >= 0.5) {
-                rpass.set_pipeline(&pipeline.mask_pipeline);
-                rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
-                rpass.draw(0..3, 0..1);
+            if missing {
+                any_missing = true;
+            } else {
+                plan.job.dirty.store(false, Ordering::Release);
             }
-            plan.job.dirty.store(false, Ordering::Release);
+            rendered.push(plan.job.tex_id);
         }
+        (rendered, any_missing)
+    }
+}
 
+/// Immediately composites dirty/dynamic World GUI (`SurfaceGui`/`BillboardGui`)
+/// `CanvasGroup` offscreen targets on the GPU before `draw_world_gui` samples
+/// them. Returns `true` if any child texture wasn't uploaded to egui yet and
+/// needs a follow-up repaint.
+pub(crate) fn render_world_passes(
+    rs: &egui_wgpu::RenderState,
+    passes: &[Arc<GpuCanvasJob>],
+) -> bool {
+    if passes.is_empty() {
+        return false;
+    }
+    let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("world_canvas_group_offscreen"),
+    });
+    let (rendered, missing) = rs.renderer.write().with_callback_textures(|resources, textures| {
+        GpuCanvasBatch::encode_passes(passes, &rs.device, &rs.queue, &mut enc, resources, textures)
+    });
+    if !rendered.is_empty() {
+        rustudio_render::render_thread::perform(&rs.queue, vec![enc], None);
+        for id in rendered {
+            rustudio_render::world_gui::native_changed(id);
+        }
+    }
+    missing
+}
+
+impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
+    fn prepare_with_textures(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+        textures: &egui_wgpu::TextureLookup<'_>,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let _ = Self::encode_passes(
+            &self.passes,
+            device,
+            queue,
+            egui_encoder,
+            callback_resources,
+            textures,
+        );
         Vec::new()
     }
 

@@ -2911,6 +2911,8 @@ impl Gui {
         if !self.gpu_canvas_groups.is_empty() {
             let mut visited: HashSet<egui::TextureId> = HashSet::new();
             let mut passes: Vec<Arc<super::canvas_gpu::GpuCanvasJob>> = Vec::new();
+            let mut world_visited: HashSet<egui::TextureId> = HashSet::new();
+            let mut world_passes: Vec<Arc<super::canvas_gpu::GpuCanvasJob>> = Vec::new();
             fn visit_gpu_canvas(
                 tex_id: egui::TextureId,
                 by_tex: &HashMap<egui::TextureId, Ref>,
@@ -2933,6 +2935,35 @@ impl Gui {
                     }
                 }
                 passes.push(target.job.clone());
+            }
+            for b in &self.world_batches {
+                if let Some(tex_id) = b.texture {
+                    visit_gpu_canvas(
+                        tex_id,
+                        &self.gpu_canvas_by_tex,
+                        &self.gpu_canvas_groups,
+                        &mut world_visited,
+                        &mut world_passes,
+                    );
+                }
+                if let Some(s) = &b.surface {
+                    for m in &s.meshes {
+                        visit_gpu_canvas(
+                            m.texture_id,
+                            &self.gpu_canvas_by_tex,
+                            &self.gpu_canvas_groups,
+                            &mut world_visited,
+                            &mut world_passes,
+                        );
+                    }
+                }
+            }
+            if !world_passes.is_empty() {
+                if let Some(rs) = inp.render_state {
+                    if super::canvas_gpu::render_world_passes(rs, &world_passes) {
+                        ctx.request_repaint();
+                    }
+                }
             }
             for shape in &out {
                 if let Shape::Mesh(m) = shape {

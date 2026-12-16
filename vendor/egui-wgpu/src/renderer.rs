@@ -1287,6 +1287,21 @@ impl Renderer {
         self.textures.get(id)
     }
 
+    /// Runs a callback with mutable access to `callback_resources` and a
+    /// read-only `TextureLookup` over egui's uploaded textures (used to
+    /// composite offscreen world-GUI `CanvasGroup` targets before the 3D world
+    /// GUI pass runs).
+    pub fn with_callback_textures<R>(
+        &mut self,
+        f: impl FnOnce(&mut CallbackResources, &TextureLookup<'_>) -> R,
+    ) -> R {
+        let lookup = TextureLookup {
+            textures: &self.textures,
+            layout: &self.texture_bind_group_layout,
+        };
+        f(&mut self.callback_resources, &lookup)
+    }
+
     /// Registers a [`wgpu::Texture`] with a [`epaint::TextureId`].
     ///
     /// This enables the application to reference the texture inside an image ui element.
