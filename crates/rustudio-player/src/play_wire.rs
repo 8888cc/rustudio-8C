@@ -78,6 +78,8 @@ pub(super) struct HumanoidState {
 /// Steady-state client character control envelope (diff-gated on Guest).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct CharacterState {
+    #[serde(default)]
+    pub character: Option<Ref>,
     pub workspace_gravity: Option<f32>,
     pub gameplay_paused: bool,
     pub camera_yaw: Option<f32>,

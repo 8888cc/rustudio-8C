@@ -1027,6 +1027,17 @@ impl Peer {
                     let peer = w.play_peer.as_mut().ok_or("missing peer")?;
                     peer.has_control = true;
                     peer.gameplay_paused = ctrl.state.gameplay_paused;
+                    // Ignore stale per-character control/impulses sent for a
+                    // previous (e.g. dead) character after the host has respawned.
+                    let cur_char = s.character.as_ref().map(|c| c.model);
+                    let stale_character = match (ctrl.state.character, cur_char) {
+                        (Some(cw), Some(cur)) => s.map.c2s.get(&cw).copied() != Some(cur),
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if stale_character {
+                        continue;
+                    }
                     if let Some(hum) = &ctrl.state.humanoid {
                         let dir = Vec3::from_array(hum.move_direction);
                         if !dir.is_finite() {
@@ -2185,6 +2196,7 @@ impl Guest {
                     angular_velocity: char_ang_vel,
                 };
                 let state = wire::CharacterState {
+                    character: char_model.and_then(|m| s.map.c2s.get(&m).copied()),
                     workspace_gravity,
                     gameplay_paused,
                     camera_yaw,
@@ -3832,6 +3844,87 @@ mod parallel_solo_parity_tests {
                 "#,
             ),
             None
+        );
+    }
+
+    /// When a client script kills the local character (e.g. a client-side trap
+    /// setting `Humanoid.Health = 0`) with a short `Players.RespawnTime`, the
+    /// server respawns a fresh character after `RespawnTime` and must NOT enter
+    /// a death-respawn loop from stale `health = 0` `CharacterControl` packets.
+    #[test]
+    fn parallel_solo_client_kill_respawns_once_and_stays_alive() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let players = doc.find_child(root, "Players").expect("Players");
+            if let Some(i) = doc.dom.get_by_ref_mut(players) {
+                i.properties.insert(ustr("RespawnTime"), Variant::Float32(0.5));
+            }
+            let ws = doc.workspace().expect("Workspace");
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Floor")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(200.0, 4.0, 200.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(0.0, -2.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    ),
+            );
+        });
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..20 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                _G.respawn_count = 0
+                p.CharacterAdded:Connect(function()
+                    _G.respawn_count += 1
+                end)
+                "#,
+            ),
+            None
+        );
+        // Client sets Humanoid.Health = 0 (like LavaTower / ResetCharacter).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local p = game:GetService("Players").LocalPlayer
+                p.Character.Humanoid.Health = 0
+                "#,
+            ),
+            None
+        );
+        // Step ~2.0 s (120 frames at 60 Hz): must die, respawn at ~0.5 s, and stay alive!
+        for _ in 0..120 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(_G.respawn_count == 1, "expected exactly 1 respawn, got " .. tostring(_G.respawn_count))
+                assert(p.Character and p.Character.Humanoid.Health == 100, "respawned character must stay alive, health=" .. tostring(p.Character and p.Character.Humanoid.Health))
+                "#,
+            ),
+            None
+        );
+        assert!(
+            pair.host
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .is_some_and(|c| !c.dead),
+            "host character should be alive after single respawn"
         );
     }
 

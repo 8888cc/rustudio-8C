@@ -7164,6 +7164,30 @@ impl Game {
         // (Studio Play's server: Removing,
         // detach -> new CharacterAdded -> old Destroying).
         let old = self.play.as_mut().and_then(|s| s.character.take()).map(|c| c.model);
+        if let Some(s) = self.play.as_mut() {
+            // Drop stale per-character client control state (especially `health = 0`
+            // from the dead character) so the freshly spawned character is never
+            // immediately re-killed before the client replicates the new character.
+            s.game.forced_state = None;
+            s.game.jump = false;
+            s.game.move_target = None;
+            s.game.sit_on = None;
+            if let Some(peer) = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+            {
+                peer.humanoid = None;
+                peer.root_pose = None;
+                peer.linear_velocity_writes.clear();
+                peer.angular_velocity = None;
+                peer.movers.clear();
+                peer.root_anchored = None;
+                peer.collision_group = None;
+                peer.vehicle_input = None;
+            }
+        }
         if let Some(old) = old {
             self.with_side(Side::Server, |rt, _, _| {
                 rt.apply_parent(old, Ref::none());
