@@ -16,6 +16,9 @@ use rustudio_account::assistant::{
     ApiMessage, ContentBlock, StreamEvent, StreamMetadata, ToolDefinition,
 };
 
+pub const LOWER_INFERENCE_REFERRAL_URL: &str = "https://lowerinference.com/r/gse3zysh";
+pub const LOWER_INFERENCE_BASE_URL: &str = "https://api.lowerinference.com/v1";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssistantProvider {
@@ -414,6 +417,52 @@ impl ByokConfig {
             id: id.clone(),
             name: format!("Custom Provider {next}"),
             base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            api_mode: OpenAiApiMode::ChatCompletions,
+        });
+        id
+    }
+
+    /// Returns `true` if LowerInference is already configured as the OpenAI base
+    /// URL or as one of the custom OpenAI-compatible providers.
+    pub fn has_lower_inference_provider(&self) -> bool {
+        self.openai_base_url
+            .to_ascii_lowercase()
+            .contains("lowerinference.com")
+            || self.custom_providers.iter().any(|p| {
+                p.base_url
+                    .to_ascii_lowercase()
+                    .contains("lowerinference.com")
+            })
+    }
+
+    /// Adds a pre-filled LowerInference OpenAI-compatible provider entry (or
+    /// returns the existing entry's ID if one already points to lowerinference.com).
+    pub fn add_lower_inference_provider(&mut self) -> String {
+        if let Some(existing) = self.custom_providers.iter().find(|p| {
+            p.base_url
+                .to_ascii_lowercase()
+                .contains("lowerinference.com")
+        }) {
+            return existing.id.clone();
+        }
+        let id = if !self.custom_providers.iter().any(|p| p.id == "lowerinference") {
+            "lowerinference".to_string()
+        } else {
+            let mut next = 2usize;
+            loop {
+                let cand = format!("lowerinference-{next}");
+                if !self.custom_providers.iter().any(|p| p.id == cand) {
+                    break cand;
+                }
+                next += 1;
+            }
+        };
+        self.custom_providers.push(CustomOpenAiProvider {
+            id: id.clone(),
+            name: "LowerInference".into(),
+            base_url: LOWER_INFERENCE_BASE_URL.into(),
             api_key: String::new(),
             model: String::new(),
             api_mode: OpenAiApiMode::ChatCompletions,

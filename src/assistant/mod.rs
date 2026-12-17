@@ -37,7 +37,7 @@ use crate::mcp::Op;
 
 pub use byok::{
     AssistantProvider, ByokConfig, CustomOpenAiProvider, ModelOption, OpenAiApiMode, ProviderKey,
-    ReasoningEffort,
+    ReasoningEffort, LOWER_INFERENCE_BASE_URL, LOWER_INFERENCE_REFERRAL_URL,
 };
 
 #[cfg(target_os = "ios")]
@@ -470,6 +470,8 @@ impl Thread {
 struct SavedStore {
     version: u32,
     auto_approve: bool,
+    #[serde(default)]
+    lower_inference_promo_dismissed: bool,
     active_thread: Option<String>,
     threads: Vec<Thread>,
 }
@@ -609,6 +611,7 @@ pub struct Assistant {
     pub active_thread_id: String,
     pub mode: AssistantMode,
     pub auto_approve: bool,
+    pub lower_inference_promo_dismissed: bool,
     pub byok: ByokConfig,
     pub settings_open: bool,
     pub models: HashMap<ProviderKey, Vec<ModelOption>>,
@@ -651,6 +654,7 @@ impl Default for Assistant {
             active_thread_id: id,
             mode: AssistantMode::Agent,
             auto_approve: false,
+            lower_inference_promo_dismissed: false,
             byok: ByokConfig::default(),
             settings_open: false,
             models: HashMap::new(),
@@ -955,6 +959,7 @@ impl Assistant {
             }
         };
         let Some(mut store) = store_opt else { return };
+        self.lower_inference_promo_dismissed = store.lower_inference_promo_dismissed;
         if store.threads.is_empty() {
             return;
         }
@@ -1008,6 +1013,7 @@ impl Assistant {
         let store_ref = SavedStoreRef {
             version: 1,
             auto_approve: self.auto_approve,
+            lower_inference_promo_dismissed: self.lower_inference_promo_dismissed,
             active_thread: Some(self.active_thread_id.as_str()),
             threads: SavedThreadsRef {
                 threads: &self.threads[..self.threads.len().min(MAX_SAVED_THREADS)],
@@ -3784,6 +3790,7 @@ fn json_estimated_bytes(v: &J) -> usize {
 struct SavedStoreRef<'a> {
     version: u32,
     auto_approve: bool,
+    lower_inference_promo_dismissed: bool,
     active_thread: Option<&'a str>,
     threads: SavedThreadsRef<'a>,
 }
@@ -4690,6 +4697,7 @@ mod tests {
         let store_ref = SavedStoreRef {
             version: 1,
             auto_approve: true,
+            lower_inference_promo_dismissed: true,
             active_thread: Some("t-active"),
             threads: SavedThreadsRef {
                 threads: &threads,
@@ -4700,6 +4708,7 @@ mod tests {
         let decoded: SavedStore = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded.version, 1);
         assert!(decoded.auto_approve);
+        assert!(decoded.lower_inference_promo_dismissed);
         let tc = &decoded.threads[0].messages[0].tool_calls[0];
         // Image block stripped, oversized text block truncated.
         assert_eq!(tc.result_content.len(), 1);
@@ -4707,6 +4716,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("truncated 500 chars"));
+    }
+
+    #[test]
+    fn saved_store_defaults_lower_inference_promo_dismissed_to_false() {
+        let legacy = r#"{"version":1,"auto_approve":false,"active_thread":null,"threads":[]}"#;
+        let decoded: SavedStore = serde_json::from_str(legacy).expect("deserialize legacy");
+        assert!(!decoded.lower_inference_promo_dismissed);
     }
 
     #[test]
