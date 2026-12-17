@@ -219,6 +219,9 @@ pub struct ClientJoints {
     lod: Lod,
     /// The rig this peer simulates itself (`set_own_root`): never skipped.
     own_root: Option<Ref>,
+    /// Rigs currently simulated as articulated multi-body ragdolls (`Ragdoll` / `Physics`)
+    /// whose limbs are replicated from physics rather than rigidly posed by `Motor6D`s.
+    articulated_rigs: HashSet<Ref>,
     /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
     posed_once: HashSet<Ref>,
     /// Joints and parts read by `solve_rest`: when no journal mark touches any
@@ -540,6 +543,20 @@ impl ClientJoints {
     /// root another peer simulates [verified: matches Roblox].
     pub fn set_own_root(&mut self, root: Option<Ref>) {
         self.own_root = root;
+    }
+
+    /// Rigs whose limbs are driven by articulated ragdoll physics (`Ragdoll` / `Physics`)
+    /// rather than rigid `Motor6D` kinematics.
+    pub fn set_articulated_rigs(&mut self, rigs: impl IntoIterator<Item = Ref>) {
+        let rigs: HashSet<Ref> = rigs.into_iter().collect();
+        if self.articulated_rigs == rigs {
+            return;
+        }
+        let changed: Vec<Ref> = self.articulated_rigs.symmetric_difference(&rigs).copied().collect();
+        self.articulated_rigs = rigs;
+        for m in changed {
+            self.unpose(m);
+        }
     }
 
     /// Whether this frame skips posing a rig under the LOD (`Lod`), staggered
@@ -1294,6 +1311,10 @@ impl ClientJoints {
                 continue;
             };
             if !include_rig(root, model) {
+                continue;
+            }
+            if self.articulated_rigs.contains(&model) {
+                self.unpose(model);
                 continue;
             }
             // (A root left unparented when its character was destroyed:

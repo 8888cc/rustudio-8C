@@ -1419,16 +1419,18 @@ impl Game {
             self.kill_character();
             return out;
         }
-        if out.limbs_off {
+        // Live Ragdoll / Physics limb articulation (and PlatformStanding when a
+        // ragdoll script has disabled non-root rig joints): split the character
+        // into articulated dynamic limb bodies and re-couple on exit.
+        let disabled_rig_joint = self.has_disabled_rig_joint(model, root);
+        let want_art = matches!(state_after, State::Ragdoll | State::Physics)
+            || (state_after == State::PlatformStanding && disabled_rig_joint);
+        if out.limbs_off && !want_art {
             self.hum_state_collide(model, state_after);
         }
-        // Live Ragdoll / Physics limb articulation: split the character into
-        // articulated dynamic limb bodies (with synthetic spherical joints for
-        // Ragdoll on Motor6D rigs) and re-couple on exit.
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics);
         let is_art = self.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
         if want_art {
-            let ragdoll_synth = state_after == State::Ragdoll;
+            let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
             if let Some(s) = self.play.as_mut() {
                 let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
             }
@@ -1459,6 +1461,32 @@ impl Game {
     /// Whether `Humanoid.EvaluateStateMachine` is enabled (true by default).
     fn evaluate_state_machine(&self, humanoid: Ref) -> bool {
         !matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+    }
+
+    /// Whether a non-root `Motor6D`, `Motor`, or `AnimationConstraint` in `model`
+    /// is explicitly disabled (`Enabled == false`), indicating a script-driven
+    /// ragdoll or joint-broken rig.
+    pub(super) fn has_disabled_rig_joint(&self, model: Ref, root: Ref) -> bool {
+        self.doc.dom.descendants_of(model).any(|inst| {
+            if !matches!(inst.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint") {
+                return false;
+            }
+            if !matches!(inst.properties.get(&rustudio_core::ukey!("Enabled")), Some(Variant::Bool(false))) {
+                return false;
+            }
+            if inst.class == "AnimationConstraint" {
+                return true;
+            }
+            let p0 = match inst.properties.get(&rustudio_core::ukey!("Part0")) {
+                Some(Variant::Ref(r)) => Some(*r),
+                _ => None,
+            };
+            let p1 = match inst.properties.get(&rustudio_core::ukey!("Part1")) {
+                Some(Variant::Ref(r)) => Some(*r),
+                _ => None,
+            };
+            p0 != Some(root) && p1 != Some(root)
+        })
     }
 
     /// Updates `ControllerPartSensor` instances attached to the character's

@@ -9719,6 +9719,21 @@ impl Game {
                         })
                     });
                 s.client_joints.set_own_root(own_root);
+                let articulated_rigs: HashSet<Ref> = s
+                    .client
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .zip(s.other_doc.as_ref())
+                    .map(|(w, cd)| {
+                        w.humanoid_states
+                            .iter()
+                            .filter(|(_, &st)| matches!(st, "Ragdoll" | "Physics"))
+                            .filter_map(|(&h, _)| cd.dom.get_by_ref(h).map(|i| i.parent()))
+                            .filter(|&m| m.is_some())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                s.client_joints.set_articulated_rigs(articulated_rigs);
                 s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);

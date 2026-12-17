@@ -2107,7 +2107,7 @@ impl Guest {
                 .as_ref()
                 .and_then(|c| c.world.as_ref())
                 .and_then(|w| w.humanoid_states.get(&hum).copied());
-            if matches!(state, Some("Dead" | "Seated" | "PlatformStanding")) {
+            if matches!(state, Some("Dead" | "Seated" | "PlatformStanding" | "Ragdoll" | "Physics")) {
                 return;
             }
             if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))

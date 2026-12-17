@@ -1420,7 +1420,9 @@ impl Physics {
     ) -> Option<(Xform, Vec3)> {
         if articulate {
             if let Some(existing) = self.hums.articulated.get(&model) {
-                if existing.ragdoll_synth == ragdoll_synth {
+                let stale_synth = existing.ragdoll_synth
+                    && existing.non_rigid_motors.iter().any(|&jr| !joint_enabled(doc, jr));
+                if existing.ragdoll_synth == ragdoll_synth && !stale_synth {
                     return None;
                 }
             }
@@ -1523,7 +1525,7 @@ impl Physics {
                 let m1 = self.world.bodies.get(b1).map(|b| b.mass()).unwrap_or(1.0);
                 let desc = crate::solver::joints::instance::Desc {
                     class: crate::solver::joints::instance::Class::BallSocket {
-                        max_friction: 5.0,
+                        max_friction: 0.5,
                         restitution: 0.0,
                         twist_lower: -45.0,
                         twist_upper: 45.0,
