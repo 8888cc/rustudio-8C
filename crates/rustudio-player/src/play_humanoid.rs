@@ -4383,4 +4383,83 @@ mod floor_material_tests {
             None
         );
     }
+
+    #[test]
+    fn floor_material_multi_client_isolates_local_overrides_and_signals() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(2);
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+        // Place Player1 onto Baseplate so each peer's local Baseplate.Material is underfoot.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local p1 = game:GetService("Players"):FindFirstChild("Player1")
+                assert(p1 and p1.Character, "missing Player1 character")
+                p1.Character.HumanoidRootPart.CFrame = CFrame.new(25, 4, 0)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 40);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players.Player1.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "server initial: " .. hum.FloorMaterial.Name)
+                _G.sfm_changes = 0
+                hum:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+                    _G.sfm_changes += 1
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(0, r#"
+                local hum = game.Players.Player1.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "c1 initial: " .. hum.FloorMaterial.Name)
+                _G.c1_changes = 0
+                hum:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+                    _G.c1_changes += 1
+                end)
+                workspace.Baseplate.Material = Enum.Material.Ice
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(1, r#"
+                local hum = game.Players.Player1.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "c2 initial: " .. hum.FloorMaterial.Name)
+                _G.c2_changes = 0
+                hum:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+                    _G.c2_changes += 1
+                end)
+                workspace.Baseplate.Material = Enum.Material.Cobblestone
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 15);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game.Players.Player1.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Plastic, "server leaked: " .. hum.FloorMaterial.Name)
+                assert(_G.sfm_changes == 0, "server FloorMaterial fired spuriously: " .. tostring(_G.sfm_changes))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(0, r#"
+                local hum = game.Players.Player1.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Ice, "c1 expected Ice, got " .. hum.FloorMaterial.Name)
+                assert(_G.c1_changes >= 1, "c1 FloorMaterial signal did not fire")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(1, r#"
+                local hum = game.Players.Player1.Character:FindFirstChildOfClass("Humanoid")
+                assert(hum.FloorMaterial == Enum.Material.Cobblestone, "c2 expected Cobblestone, got " .. hum.FloorMaterial.Name)
+                assert(_G.c2_changes >= 1, "c2 FloorMaterial signal did not fire")
+            "#),
+            None
+        );
+    }
 }
