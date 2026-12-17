@@ -1750,6 +1750,26 @@ pub(crate) fn team_link_after_parent(lua: &Lua, r: Ref, old: Ref, new_parent: Re
     Ok(())
 }
 
+/// Reads positive clothing and face asset IDs from a `HumanoidDescription`
+/// (`Shirt`, `Pants`, `GraphicTShirt`, `Face`) so async prefetch fetches them
+/// off the simulation thread before `dress_clothing_from_description` runs.
+fn desc_clothing_ids(d: &rustudio_core::doc::Document, desc: Ref) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(4);
+    for prop in ["Shirt", "Pants", "GraphicTShirt", "Face"] {
+        let id = match d.prop(desc, prop) {
+            Some(Variant::Int64(v)) => v,
+            Some(Variant::Int32(v)) => v as i64,
+            Some(Variant::Float64(v)) => v as i64,
+            Some(Variant::Float32(v)) => v as i64,
+            _ => 0,
+        };
+        if id > 0 {
+            ids.push(id as u64);
+        }
+    }
+    ids
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let r = lua.create_table()?;
     r.set("stream_around", lua.create_function(|lua, (player, position): (Value, Value)| {
@@ -2134,6 +2154,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
             }
+            {
+                let w = world(lua)?;
+                for id in desc_clothing_ids(w.d(), desc) {
+                    reqs.push((id, None));
+                }
+            }
             Ok(crate::runtime::domains::avatar::web::start_prefetch_assets(reqs) as f64)
         })?,
     )?;
@@ -2166,6 +2192,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             reqs.push((*id, Some("avatar_meshpart_accessory".to_string())));
                         }
                         reqs.push((*id, None));
+                    }
+                }
+                for id in [look.shirt_id, look.pants_id, look.tshirt_id, look.face_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    if id > 0 {
+                        reqs.push((id, None));
                     }
                 }
             } else {
@@ -3279,5 +3313,30 @@ mod removed_player_tests {
             .eval()
             .unwrap();
         assert_eq!(active, Some(false));
+    }
+
+    #[test]
+    fn desc_clothing_ids_collects_shirt_pants_tshirt_and_face() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let desc = d.dom.insert(
+            root,
+            InstanceBuilder::new("HumanoidDescription")
+                .with_name("HumanoidDescription")
+                .with_property("Shirt", Variant::Int64(111))
+                .with_property("Pants", Variant::Int32(222))
+                .with_property("GraphicTShirt", Variant::Float64(333.0))
+                .with_property("Face", Variant::Int64(444)),
+        );
+        assert_eq!(super::desc_clothing_ids(&d, desc), vec![111, 222, 333, 444]);
+
+        let empty = d.dom.insert(
+            root,
+            InstanceBuilder::new("HumanoidDescription")
+                .with_name("Empty")
+                .with_property("Shirt", Variant::Int64(0))
+                .with_property("Pants", Variant::Int64(-5)),
+        );
+        assert!(super::desc_clothing_ids(&d, empty).is_empty());
     }
 }

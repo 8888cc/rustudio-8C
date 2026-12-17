@@ -6393,13 +6393,27 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
                 }
                 model
             }
-            None => match load_asset(lua, a.asset_id as u64) {
-                Ok(m) => m,
-                Err(e) => {
-                    world(lua)?.output.push((Level::Warn, format!("{e}")));
+            None => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // `fetch_asset_format_cached` already consulted local store, upload ledger,
+                    // disk cache, and network (asynchronously when prefetched by
+                    // `prefetch_desc_assets`). Never block-refetch via `load_asset` on the sim thread.
+                    world(lua)?.output.push((
+                        Level::Warn,
+                        format!("Asset {} could not be loaded for accessory", a.asset_id),
+                    ));
                     continue;
                 }
-            },
+                #[cfg(target_arch = "wasm32")]
+                match load_asset(lua, a.asset_id as u64) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        world(lua)?.output.push((Level::Warn, format!("{e}")));
+                        continue;
+                    }
+                }
+            }
         };
         let mut w = world(lua)?;
         let d = w.dm();
@@ -6506,17 +6520,18 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
             _ => 0,
         }
     };
-    let read_content = |d: &Document, r: Ref, prop: &str| -> Option<String> {
+    let read_content = |dom: &rbx_dom_weak::WeakDom, r: Ref, prop: &str| -> Option<String> {
+        let inst = dom.get_by_ref(r)?;
         let alt = format!("{prop}Content");
         for k in [prop, alt.as_str()] {
-            match d.prop(r, k) {
+            match inst.properties.get(&ustr(k)) {
                 Some(Variant::ContentId(c)) if !c.as_str().is_empty() => return Some(c.as_str().to_string()),
                 Some(Variant::Content(c)) => {
                     if let Some(u) = c.as_uri().filter(|s| !s.is_empty()) {
                         return Some(u.to_string());
                     }
                 }
-                Some(Variant::String(s)) if !s.is_empty() => return Some(s),
+                Some(Variant::String(s)) if !s.is_empty() => return Some(s.clone()),
                 _ => {}
             }
         }
@@ -6527,55 +6542,75 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
         ("Pants", "Pants", "Pants", "PantsTemplate"),
         ("GraphicTShirt", "ShirtGraphic", "Shirt Graphic", "Graphic"),
     ];
-    for &(prop, class, inst_name, field) in SLOTS {
-        let id = read_id(world(lua)?.d(), prop);
-        if id <= 0 {
-            continue;
+    let extract_content_url = |id: u64, class: &str, field: &str| -> mlua::Result<Option<String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Uses prefetched/cached avatar asset bytes instead of synchronous `load_asset`
+            // so `CreateHumanoidModelFromDescriptionAsync` never blocks the simulation thread.
+            let Some(bytes) = crate::runtime::outside_budget(lua, || {
+                crate::runtime::domains::avatar::web::fetch_asset_format_cached(id, None)
+            }) else {
+                return Ok(None);
+            };
+            let Ok(tmp) = Document::decode(&bytes) else {
+                return Ok(None);
+            };
+            Ok(tmp
+                .descendants()
+                .find(|i| i.class == class)
+                .and_then(|i| read_content(&tmp, i.referent(), field)))
         }
-        let Ok(holder) = load_asset(lua, id as u64) else {
-            continue;
-        };
-        let mut w = world(lua)?;
-        let d = w.dm();
-        let url = d
-            .dom
-            .descendants_of(holder)
-            .find(|i| i.class == class)
-            .and_then(|i| read_content(d, i.referent(), field));
-        d.dom.destroy(holder);
-        if let Some(url) = url {
-            let old: Vec<Ref> = d
-                .dom
-                .get_by_ref(model)
-                .map(|m| m.children().to_vec())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| d.class_of(*c).is_some_and(|k| k == class))
-                .collect();
-            for c in old {
-                d.dom.destroy(c);
-            }
-            let r = d.dom.insert(
-                model,
-                InstanceBuilder::new(class)
-                    .with_name(inst_name)
-                    .with_property(field, Variant::ContentId(rbx_types::ContentId::from(url))),
-            );
-            d.mark_tree(r);
-        }
-    }
-    let face_id = read_id(world(lua)?.d(), "Face");
-    if face_id > 0 {
-        if let Ok(holder) = load_asset(lua, face_id as u64) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Ok(holder) = load_asset(lua, id) else {
+                return Ok(None);
+            };
             let mut w = world(lua)?;
             let d = w.dm();
             let url = d
                 .dom
                 .descendants_of(holder)
-                .find(|i| i.class == "Decal")
-                .and_then(|i| read_content(d, i.referent(), "Texture"));
+                .find(|i| i.class == class)
+                .and_then(|i| read_content(&d.dom, i.referent(), field));
             d.dom.destroy(holder);
-            if let (Some(url), Some(head)) = (url, d.find_named(model, "Head")) {
+            Ok(url)
+        }
+    };
+    for &(prop, class, inst_name, field) in SLOTS {
+        let id = read_id(world(lua)?.d(), prop);
+        if id <= 0 {
+            continue;
+        }
+        let Some(url) = extract_content_url(id as u64, class, field)? else {
+            continue;
+        };
+        let mut w = world(lua)?;
+        let d = w.dm();
+        let old: Vec<Ref> = d
+            .dom
+            .get_by_ref(model)
+            .map(|m| m.children().to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| d.class_of(*c).is_some_and(|k| k == class))
+            .collect();
+        for c in old {
+            d.dom.destroy(c);
+        }
+        let r = d.dom.insert(
+            model,
+            InstanceBuilder::new(class)
+                .with_name(inst_name)
+                .with_property(field, Variant::ContentId(rbx_types::ContentId::from(url))),
+        );
+        d.mark_tree(r);
+    }
+    let face_id = read_id(world(lua)?.d(), "Face");
+    if face_id > 0 {
+        if let Some(url) = extract_content_url(face_id as u64, "Decal", "Texture")? {
+            let mut w = world(lua)?;
+            let d = w.dm();
+            if let Some(head) = d.find_named(model, "Head") {
                 if let Some(face) = d.find_named(head, "face") {
                     if let Some(i) = d.dom.get_by_ref_mut(face) {
                         i.properties.insert(ustr("Texture"), Variant::ContentId(rbx_types::ContentId::from(url)));
@@ -6974,6 +7009,7 @@ fn forget_abs_reads(w: &mut World) {
     w.abs_memo.clear();
     w.text_memo.clear();
     w.abs_stamps.clear();
+    w.abs_child_stamps.clear();
     w.abs_holders.clear();
     w.abs_epoch += 1;
 }
@@ -6987,7 +7023,7 @@ fn abs_memo_current(w: &mut World) {
         device: w.input.device,
         text: crate::gui::text_measure_gen(),
     };
-    if w.abs_memo_key != Some(key) || w.abs_stamps.len() > ABS_STAMPS_MAX {
+    if w.abs_memo_key != Some(key) || w.abs_stamps.len() + w.abs_child_stamps.len() > ABS_STAMPS_MAX {
         forget_abs_reads(w);
         w.abs_memo_key = Some(key);
     }
@@ -6999,10 +7035,13 @@ fn abs_memo_current(w: &mut World) {
 }
 
 /// Whether a kept read is still what `abs_compute` would work out: nothing
-/// on its chain changed since (`stamp_change`), it starts from the same
+/// on its chain changed since (`stamp_change`), no strict ancestor had a
+/// children-only layout change (`abs_child_stamps`), it starts from the same
 /// drawn box, and the drawn boxes it read below are the same.
 fn abs_memo_holds(w: &World, m: &AbsMemo) -> bool {
+    let ancestors = m.chain.get(1..).unwrap_or(&[]);
     m.chain.iter().all(|x| w.abs_stamps.get(x).is_none_or(|&s| s <= m.at))
+        && ancestors.iter().all(|x| w.abs_child_stamps.get(x).is_none_or(|&s| s <= m.at))
         && abs_start(w, &m.chain, m.start.rect.then_some(m.start.b)) == m.start
         && m.deps.iter().all(|&(x, b, dirty)| drawn_box(w, x) == b && w.layout_dirty.contains(&x) == dirty)
 }
@@ -7294,10 +7333,15 @@ fn abs_start(w: &World, chain: &[Ref], root: Option<AbsBox>) -> AbsStart {
         Some(chain.len() - 1)
     } else {
         let direct = chain.iter().rposition(|x| w.abs_dirty.contains(x) || w.layout_dirty.contains(x));
-        // A ScrollingFrame's CanvasPosition only shifts its descendants (`chain[1..]`),
-        // never its own box (`chain[0]`). `rposition` in `chain[1..]` yields `idx - 1`,
-        // so `from = dirty_top + 1` starts directly at that ScrollingFrame's drawn box.
-        let scroll = chain.get(1..).and_then(|anc| anc.iter().rposition(|x| w.scroll_pos_dirty.contains(x)));
+        // A container's CanvasPosition or child-only layout change (child Size /
+        // UIListLayout.Padding when AutomaticSize == None && AutomaticCanvasSize == None)
+        // only shifts descendants (`chain[1..]`), never the container's own box (`chain[0]`).
+        // `rposition` in `chain[1..]` yields `idx - 1`, so `from = dirty_top + 1` starts
+        // directly at that container's drawn box.
+        let scroll = chain.get(1..).and_then(|anc| {
+            anc.iter()
+                .rposition(|x| w.scroll_pos_dirty.contains(x) || w.child_layout_dirty.contains(x))
+        });
         match (direct, scroll) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -7764,31 +7808,69 @@ fn strict_ancestors(d: &Document, of: impl Iterator<Item = Ref>) -> rustc_hash::
     out
 }
 
+fn parent_grows_or_auto_canvas(d: &Document, p: Ref) -> (bool, bool) {
+    use rustudio_render::scene::enum_u32;
+    let Some(pi) = d.dom.get_by_ref(p) else {
+        return (false, false);
+    };
+    let grows = doc::is_a(&pi.class, "GuiObject")
+        && enum_u32(crate::gui::eff_prop(d, p, "AutomaticSize")).unwrap_or(0) != 0;
+    let auto_canvas = pi.class == "ScrollingFrame"
+        && enum_u32(crate::gui::eff_prop(d, p, "AutomaticCanvasSize")).unwrap_or(0) != 0;
+    (grows, auto_canvas)
+}
+
+fn is_child_only_ui_component(class: &str) -> bool {
+    matches!(
+        class,
+        "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout" | "UIPadding"
+    )
+}
+
 fn layout_needs_read(w: &World, r: Ref) -> bool {
+    let d = w.d();
     w.abs_all
-        || layout_ancestor_dirty(w.d(), &w.abs_dirty, r)
-        || layout_ancestor_dirty(w.d(), &w.layout_dirty, r)
+        || layout_ancestor_dirty(d, &w.abs_dirty, r)
+        || layout_ancestor_dirty(d, &w.layout_dirty, r)
+        || (!w.child_layout_dirty.is_empty()
+            && d.dom
+                .get_by_ref(r)
+                .is_some_and(|i| layout_ancestor_dirty(d, &w.child_layout_dirty, i.parent())))
 }
 
 /// Notes on `stamps` that `x` changed at `clock`: its box, its text, or what
 /// it holds; and, up from it, what that changes (`stamp_parent`). A kept
 /// read (`AbsMemo`) depends on nothing else under its LayerCollector than
 /// the objects on its chain and what they lay out.
-fn stamp_change(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, clock: u64, x: Ref) {
+fn stamp_change(
+    d: &Document,
+    stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    child_stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    clock: u64,
+    x: Ref,
+) {
     stamps.insert(x, clock);
     match d.dom.get_by_ref(x) {
-        Some(i) if !doc::is_a(&i.class, "LayerCollector") => stamp_parent(d, stamps, clock, i.parent()),
+        Some(i) if !doc::is_a(&i.class, "LayerCollector") => {
+            stamp_parent(d, stamps, child_stamps, clock, i.parent())
+        }
         _ => {}
     }
 }
 
-/// A child of `p` changed: stamps `p` when its children's boxes depend on
-/// their siblings (a UIListLayout / UIGridLayout / UIPageLayout /
-/// UITableLayout, a ScrollingFrame's AutomaticCanvasSize) or its own box
-/// on its children (AutomaticSize, a Folder or other holder in between),
-/// and goes on up from a box that changed.
-fn stamp_parent(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, clock: u64, mut p: Ref) {
-    use rustudio_render::scene::enum_u32;
+/// A child of `p` changed: stamps `p` in `stamps` when `p`'s own box or
+/// canvas depends on its children (`AutomaticSize`, `AutomaticCanvasSize`,
+/// or a non-`GuiBase2d` holder), or in `child_stamps` when only `p`'s
+/// children's boxes depend on their siblings (`UIListLayout`, `UIGridLayout`,
+/// `UIPageLayout`, `UITableLayout`) so `p`'s own `AbsoluteSize` /
+/// `AbsoluteWindowSize` stays cached.
+fn stamp_parent(
+    d: &Document,
+    stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    child_stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    clock: u64,
+    mut p: Ref,
+) {
     for _ in 0..64 {
         let Some(pi) = d.dom.get_by_ref(p) else { return };
         if !doc::is_a(&pi.class, "GuiBase2d") {
@@ -7796,21 +7878,48 @@ fn stamp_parent(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, cloc
             p = pi.parent();
             continue;
         }
-        let grows = doc::is_a(&pi.class, "GuiObject") && enum_u32(crate::gui::eff_prop(d, p, "AutomaticSize")).unwrap_or(0) != 0;
-        let lays_out = grows
-            || (pi.class == "ScrollingFrame" && enum_u32(crate::gui::eff_prop(d, p, "AutomaticCanvasSize")).unwrap_or(0) != 0)
-            || pi.children().iter().any(|&k| {
-                d.dom.get_by_ref(k).is_some_and(|k| {
-                    matches!(k.class.as_str(), "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout")
-                })
-            });
-        if lays_out {
+        let (grows, auto_canvas) = parent_grows_or_auto_canvas(d, p);
+        if grows || auto_canvas {
             stamps.insert(p, clock);
+        } else if pi.children().iter().any(|&k| {
+            d.dom.get_by_ref(k).is_some_and(|k| {
+                matches!(
+                    k.class.as_str(),
+                    "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout"
+                )
+            })
+        }) {
+            child_stamps.insert(p, clock);
         }
         if !grows {
             return;
         }
         p = pi.parent();
+    }
+}
+
+/// Stamps a `UIComponent` mutation: child-only layout/padding components
+/// (`UIListLayout`, `UIGridLayout`, `UIPageLayout`, `UITableLayout`, `UIPadding`)
+/// only affect their parent's children when the parent has neither `AutomaticSize`
+/// nor `AutomaticCanvasSize`.
+fn stamp_ui_component(
+    d: &Document,
+    stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    child_stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    clock: u64,
+    class: &str,
+    parent: Ref,
+) {
+    if parent.is_none() {
+        return;
+    }
+    if is_child_only_ui_component(class)
+        && d.dom.get_by_ref(parent).is_some_and(|pi| doc::is_a(&pi.class, "GuiBase2d"))
+        && parent_grows_or_auto_canvas(d, parent) == (false, false)
+    {
+        child_stamps.insert(parent, clock);
+    } else {
+        stamp_change(d, stamps, child_stamps, clock, parent);
     }
 }
 
@@ -7825,7 +7934,7 @@ fn stamp_marks(w: &mut World, from: u64) {
         return;
     }
     w.abs_clock += 1;
-    let World { doc, abs_stamps, abs_clock, abs_holders, .. } = w;
+    let World { doc, abs_stamps, abs_child_stamps, abs_clock, abs_holders, .. } = w;
     let d = doc.as_ref().expect("checked by World::d");
     let clock = *abs_clock;
     let gui_holder = |r: Ref| d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d") || i.class == "Folder");
@@ -7833,38 +7942,83 @@ fn stamp_marks(w: &mut World, from: u64) {
     for mark in d.marks_since(from).unwrap_or_default() {
         match *mark {
             doc::Mark::Prop(r, name) if name.as_str() == "CanvasPosition" => {
-                // CanvasPosition only shifts descendants of `r`, never `r`'s parent or siblings.
+                // CanvasPosition only shifts descendants of `r`, never `r`'s own box.
                 if d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d")) {
-                    abs_stamps.insert(r, clock);
+                    abs_child_stamps.insert(r, clock);
                 }
             }
             doc::Mark::Prop(r, name) if props.contains(&name) => {
                 let Some(i) = d.dom.get_by_ref(r) else { continue };
                 if doc::is_a(&i.class, "UIComponent") {
-                    if i.parent().is_some() {
-                        stamp_change(d, abs_stamps, clock, i.parent());
-                    }
+                    stamp_ui_component(d, abs_stamps, abs_child_stamps, clock, i.class.as_str(), i.parent());
                 } else if doc::is_a(&i.class, "GuiBase2d") {
-                    stamp_change(d, abs_stamps, clock, r);
+                    stamp_change(d, abs_stamps, abs_child_stamps, clock, r);
                 }
             }
             doc::Mark::Tree(r) => {
                 let Some(i) = d.dom.get_by_ref(r) else { continue };
                 if doc::is_a(&i.class, "UIComponent") {
                     abs_stamps.insert(r, clock);
-                    if i.parent().is_some() {
-                        stamp_change(d, abs_stamps, clock, i.parent());
-                    }
+                    stamp_ui_component(d, abs_stamps, abs_child_stamps, clock, i.class.as_str(), i.parent());
                 } else if doc::is_a(&i.class, "GuiBase2d")
                     || i.class == "Folder"
                     || abs_holders.contains(&r)
                     || gui_holder(i.parent())
                 {
-                    stamp_change(d, abs_stamps, clock, r);
+                    stamp_change(d, abs_stamps, abs_child_stamps, clock, r);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Invalidates `child_layout_dirty` and children placements on a fixed-size
+/// `GuiBase2d` parent (`AutomaticSize == None && AutomaticCanvasSize == None`),
+/// preserving its own `ReadLayout::scroll` geometry, while still invalidating
+/// any growing / `AutomaticCanvasSize` / `Folder` ancestors above it.
+fn invalidate_child_only_parent(
+    d: &Document,
+    dirty: &mut rustc_hash::FxHashSet<Ref>,
+    child_dirty: &mut rustc_hash::FxHashSet<Ref>,
+    cache: &mut rustc_hash::FxHashMap<Ref, ReadLayout>,
+    parent: Ref,
+) {
+    let Some(pi) = d.dom.get_by_ref(parent) else { return };
+    if doc::is_a(&pi.class, "GuiBase2d") && parent_grows_or_auto_canvas(d, parent) == (false, false) {
+        child_dirty.insert(parent);
+        if let Some(rl) = cache.get_mut(&parent) {
+            rl.clear_placements();
+        }
+        if !doc::is_a(&pi.class, "LayerCollector") {
+            invalidate_growing_ancestors(d, dirty, cache, pi.parent());
+        }
+    } else {
+        invalidate_layout_ancestors(d, dirty, cache, parent);
+    }
+}
+
+/// Walks up from `r`, invalidating only ancestors whose own box or canvas
+/// depends on descendants (`AutomaticSize`, `AutomaticCanvasSize`, `Folder`).
+fn invalidate_growing_ancestors(
+    d: &Document,
+    dirty: &mut rustc_hash::FxHashSet<Ref>,
+    cache: &mut rustc_hash::FxHashMap<Ref, ReadLayout>,
+    mut r: Ref,
+) {
+    while let Some(i) = d.dom.get_by_ref(r) {
+        if !doc::is_a(&i.class, "GuiBase2d") && !doc::is_a(&i.class, "UIComponent") && i.class != "Folder" {
+            break;
+        }
+        let (grows, auto_canvas) = parent_grows_or_auto_canvas(d, r);
+        if grows || auto_canvas || i.class == "Folder" {
+            dirty.insert(r);
+            cache.remove(&r);
+        }
+        if doc::is_a(&i.class, "LayerCollector") {
+            break;
+        }
+        r = i.parent();
     }
 }
 
@@ -7877,7 +8031,17 @@ fn abs_scan(w: &mut World) {
     }
     let from = w.abs_scan;
     stamp_marks(w, from);
-    let World { doc, abs_dirty, scroll_pos_dirty, abs_scan, abs_all, layout_dirty, read_layout, .. } = w;
+    let World {
+        doc,
+        abs_dirty,
+        scroll_pos_dirty,
+        child_layout_dirty,
+        abs_scan,
+        abs_all,
+        layout_dirty,
+        read_layout,
+        ..
+    } = w;
     let d = doc.as_ref().expect("checked by World::d");
     if let Some(marks) = d.marks_since(*abs_scan) {
         let props = layout_props();
@@ -7890,6 +8054,40 @@ fn abs_scan(w: &mut World) {
                         scroll_pos_dirty.insert(r);
                     }
                     continue;
+                }
+                if props.contains(&name) {
+                    if let Some(i) = d.dom.get_by_ref(r) {
+                        if doc::is_a(&i.class, "UIComponent") && is_child_only_ui_component(i.class.as_str()) {
+                            let p = i.parent();
+                            if p.is_some()
+                                && d.dom.get_by_ref(p).is_some_and(|pi| doc::is_a(&pi.class, "GuiBase2d"))
+                                && parent_grows_or_auto_canvas(d, p) == (false, false)
+                            {
+                                invalidate_child_only_parent(d, layout_dirty, child_layout_dirty, read_layout, p);
+                                continue;
+                            }
+                        } else if doc::is_a(&i.class, "GuiBase2d") {
+                            let p = i.parent();
+                            if name.as_str() == "LayoutOrder" {
+                                abs_dirty.insert(r);
+                                layout_dirty.insert(r);
+                                read_layout.remove(&r);
+                                if p.is_some() {
+                                    invalidate_child_only_parent(d, layout_dirty, child_layout_dirty, read_layout, p);
+                                }
+                                continue;
+                            }
+                            if !doc::is_a(&i.class, "LayerCollector") {
+                                abs_dirty.insert(r);
+                                layout_dirty.insert(r);
+                                read_layout.remove(&r);
+                                if p.is_some() {
+                                    invalidate_child_only_parent(d, layout_dirty, child_layout_dirty, read_layout, p);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
             mark_layout_roots(d, std::slice::from_ref(mark), abs_dirty);
@@ -7929,7 +8127,7 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
     w.styled_layout_marks.extend(marks.iter().cloned());
     if !w.abs_memo.is_empty() || !w.text_memo.is_empty() {
         w.abs_clock += 1;
-        let World { doc, abs_stamps, abs_clock, .. } = w;
+        let World { doc, abs_stamps, abs_child_stamps, abs_clock, .. } = w;
         if let Some(d) = doc.as_ref() {
             let clock = *abs_clock;
             let props = layout_props();
@@ -7943,11 +8141,9 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
                 }
                 let Some(i) = d.dom.get_by_ref(r) else { continue };
                 if doc::is_a(&i.class, "UIComponent") {
-                    if i.parent().is_some() {
-                        stamp_change(d, abs_stamps, clock, i.parent());
-                    }
+                    stamp_ui_component(d, abs_stamps, abs_child_stamps, clock, i.class.as_str(), i.parent());
                 } else if doc::is_a(&i.class, "GuiBase2d") {
-                    stamp_change(d, abs_stamps, clock, r);
+                    stamp_change(d, abs_stamps, abs_child_stamps, clock, r);
                 }
             }
         }
@@ -7993,16 +8189,16 @@ pub(crate) fn note_child_left(w: &mut World, parent: Ref, whole: bool) {
     if w.abs_memo.is_empty() && w.text_memo.is_empty() {
         return;
     }
-    let World { doc, abs_stamps, abs_clock, abs_holders, .. } = w;
+    let World { doc, abs_stamps, abs_child_stamps, abs_clock, abs_holders, .. } = w;
     let Some(d) = doc else { return };
     if d.dom.get_by_ref(parent).is_some_and(|p| {
         doc::is_a(&p.class, "GuiBase2d") || p.class == "Folder" || abs_holders.contains(&parent)
     }) {
         *abs_clock += 1;
         if whole {
-            stamp_change(d, abs_stamps, *abs_clock, parent);
+            stamp_change(d, abs_stamps, abs_child_stamps, *abs_clock, parent);
         } else {
-            stamp_parent(d, abs_stamps, *abs_clock, parent);
+            stamp_parent(d, abs_stamps, abs_child_stamps, *abs_clock, parent);
         }
     }
 }
@@ -8093,6 +8289,12 @@ impl ReadLayout {
         let geometry = scroll_geometry(d, r, inputs);
         self.scroll = Some((inputs, geometry));
         geometry
+    }
+
+    fn clear_placements(&mut self) {
+        self.basis = None;
+        self.slots.clear();
+        self.extents.clear();
     }
 
     fn resolve(&mut self, d: &Document, parent: Ref, size: [f32; 2], scale: f32) {
@@ -8261,12 +8463,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             || non_scroll_layout_mark
             || text_gen_changed
             || !w.layout_dirty.is_empty()
+            || !w.child_layout_dirty.is_empty()
             || !w.abs_dirty.is_empty();
         // script reads still detect any mutations that happen after it.
         // (The kept reads are checked again against the cleared marks.)
         w.abs_scan = w.d().journal_end();
         w.abs_dirty.clear();
         w.scroll_pos_dirty.clear();
+        w.child_layout_dirty.clear();
         w.layout_dirty.clear();
         if clear_read_layout {
             w.read_layout.clear();
@@ -16928,5 +17132,182 @@ print("READY")
             assert_ne!(new_basis, old_basis, "re-populated read_layout must reflect resized ScrollingFrame");
             assert!((new_basis.unwrap().0[0] - 500.0).abs() < 1.0, "expected resized 500 px width, got {new_basis:?}");
         }
+    }
+
+    #[test]
+    fn abs_memo_keeps_scrolling_frame_cached_across_child_and_list_padding_writes() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let lp = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("SG"));
+        let sf = d.dom.insert(
+            sg,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_name("SF")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 400), UDim::new(0.0, 300))))
+                .with_property("CanvasSize", Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 1200))))
+                .with_property("AutomaticSize", Variant::Enum(rbx_types::Enum::from_u32(0)))
+                .with_property("AutomaticCanvasSize", Variant::Enum(rbx_types::Enum::from_u32(0))),
+        );
+        let list = d.dom.insert(
+            sf,
+            InstanceBuilder::new("UIListLayout")
+                .with_name("List")
+                .with_property("Padding", Variant::UDim(UDim::new(0.0, 4))),
+        );
+        let row1 = d.dom.insert(
+            sf,
+            InstanceBuilder::new("Frame")
+                .with_name("Row1")
+                .with_property("LayoutOrder", Variant::Int32(1))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 40)))),
+        );
+        let row2 = d.dom.insert(
+            sf,
+            InstanceBuilder::new("Frame")
+                .with_name("Row2")
+                .with_property("LayoutOrder", Variant::Int32(2))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 40)))),
+        );
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.input.view_size = [1280.0, 720.0];
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+
+        let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
+        let _ = worked_out();
+
+        // First reads populate abs_memo for sf and row2.
+        let (sf_box0, sf_win0, row2_y0) = {
+            let mut w = world(&rt.lua).unwrap();
+            let b = abs_now(&mut w, sf);
+            let (_, win) = scrolling_sizes(&mut w, sf);
+            let r2 = abs_now(&mut w, row2);
+            (b, win, r2.pos[1])
+        };
+        assert!(worked_out() >= 1);
+
+        // Mutate child row1.Size and UIListLayout.Padding under AutomaticSize == None && AutomaticCanvasSize == None.
+        let new_row1 = rt
+            .lua
+            .create_userdata(crate::ltypes::LUDim2 {
+                x: crate::ltypes::LUDim { scale: 1.0, offset: 0 },
+                y: crate::ltypes::LUDim { scale: 0.0, offset: 80 },
+            })
+            .unwrap();
+        rt.set(row1, "Size", Value::UserData(new_row1));
+        let new_pad = rt
+            .lua
+            .create_userdata(crate::ltypes::LUDim { scale: 0.0, offset: 12 })
+            .unwrap();
+        rt.set(list, "Padding", Value::UserData(new_pad));
+
+        // Reading sf.AbsoluteSize and sf.AbsoluteWindowSize MUST hit abs_memo (0 recomputes!).
+        let (sf_box1, sf_win1) = {
+            let mut w = world(&rt.lua).unwrap();
+            let b = abs_now(&mut w, sf);
+            let (_, win) = scrolling_sizes(&mut w, sf);
+            (b, win)
+        };
+        assert_eq!(worked_out(), 0, "child Size / UIListLayout.Padding must not invalidate fixed ScrollingFrame abs_memo");
+        assert_eq!(sf_box1, sf_box0);
+        assert_eq!(sf_win1, sf_win0);
+
+        // Reading sibling row2.AbsolutePosition MUST recompute and reflect row1's new height + padding (+40 + 8 = +48).
+        let row2_y1 = {
+            let mut w = world(&rt.lua).unwrap();
+            abs_now(&mut w, row2).pos[1]
+        };
+        assert_eq!(worked_out(), 1, "sibling row2 must still invalidate and recompute");
+        assert!(
+            ((row2_y1 - row2_y0) - 48.0).abs() < 0.5,
+            "row2 must shift down by +48 px (got {} -> {})",
+            row2_y0,
+            row2_y1
+        );
+
+        // Now turn AutomaticSize = Y on sf: child Size mutation MUST invalidate sf itself!
+        rt.set(sf, "AutomaticSize", Value::UserData(rt.lua.create_userdata(LEnumItem {
+            enum_type: "AutomaticSize".into(),
+            name: "Y".into(),
+            value: 2,
+        }).unwrap()));
+        let _ = {
+            let mut w = world(&rt.lua).unwrap();
+            abs_now(&mut w, sf)
+        };
+        let _ = worked_out();
+        let bigger_row1 = rt
+            .lua
+            .create_userdata(crate::ltypes::LUDim2 {
+                x: crate::ltypes::LUDim { scale: 1.0, offset: 0 },
+                y: crate::ltypes::LUDim { scale: 0.0, offset: 120 },
+            })
+            .unwrap();
+        rt.set(row1, "Size", Value::UserData(bigger_row1));
+        let _ = {
+            let mut w = world(&rt.lua).unwrap();
+            abs_now(&mut w, sf)
+        };
+        assert_eq!(worked_out(), 1, "AutomaticSize != None must still invalidate parent abs_memo");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dress_clothing_uses_prefetched_cache_without_blocking_on_missing_asset() {
+        const SHIRT_ID: u64 = 999_001_001;
+        const FACE_ID: u64 = 999_001_002;
+        const SHIRT_XML: &[u8] = br#"<roblox version="4">
+  <Item class="Shirt" referent="RBX0">
+    <Properties>
+      <string name="Name">Shirt</string>
+      <Content name="ShirtTemplate"><url>rbxassetid://123456</url></Content>
+    </Properties>
+  </Item>
+</roblox>"#;
+        const FACE_XML: &[u8] = br#"<roblox version="4">
+  <Item class="Decal" referent="RBX0">
+    <Properties>
+      <string name="Name">face</string>
+      <Content name="Texture"><url>rbxassetid://654321</url></Content>
+    </Properties>
+  </Item>
+</roblox>"#;
+        crate::runtime::domains::avatar::web::seed_asset_for_test(SHIRT_ID, SHIRT_XML.to_vec());
+        crate::runtime::domains::avatar::web::seed_asset_for_test(FACE_ID, FACE_XML.to_vec());
+
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let desc = d.dom.insert(
+            root,
+            InstanceBuilder::new("HumanoidDescription")
+                .with_name("Desc")
+                .with_property("Shirt", Variant::Int64(SHIRT_ID as i64))
+                .with_property("Face", Variant::Int64(FACE_ID as i64)),
+        );
+        let model = d.dom.insert(root, InstanceBuilder::new("Model").with_name("Char"));
+        d.dom.insert(model, InstanceBuilder::new("Part").with_name("Head"));
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        dress_clothing_from_description(&rt.lua, model, desc).unwrap();
+
+        let w = world(&rt.lua).unwrap();
+        let doc = w.d();
+        let shirt = doc.find_named(model, "Shirt").expect("Shirt must be inserted from seeded cache");
+        assert_eq!(
+            doc.prop(shirt, "ShirtTemplate"),
+            Some(Variant::ContentId(rbx_types::ContentId::from("rbxassetid://123456")))
+        );
+        let head = doc.find_named(model, "Head").unwrap();
+        let face = doc.find_named(head, "face").expect("face Decal must be inserted from seeded cache");
+        assert_eq!(
+            doc.prop(face, "Texture"),
+            Some(Variant::ContentId(rbx_types::ContentId::from("rbxassetid://654321")))
+        );
     }
 }

@@ -730,6 +730,7 @@ side {
     pub abs_scan: u64,
     pub abs_dirty: rustc_hash::FxHashSet<Ref>,
     pub(crate) scroll_pos_dirty: rustc_hash::FxHashSet<Ref>,
+    pub(crate) child_layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub abs_all: bool,
     pub(crate) layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub(crate) styled_layout_marks: Vec<doc::Mark>,
@@ -739,15 +740,21 @@ side {
     /// objects again (a game's marquee poll: 277 labels every 0.5 s,
     /// most in hidden menus) laid each one out again on every read.
     /// `abs_memo_key`: what they all depend on (the view, the device, the
-    /// text faces). `abs_stamps`: when each object (or what it lays out)
-    /// last changed, by `abs_clock`. `abs_epoch` moves with the journal and
-    /// the drawn layout (`abs_epoch_key`); a read kept in the current one
-    /// is not checked again. `abs_holders`: the non-GUI objects on the way
-    /// up of a kept read (a Folder, a Model holding frames).
+    /// text faces). `abs_stamps`: when each object's own box last changed,
+    /// by `abs_clock`. `abs_child_stamps`: when a container's children-only
+    /// layout (UIListLayout/UIGridLayout/UIPadding/CanvasPosition) last
+    /// changed without altering the container's own box. `abs_epoch` moves
+    /// with the journal and the drawn layout (`abs_epoch_key`); a read kept
+    /// in the current one is not checked again. `abs_holders`: the non-GUI
+    /// objects on the way up of a kept read (a Folder, a Model holding frames).
     pub(crate) abs_memo: rustc_hash::FxHashMap<Ref, ext::AbsMemo>,
     pub(crate) abs_memo_key: Option<ext::AbsMemoKey>,
     pub(crate) abs_stamps: rustc_hash::FxHashMap<Ref, u64>,
+    pub(crate) abs_child_stamps: rustc_hash::FxHashMap<Ref, u64>,
     pub(crate) abs_clock: u64,
+    /// Monotonic counter incremented once per `step_timers` frame so domain
+    /// polling (e.g. `web_social_http`) can pace burst completions per step.
+    pub(crate) step_seq: u64,
     pub(crate) abs_epoch: u64,
     pub(crate) abs_epoch_key: (u64, u64),
     pub(crate) abs_holders: rustc_hash::FxHashSet<Ref>,
@@ -2250,6 +2257,10 @@ fn fixed_dt_env() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_FIXED_DT").is_some_and(|v| !v.is_empty()))
 }
 
+pub(crate) fn fixed_dt_env_active() -> bool {
+    fixed_dt_env()
+}
+
 pub fn world(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, World>> {
     lua.app_data_mut::<World>()
         .ok_or_else(|| rt_err("the play session has ended"))
@@ -2420,6 +2431,7 @@ impl World {
             abs_scan: 0,
             abs_dirty: Default::default(),
             scroll_pos_dirty: Default::default(),
+            child_layout_dirty: Default::default(),
             abs_all: true,
             layout_dirty: Default::default(),
             styled_layout_marks: Vec::new(),
@@ -2428,7 +2440,9 @@ impl World {
             abs_memo: Default::default(),
             abs_memo_key: None,
             abs_stamps: Default::default(),
+            abs_child_stamps: Default::default(),
             abs_clock: 0,
+            step_seq: 0,
             abs_epoch: 0,
             abs_epoch_key: (u64::MAX, u64::MAX),
             abs_holders: Default::default(),
@@ -2756,6 +2770,27 @@ impl World {
     /// and then `Selection.SelectionChanged:Connect(...)` must not observe its
     /// own preceding `Set`).
     pub fn fire_at_seq(&mut self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
+        let uname = if is_dyn_sig_name(name) {
+            // Defer lookup until after side effects below.
+            None
+        } else {
+            Some(ustr(name))
+        };
+        self.fire_at_seq_inner(r, name, uname, args, seq);
+    }
+
+    fn fire_key(&mut self, r: Ref, uname: rbx_dom_weak::Ustr, args: Vec<Value>) {
+        self.fire_at_seq_inner(r, uname.as_str(), Some(uname), args, self.conn_seq);
+    }
+
+    fn fire_at_seq_inner(
+        &mut self,
+        r: Ref,
+        name: &str,
+        uname: Option<rbx_dom_weak::Ustr>,
+        args: Vec<Value>,
+        seq: u64,
+    ) {
         rustudio_core::telemetry::fired(name);
         actor_scheduler::multicast(self, r, name, &args);
         if name == "Changed" || name.starts_with("Tag") {
@@ -2776,14 +2811,12 @@ impl World {
         if !self.listening.contains(&r) {
             return;
         }
-        let uname = if is_dyn_sig_name(name) {
-            // Nothing connected to or waits on a name with no slot.
-            match self.dyn_sigs.get(name) {
+        let uname = match uname {
+            Some(u) => u,
+            None => match self.dyn_sigs.get(name) {
                 Some(u) => u,
                 None => return,
-            }
-        } else {
-            ustr(name)
+            },
         };
         if !self.has_once.is_empty() && self.has_once.contains(&(r, uname)) {
             self.once_fired.insert((r, uname), seq);
@@ -2905,6 +2938,75 @@ impl World {
 pub fn memstats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_MEMSTATS").is_some())
+}
+
+/// Batch-resolves Lua userdata values for all `nodes` in a single subtree that
+/// share `ancestor_chain`, borrowing `Cache` and `World` once and checking
+/// ancestor protection once instead of walking up to DataModel per node.
+fn inst_values_subtree(lua: &Lua, nodes: &[Ref], ancestor_chain: &[Ref]) -> mlua::Result<Vec<Value>> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if domains::assets_cloud::scene::any_access_blocked(lua, nodes) {
+        return Err(rt_err(
+            "The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",
+        ));
+    }
+    let locked_key = rustudio_core::ukey!("RobloxLocked");
+    let mut c = cache(lua)?;
+    let w = lua.app_data_ref::<World>();
+    let d = w.as_ref().and_then(|w| w.doc.as_ref());
+    let chain_protected = d.is_some_and(|d| {
+        ancestor_chain
+            .iter()
+            .any(|&a| d.dom.get_by_ref(a).is_some_and(|i| security::is_hidden_service_class(&i.class)))
+    });
+    let mut out = Vec::with_capacity(nodes.len());
+    for &r in nodes {
+        if r.is_none() {
+            out.push(Value::Nil);
+            continue;
+        }
+        let slot = c.instance_slot(r);
+        let val = match c.weak.as_ref() {
+            Some(weak) => match weak.raw_get::<Value>(slot)? {
+                Value::UserData(u) => Value::UserData(u),
+                _ => {
+                    let u = new_inst_ud_with_doc(lua, d, r, chain_protected, locked_key)?;
+                    weak.raw_set(slot, u.clone())?;
+                    c.fresh.push(r);
+                    Value::UserData(u)
+                }
+            },
+            None => Value::UserData(new_inst_ud_with_doc(lua, d, r, chain_protected, locked_key)?),
+        };
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn new_inst_ud_with_doc(
+    lua: &Lua,
+    d: Option<&Document>,
+    r: Ref,
+    chain_protected: bool,
+    locked_key: rbx_dom_weak::Ustr,
+) -> mlua::Result<AnyUserData> {
+    let (class, protected) = match d.and_then(|d| d.dom.get_by_ref(r)) {
+        Some(inst) => {
+            let prot = chain_protected
+                || security::is_hidden_service_class(&inst.class)
+                || matches!(inst.properties.get(&locked_key), Some(Variant::Bool(true)));
+            (inst.class, prot)
+        }
+        None => (rbx_dom_weak::Ustr::default(), false),
+    };
+    let inline = if protected { rbx_dom_weak::Ustr::default() } else { class };
+    if !class.is_empty() && !is_instance_class(class) {
+        lua.create_userdata(LObj(r, inline))
+    } else {
+        lua.create_userdata(LInst(r, inline))
+    }
 }
 
 /// The Lua value for an instance (one userdata per instance, so `==` and
@@ -7556,15 +7658,7 @@ fn fire_parent_signals_fast(
         (ol, nl, leaving, server, watched, root, fires_any, starts_any, needs_child_base, needs_property)
     };
     let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tagged_moved.is_empty();
-    let mut values: HashMap<Ref, Value> = HashMap::new();
-    let mut value_of = |d: Ref| -> mlua::Result<Value> {
-        if let Some(v) = values.get(&d) {
-            return Ok(v.clone());
-        }
-        let v = inst_value(lua, d)?;
-        values.insert(d, v.clone());
-        Ok(v)
-    };
+    let mut values: rustc_hash::FxHashMap<Ref, Value> = rustc_hash::FxHashMap::default();
     let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     if busy {
@@ -7600,30 +7694,55 @@ fn fire_parent_signals_fast(
         } else {
             descendants
         };
-        let tag_map: HashMap<Ref, &[String]> = if tagged_moved.is_empty() {
-            HashMap::new()
+        let node_vals = inst_values_subtree(lua, nodes, new_chain)?;
+        if !watched && !needs_child_base && !leaving {
+            // Avoid populating `values` when nothing below needs it.
+        } else {
+            values.reserve(nodes.len());
+            for (&d, v) in nodes.iter().zip(&node_vals) {
+                values.insert(d, v.clone());
+            }
+        }
+        let tag_map: rustc_hash::FxHashMap<Ref, &[String]> = if tagged_moved.is_empty() {
+            rustc_hash::FxHashMap::default()
         } else {
             tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect()
         };
-        for &d in nodes {
-            for &a in old_listen.as_slice() {
+        let old_slice = old_listen.as_slice();
+        let new_slice = new_listen.as_slice();
+        if !old_slice.is_empty() {
+            fires.reserve(nodes.len() * old_slice.len());
+        }
+        if !new_slice.is_empty() {
+            add_fires.reserve(nodes.len() * new_slice.len());
+        }
+        for (&d, v) in nodes.iter().zip(&node_vals) {
+            for &a in old_slice {
                 if leaving && server && d == r && a == old {
                     continue;
                 }
-                fires.push((a, "DescendantRemoving".into(), value_of(d)?));
+                fires.push((a, std::borrow::Cow::Borrowed("DescendantRemoving"), v.clone()));
             }
-            for &a in new_listen.as_slice() {
-                add_fires.push((a, "DescendantAdded".into(), value_of(d)?));
+            for &a in new_slice {
+                add_fires.push((a, std::borrow::Cow::Borrowed("DescendantAdded"), v.clone()));
             }
             if let (Some(cs), Some(tags)) = (cs, tag_map.get(&d)) {
                 let tags: &[String] = tags;
                 let (ev, out) = if now_in { ("TagAdded:", &mut add_fires) } else { ("TagRemoved:", &mut fires) };
                 for t in tags {
-                    out.push((cs, format!("{ev}{t}").into(), value_of(d)?));
+                    out.push((cs, format!("{ev}{t}").into(), v.clone()));
                 }
             }
         }
     }
+    let mut value_of = |d: Ref| -> mlua::Result<Value> {
+        if let Some(v) = values.get(&d) {
+            return Ok(v.clone());
+        }
+        let v = inst_value(lua, d)?;
+        values.insert(d, v.clone());
+        Ok(v)
+    };
     let mut watch_out: Vec<(Ref, String, Value)> = Vec::new();
     let mut watch_in: Vec<(Ref, String, Value)> = Vec::new();
     if watched && (was_in || now_in) {
@@ -7697,8 +7816,16 @@ fn fire_parent_signals_fast(
         }
     }
     if old.is_some() {
+        let k_dr = rustudio_core::ukey!("DescendantRemoving");
+        if w.signal_mode == signal_timing::SignalMode::Deferred && !w.hold_events && !w.drop_deferred {
+            w.events.reserve(fires.len());
+        }
         for (a, name, v) in fires {
-            w.fire(a, &name, vec![v]);
+            if name.as_ref() == "DescendantRemoving" {
+                w.fire_key(a, k_dr, vec![v]);
+            } else {
+                w.fire(a, &name, vec![v]);
+            }
         }
         for (a, name, v) in watch_out {
             w.fire(a, &name, vec![v]);
@@ -7714,8 +7841,16 @@ fn fire_parent_signals_fast(
         }
     }
     if new_parent.is_some() {
+        let k_da = rustudio_core::ukey!("DescendantAdded");
+        if w.signal_mode == signal_timing::SignalMode::Deferred && !w.hold_events && !w.drop_deferred {
+            w.events.reserve(add_fires.len());
+        }
         for (a, name, v) in add_fires {
-            w.fire(a, &name, vec![v]);
+            if name.as_ref() == "DescendantAdded" {
+                w.fire_key(a, k_da, vec![v]);
+            } else {
+                w.fire(a, &name, vec![v]);
+            }
         }
         for (a, name, v) in watch_in {
             w.fire(a, &name, vec![v]);
@@ -7895,7 +8030,7 @@ fn store_prop_in_world(
             }
         }
     }
-    let is_float_val = matches!(
+    let is_eq_skippable = matches!(
         v,
         Variant::Float32(_)
             | Variant::Float64(_)
@@ -7905,8 +8040,18 @@ fn store_prop_in_world(
             | Variant::CFrame(_)
             | Variant::UDim(_)
             | Variant::UDim2(_)
-    );
-    if is_float_val {
+            | Variant::Bool(_)
+            | Variant::Int32(_)
+            | Variant::Int64(_)
+            | Variant::Enum(_)
+            | Variant::String(_)
+            | Variant::ColorSequence(_)
+            | Variant::NumberSequence(_)
+    ) && !name.ends_with("Content")
+        && name != "FontFace"
+        && name != "ScreenInsets"
+        && doc::content_twin(name).is_none();
+    if is_eq_skippable {
         let existing_prop = w.d().prop_key(r, key);
         if existing_prop.as_ref() == Some(&v) {
             return Ok(());
@@ -8565,6 +8710,19 @@ pub(crate) fn note_script_prop(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, o
 fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result<()> {
     let mut w = world(lua)?;
     let key = rustudio_core::ukey!("Attributes");
+    // Check unchanged attribute via immutable borrow before touching `w.dm()`.
+    {
+        let Some(inst) = w.d().dom.get_by_ref(r) else {
+            return Err(rt_err("the Instance no longer exists"));
+        };
+        let same = match inst.properties.get(&key) {
+            Some(Variant::Attributes(a)) => a.get(name) == var.as_ref(),
+            _ => var.is_none(),
+        };
+        if same {
+            return Ok(());
+        }
+    }
     let record_edit = w.mode == RunMode::Edit && w.d().records_change(r);
     let old_prop = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
@@ -8575,11 +8733,6 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
             Some(Variant::Attributes(a)) => a,
             _ => &empty,
         };
-        // The value it already has: nothing changes and nothing fires
-        // (Roblox fires AttributeChanged only on a change).
-        if old.get(name) == var.as_ref() {
-            return Ok(());
-        }
         if !record_edit {
             if let Some(var) = var {
                 match inst.properties.get_mut(&key) {
@@ -9931,6 +10084,23 @@ fn arg_str_lua(lua: &Lua, args: &MultiValue, i: usize) -> mlua::Result<String> {
     string_param(lua, &v, i, true, args.len())
 }
 
+/// Zero-allocation fast path for `arg_str_lua` when argument `i` is a valid UTF-8 Lua string.
+fn with_arg_str_lua<T>(
+    lua: &Lua,
+    args: &MultiValue,
+    i: usize,
+    f: impl FnOnce(&str) -> mlua::Result<T>,
+) -> mlua::Result<T> {
+    if let Some(Value::String(s)) = args.get(i) {
+        let b = s.as_bytes();
+        if let Ok(t) = std::str::from_utf8(&b) {
+            return f(t);
+        }
+    }
+    let owned = arg_str_lua(lua, args, i)?;
+    f(&owned)
+}
+
 /// GetDescendants follows a recursive GetChildren walk. Keep slices of
 /// pending siblings rather than copying every child into a second stack.
 /// Both the bulk namecall and the general method must use this order.
@@ -9983,13 +10153,17 @@ fn children_of(lua: &Lua, r: Ref) -> mlua::Result<Vec<Ref>> {
 }
 
 fn list(lua: &Lua, refs: Vec<Ref>) -> mlua::Result<Table> {
-    if domains::assets_cloud::scene::any_access_blocked(lua, &refs) {
+    list_slice(lua, &refs)
+}
+
+fn list_slice(lua: &Lua, refs: &[Ref]) -> mlua::Result<Table> {
+    if domains::assets_cloud::scene::any_access_blocked(lua, refs) {
         return Err(rt_err("The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)"));
     }
     let t = lua.create_table_with_capacity(refs.len(), 0)?;
     let mut c = cache(lua)?;
     let weak = c.weak.clone();
-    for (i, r) in refs.into_iter().enumerate() {
+    for (i, &r) in refs.iter().enumerate() {
         if r.is_none() {
             t.raw_set(i + 1, Value::Nil)?;
             continue;
@@ -11082,13 +11256,34 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         (order, listens, item_changed)
     };
     // (a Tool leaving the LocalPlayer's Character with it: cas_tool_event)
+    let cas_candidates: Vec<(usize, Ref, Ref)> = {
+        let w = world(lua)?;
+        if w.side == Side::Client {
+            let char_ref = w.local_character().or(w.cas_character);
+            if let Some(ch) = char_ref {
+                let d = w.d();
+                let mut out = Vec::new();
+                for (idx, &(desc_r, parent_r)) in order.iter().enumerate() {
+                    if parent_r == ch && d.dom.get_by_ref(desc_r).is_some_and(|i| doc::is_a(&i.class, "Tool")) {
+                        out.push((idx, desc_r, parent_r));
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    };
     let mut cas: Vec<Option<(Ref, Value)>> = Vec::new();
-    if world(lua)?.side == Side::Client {
-        for (d, p) in &order {
-            cas.push(cas_tool_event(lua, *d, *p)?);
+    if !cas_candidates.is_empty() {
+        cas.resize(order.len(), None);
+        for (idx, desc_r, parent_r) in cas_candidates {
+            cas[idx] = cas_tool_event(lua, desc_r, parent_r)?;
         }
     }
-    let any_cas = cas.iter().any(Option::is_some);
+    let any_cas = !cas.is_empty() && cas.iter().any(Option::is_some);
     if !item_changed && !any_cas && !listens.iter().any(|x| *x) {
         return Ok(order);
     }
@@ -11550,24 +11745,23 @@ fn call_method_routed(
             one(prop_get(lua, this, &class, key)?.unwrap_or(Value::Nil))
         }
         "FindFirstChild" => {
-            let n = arg_str_lua(lua, &args, 1)?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
-            let r = if rec {
-                find_named_descendant(lua, this, &n)?
-            } else {
-                find_named_child(lua, this, &n)?
-            };
+            let r = with_arg_str_lua(lua, &args, 1, |n| {
+                if rec {
+                    find_named_descendant(lua, this, n)
+                } else {
+                    find_named_child(lua, this, n)
+                }
+            })?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstChildOfClass" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            let r = find_child(lua, this, |i| i.class == c.as_str(), false)?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_child(lua, this, |i| i.class == c, false))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstChildWhichIsA" => {
-            let c = arg_str_lua(lua, &args, 1)?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
-            let r = find_child(lua, this, |i| doc::is_a(&i.class, &c), rec)?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_child(lua, this, |i| doc::is_a(&i.class, c), rec))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstDescendant" => {
@@ -11575,23 +11769,40 @@ fn call_method_routed(
             Err(rt_err("FindFirstDescendant is not enabled"))
         }
         "FindFirstAncestor" => {
-            let n = arg_str_lua(lua, &args, 1)?;
-            let r = find_ancestor(lua, this, |i| i.name == n)?;
+            let r = with_arg_str_lua(lua, &args, 1, |n| find_ancestor(lua, this, |i| i.name == n))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstAncestorOfClass" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            let r = find_ancestor(lua, this, |i| i.class == c.as_str())?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_ancestor(lua, this, |i| i.class == c))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstAncestorWhichIsA" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            let r = find_ancestor(lua, this, |i| doc::is_a(&i.class, &c))?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_ancestor(lua, this, |i| doc::is_a(&i.class, c)))?;
             one(opt_ref_value(lua, r)?)
         }
         "GetChildren" => {
-            let kids = children_of(lua, this)?;
-            one(Value::Table(list(lua, kids)?))
+            let w = lua.app_data_ref::<World>().ok_or_else(|| rt_err("the play session has ended"))?;
+            let d = w.d();
+            let hide_core = d.dom.root_ref() == this && security::hides_core_services(lua);
+            let tbl = if hide_core {
+                let kids: Vec<Ref> = d
+                    .dom
+                    .get_by_ref(this)
+                    .map(|i| {
+                        i.children()
+                            .iter()
+                            .copied()
+                            .filter(|c| d.dom.get_by_ref(*c).is_none_or(|ci| !security::is_hidden_service_class(&ci.class)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                drop(w);
+                list(lua, kids)?
+            } else {
+                let slice = d.dom.get_by_ref(this).map_or(&[][..], |i| i.children());
+                list_slice(lua, slice)?
+            };
+            one(Value::Table(tbl))
         }
         "GetDescendants" => {
             let w = world(lua)?;
@@ -11600,8 +11811,8 @@ fn call_method_routed(
             one(Value::Table(list(lua, refs)?))
         }
         "IsA" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            one(Value::Boolean(doc::is_a(&class, &c)))
+            let ok = with_arg_str_lua(lua, &args, 1, |c| Ok(doc::is_a(&class, c)))?;
+            one(Value::Boolean(ok))
         }
         "IsDescendantOf" => {
             if args.len() < 2 {
@@ -11745,7 +11956,7 @@ fn call_method_routed(
             // Ref properties do (REE tools/parity/expected/datatype_edges.txt `clone-attribute`).
             {
                 let mut w = world(lua)?;
-                let key = ustr("Attributes");
+                let key = rustudio_core::ukey!("Attributes");
                 let holds_ref = |i: &rbx_dom_weak::Instance| {
                     matches!(i.properties.get(&key), Some(Variant::Attributes(a)) if a.iter().any(|(_, v)| matches!(v, Variant::Ref(_))))
                 };
@@ -11795,6 +12006,7 @@ fn call_method_routed(
                 // Cloning copies Content properties directly, outside store_prop.
                 // Gather their references during the existing Archivable walk.
                 let has_assets = w.editable_budget.has_assets();
+                let arch_key = rustudio_core::ukey!("Archivable");
                 let mut objects = Vec::new();
                 let skip: Vec<Ref> = w
                     .d()
@@ -11814,7 +12026,7 @@ fn call_method_routed(
                     .filter(|i| {
                         i.referent() != r
                             && (omitted_from_clone(i.class.as_str())
-                                || matches!(i.properties.get(&ustr("Archivable")), Some(Variant::Bool(false))))
+                                || matches!(i.properties.get(&arch_key), Some(Variant::Bool(false))))
                     })
                     .map(|i| i.referent())
                     .collect();
@@ -11885,17 +12097,16 @@ fn call_method_routed(
             one(Value::String(lua.create_string(&bytes)?))
         }
         "GetAttribute" => {
-            let n = arg_str_lua(lua, &args, 1)?;
             // Borrowed: only the one value is cloned (round 27: cloning the
             // whole map per call made GetAttribute 3.5 µs in Place A's nav build).
-            let v = {
+            let v = with_arg_str_lua(lua, &args, 1, |n| {
                 let w = world(lua)?;
                 let d = w.d();
-                match d.dom.get_by_ref(this).and_then(|i| i.properties.get(&rustudio_core::ukey!("Attributes"))) {
-                    Some(Variant::Attributes(a)) => a.get(n.as_str()).cloned(),
+                Ok(match d.dom.get_by_ref(this).and_then(|i| i.properties.get(&rustudio_core::ukey!("Attributes"))) {
+                    Some(Variant::Attributes(a)) => a.get(n).cloned(),
                     _ => None,
-                }
-            };
+                })
+            })?;
             one(match v {
                 Some(Variant::Ref(r)) => {
                     instance_handle::make_handle(lua, (!r.is_none()).then_some(r))?
@@ -11924,18 +12135,19 @@ fn call_method_routed(
             one(Value::Table(t))
         }
         "SetAttribute" => {
-            let n = arg_str_lua(lua, &args, 1)?;
-            if n.starts_with("RBX") && !security::has_roblox_script(lua) {
-                return Err(rt_err(format!(
-                    "Attempt to assign attribute {n}. CoreScript permission required"
-                )));
-            }
-            let var = attribute_value(&arg(&args, 2))?;
-            // (Server Authority's limits on the server come first, with
-            // Studio's 50-character message for a long name.)
-            check_server_attribute_limits(lua, this, &n, var.as_ref())?;
-            check_attribute_name(&n)?;
-            set_attr(lua, this, &n, var)?;
+            with_arg_str_lua(lua, &args, 1, |n| {
+                if n.starts_with("RBX") && !security::has_roblox_script(lua) {
+                    return Err(rt_err(format!(
+                        "Attempt to assign attribute {n}. CoreScript permission required"
+                    )));
+                }
+                let var = attribute_value(&arg(&args, 2))?;
+                // (Server Authority's limits on the server come first, with
+                // Studio's 50-character message for a long name.)
+                check_server_attribute_limits(lua, this, n, var.as_ref())?;
+                check_attribute_name(n)?;
+                set_attr(lua, this, n, var)
+            })?;
             none()
         }
         "GetPropertyChangedSignal" => {
@@ -16773,9 +16985,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let _flush = crate::float_mode::FloatFlushGuard::enter();
         let lua = &self.lua;
         let (now, realtime) = {
-            let Some(w) = lua.app_data_ref::<World>() else {
+            let Some(mut w) = lua.app_data_mut::<World>() else {
                 return;
             };
+            w.step_seq = w.step_seq.wrapping_add(1).max(1);
             (w.time, w.realtime)
         };
         // RUSTUDIO_FIXED_DT Play (test runs): no wall clock in what resumes when.
