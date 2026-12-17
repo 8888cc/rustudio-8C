@@ -729,10 +729,12 @@ side {
     /// one (`ext::abs_now`). `abs_all`: the journal lost track, all may.
     pub abs_scan: u64,
     pub abs_dirty: rustc_hash::FxHashSet<Ref>,
+    pub(crate) scroll_pos_dirty: rustc_hash::FxHashSet<Ref>,
     pub abs_all: bool,
     pub(crate) layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub(crate) styled_layout_marks: Vec<doc::Mark>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
+    pub(crate) read_layout_text_gen: u64,
     /// something they depend on changes: a script reading the same undrawn
     /// objects again (a game's marquee poll: 277 labels every 0.5 s,
     /// most in hidden menus) laid each one out again on every read.
@@ -2417,10 +2419,12 @@ impl World {
             layout_content: Default::default(),
             abs_scan: 0,
             abs_dirty: Default::default(),
+            scroll_pos_dirty: Default::default(),
             abs_all: true,
             layout_dirty: Default::default(),
             styled_layout_marks: Vec::new(),
             read_layout: Default::default(),
+            read_layout_text_gen: 0,
             abs_memo: Default::default(),
             abs_memo_key: None,
             abs_stamps: Default::default(),

@@ -6565,6 +6565,100 @@ mod layout_tests {
         out.textures_delta.clear();
     }
 
+    /// UIShadow `Spread` is total box growth (`0.5 * spread` per side) and clamps
+    /// `UICorner` radii (e.g. `UDim.new(1, 0)` circular badge) before expanding.
+    /// Verifies both `Scale` and `Offset` `BlurRadius`/`Spread` + `Transparency`
+    /// on outer and inset shadows.
+    #[test]
+    fn ui_shadow_spread_half_per_side_and_scale_offset() {
+        use rbx_dom_weak::types::Color3;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+
+        // 1. Circular 40x40 badge (UICorner(1,0)) with Scale BlurRadius=0.3 (12 px) and
+        //    Scale Spread=(0.5, 0.5) (20 px total -> +10 px/side -> 60x60 base, +18 px blur -> 96x96 outer).
+        let badge = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40))));
+        doc.dom.insert(badge, InstanceBuilder::new("UICorner")
+            .with_property("CornerRadius", UDim::new(1.0, 0)));
+        doc.dom.insert(badge, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.3, 0))
+            .with_property("Spread", UDim2::new(UDim::new(0.5, 0), UDim::new(0.5, 0)))
+            .with_property("Color", Color3::new(1.0, 0.42, 0.43))
+            .with_property("Transparency", 0.25f32));
+
+        // 2. Sharp Offset Spread=(0, 20, 0, 10) on 100x60 frame -> 120x70 (+10x, +5y per side).
+        let off_frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 60))));
+        doc.dom.insert(off_frame, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 0))
+            .with_property("Spread", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 10)))
+            .with_property("Color", Color3::new(0.0, 0.0, 1.0))
+            .with_property("Transparency", 0.5f32));
+
+        // 3. Sharp Inset shadow with Offset Spread=(0, 20, 0, 20) on 100x100 frame:
+        //    hole shrinks by 10 px per side (80x80) instead of 20 px per side (60x60).
+        let inset_frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 500), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))));
+        doc.dom.insert(inset_frame, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 0))
+            .with_property("Spread", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+            .with_property("Inset", true)
+            .with_property("Color", Color3::new(0.0, 0.0, 0.0))
+            .with_property("Transparency", 0.0f32));
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 300.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let bounds = |it: &Item| it.shape.visual_bounding_rect();
+
+            // 1. Badge shadow: center (120, 120), outer radius = 20 + 10 + 18 = 48 -> [72, 168] x [72, 168].
+            let bsh = walk.items.iter().find(|it| (bounds(it).min.x - 72.0).abs() < 1.0).expect("badge shadow");
+            let bb = bounds(bsh);
+            assert!((bb.max.x - 168.0).abs() < 1.0 && (bb.min.y - 72.0).abs() < 1.0 && (bb.max.y - 168.0).abs() < 1.0, "expected 96x96 outer around badge, got {bb:?}");
+            let Shape::Mesh(bm) = &bsh.shape else { panic!("badge shadow mesh") };
+            let ba = bm.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!((ba as i32 - 191).abs() <= 2, "Transparency=0.25 -> alpha ~191, got {ba}");
+            // Inner circle radius = 30 - 18 = 12 (stays inside 20 px badge, NOT 22 px outside!).
+            let center = Pos2::new(120.0, 120.0);
+            let inner_r = bm.vertices.iter()
+                .filter(|v| v.uv.x > 0.99 && (v.pos - center).length() > 1.0)
+                .map(|v| (v.pos - center).length())
+                .fold(0.0f32, f32::max);
+            assert!((inner_r - 12.0).abs() < 0.5, "inner blur circle radius should be 12 px, got {inner_r}");
+
+            // 2. Offset Spread shadow: [300-10, 400+10] x [100-5, 160+5] = [290, 410] x [95, 165].
+            let osh = walk.items.iter().find(|it| (bounds(it).min.x - 290.0).abs() < 0.5).expect("offset spread shadow");
+            let ob = bounds(osh);
+            assert!((ob.max.x - 410.0).abs() < 0.5 && (ob.min.y - 95.0).abs() < 0.5 && (ob.max.y - 165.0).abs() < 0.5, "{ob:?}");
+            let Shape::Mesh(om) = &osh.shape else { panic!("offset shadow mesh") };
+            let oa = om.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!((oa as i32 - 128).abs() <= 2, "Transparency=0.5 -> alpha ~128, got {oa}");
+
+            // 3. Inset Spread shadow: border strip is 10 px thick (hole is [510, 590] x [110, 190]),
+            //    so no inset mesh triangle covers the center (550, 150) or (515, 150).
+            let inset_items: Vec<&Item> = walk.items.iter().filter(|it| (bounds(it).min.x - 500.0).abs() < 0.5 && (bounds(it).max.x - 600.0).abs() < 0.5).collect();
+            let ish = inset_items.last().expect("inset shadow");
+            let Shape::Mesh(im) = &ish.shape else { panic!("inset mesh") };
+            let hole_inner_x = im.vertices.iter()
+                .map(|v| v.pos.x)
+                .filter(|&x| x > 501.0 && x < 550.0)
+                .fold(f32::INFINITY, f32::min);
+            assert!((hole_inner_x - 510.0).abs() < 0.5, "inset hole starts at x=510 (10 px border), got {hole_inner_x}");
+        });
+        out.textures_delta.clear();
+    }
+
     /// UIStrokes on a TextLabel: the Border ones go round the box over the
     /// label's own text, ZIndex ascending, each as thick as it says; the
     /// Contextual one outlines the text under it, in its own transparency

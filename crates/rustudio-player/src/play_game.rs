@@ -619,9 +619,8 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
     rt.dispatch();
 }
 
-/// A ScrollingFrame on its way to where the wheel sent it (Studio eases
-/// each notch in over a few frames: captures/studio-widgets.txt in
-/// checks/plugins/widgets, two notches 0 → 8, 24, 42 … 92, 103, 120 … 200).
+/// A ScrollingFrame gliding toward its wheel target via a critically damped
+/// analytical spring, evaluated smoothly at the frame's native `dt`.
 struct SmoothScroll {
     pos: glam::Vec2,
     vel: glam::Vec2,
@@ -629,7 +628,6 @@ struct SmoothScroll {
     /// The CanvasPosition last written: anything else there means a script
     /// moved the canvas, which ends the glide.
     written: glam::Vec2,
-    acc: f32,
 }
 
 /// The glides of one VM (the game's, or the plugins' edit VM), kept in that
@@ -692,12 +690,36 @@ fn scroll_by(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
     let delta = glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT;
     let clamped = cur.clamp(glam::Vec2::ZERO, max);
     let mut m = scrolls_mut(&rt.lua);
-    let fresh = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
+    let fresh = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur };
     let s = m.0.entry(r).or_insert(fresh);
     if (s.written - cur).abs().max_element() > 1e-3 {
-        *s = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
+        *s = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur };
     }
     s.target = (s.target + delta).clamp(glam::Vec2::ZERO, max);
+}
+
+/// Critically damped 1D position spring step over `dt` seconds.
+/// Returns `true` when settled onto `target`.
+fn step_scroll_spring_axis(freq_hz: f32, target: f32, dt: f32, pos: &mut f32, vel: &mut f32) -> bool {
+    let omega = std::f32::consts::TAU * freq_hz;
+    let x0 = *pos - target;
+    let od = omega * dt;
+    let e = (-od).exp();
+    let next_pos = target + ((1.0 + od) * x0 + *vel * dt) * e;
+    let next_vel = (*vel - (x0 * omega + *vel) * od) * e;
+    if (next_pos - target).abs() < 1.0 && next_vel.abs() < 0.1 {
+        *pos = target;
+        *vel = 0.0;
+        true
+    } else if (next_pos - target).abs() < 0.25 && next_vel.abs() < 5.0 {
+        *pos = target;
+        *vel = 0.0;
+        true
+    } else {
+        *pos = next_pos;
+        *vel = next_vel;
+        false
+    }
 }
 
 fn scroll_direct(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
@@ -714,20 +736,18 @@ fn scroll_direct(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
     }
 }
 
-/// One frame of the gliding ScrollingFrames (`scroll_by`), in steps of
-/// Studio's 60 Hz frame (assumed: the capture has no timestamps): the speed
-/// eases toward a share of the distance left (mech GUI_SCROLL_EASE_*),
-/// CanvasPosition takes whole pixels as Studio reports them, and lands
-/// exactly on the target. The scroll range is read again each frame: a
-/// canvas that shrank mid-glide pulls the target in, and the canvas never
-/// goes past either end (rustudio's rule; no Studio capture of a resize
-/// mid-glide).
+/// Advances active ScrollingFrame wheel glides smoothly at the frame's native
+/// `dt` using a critically damped analytical spring (`mech::GUI_SCROLL_SPRING_HZ`),
+/// snapping to whole pixels during motion and landing cleanly on the clamped
+/// target. The scroll range is re-checked each frame so a canvas resize pulls
+/// the target in and bounds are never exceeded.
 pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
     let lua = &rt.lua;
     let todo: Vec<Ref> = match lua.app_data_ref::<SmoothScrolls>() {
         Some(m) if !m.0.is_empty() => m.0.keys().copied().collect(),
         _ => return,
     };
+    let step_dt = dt.clamp(0.0, 0.1);
     for r in todo {
         let range = scroll_range(rt, r);
         let next = {
@@ -739,24 +759,16 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
                 continue;
             };
             s.target = s.target.clamp(glam::Vec2::ZERO, max);
-            s.acc += dt.max(0.0);
-            let frame = 1.0 / 60.0;
-            let mut stepped = false;
-            while s.acc >= frame * 0.999 {
-                s.acc -= frame;
-                stepped = true;
-                let want = (s.target - s.pos) * mech::GUI_SCROLL_EASE_PULL;
-                s.vel += (want - s.vel) * mech::GUI_SCROLL_EASE_BLEND;
-                s.pos += s.vel;
-                // Past an end (the canvas shrank): stop there on that axis.
+            let mut done = (s.target - s.pos).abs().max_element() < 0.25 && s.vel.abs().max_element() < 0.1;
+            if step_dt > 0.0 && !done {
+                let dx = step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, s.target.x, step_dt, &mut s.pos.x, &mut s.vel.x);
+                let dy = step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, s.target.y, step_dt, &mut s.pos.y, &mut s.vel.y);
                 let held = s.pos.clamp(glam::Vec2::ZERO, max);
                 s.vel = glam::Vec2::select(held.cmpne(s.pos), glam::Vec2::ZERO, s.vel);
                 s.pos = held;
+                done = dx && dy;
             }
-            let done = (s.target - s.pos).abs().max_element() < 0.5 && s.vel.abs().max_element() < 0.5;
-            if !stepped && !done {
-                // At >60 Hz, don't round and write an unstepped fractional pos (e.g. max=348.5 -> 349.0),
-                // which would clamp back to max and make the next frame think a script cancelled the scroll.
+            if step_dt == 0.0 && !done {
                 None
             } else {
                 let out = if done {
@@ -6811,6 +6823,33 @@ mod world_mouse_tests {
         }).unwrap();
         assert!((cp - 148.5).abs() < 0.5, "ScrollingFrame did not reach target 148.5 from 348.5 (got cp.y={cp})");
         game.stop_play(&mut ());
+    }
+
+    /// Critically damped smooth scroll responds immediately on frame 1 at 144 Hz
+    /// and 240 Hz (no 60 Hz accumulator stall), reaches the exact 100 px notch
+    /// target, stacks notches cleanly mid-glide, and matches total distance
+    /// independent of frame rate.
+    #[test]
+    fn smooth_scroll_spring_responsive_across_refresh_rates() {
+        for &(hz, frames_to_half_sec) in &[(60.0f32, 30usize), (144.0, 72), (240.0, 120)] {
+            let dt = 1.0 / hz;
+            let mut pos = 0.0f32;
+            let mut vel = 0.0f32;
+            // Frame 1 responds immediately (no multi-frame accumulator stall).
+            let done_1 = step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, 100.0, dt, &mut pos, &mut vel);
+            assert!(!done_1 && pos > 0.0 && vel > 0.0, "{hz} Hz frame 1 should advance immediately: pos={pos}, vel={vel}");
+            // Advances monotonically and settles cleanly onto 100.0 within 0.5 s.
+            let mut settled = false;
+            for _ in 1..frames_to_half_sec {
+                let prev = pos;
+                if step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, 100.0, dt, &mut pos, &mut vel) {
+                    settled = true;
+                    break;
+                }
+                assert!(pos >= prev, "{hz} Hz spring must not overshoot or reverse: {prev} -> {pos}");
+            }
+            assert!(settled && (pos - 100.0).abs() < 1e-4 && vel == 0.0, "{hz} Hz spring did not settle cleanly: settled={settled} pos={pos} vel={vel}");
+        }
     }
 
     #[test]

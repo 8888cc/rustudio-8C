@@ -7293,7 +7293,15 @@ fn abs_start(w: &World, chain: &[Ref], root: Option<AbsBox>) -> AbsStart {
     let dirty_top = if w.abs_all {
         Some(chain.len() - 1)
     } else {
-        chain.iter().rposition(|x| w.abs_dirty.contains(x) || w.layout_dirty.contains(x))
+        let direct = chain.iter().rposition(|x| w.abs_dirty.contains(x) || w.layout_dirty.contains(x));
+        // A ScrollingFrame's CanvasPosition only shifts its descendants (`chain[1..]`),
+        // never its own box (`chain[0]`). `rposition` in `chain[1..]` yields `idx - 1`,
+        // so `from = dirty_top + 1` starts directly at that ScrollingFrame's drawn box.
+        let scroll = chain.get(1..).and_then(|anc| anc.iter().rposition(|x| w.scroll_pos_dirty.contains(x)));
+        match (direct, scroll) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     };
     let layout = &w.input.gui_layout;
     let drawn = |x: Ref| layout.get(&x).map(|b| AbsBox { pos: b.pos, size: b.size, rot: b.rot });
@@ -7824,6 +7832,12 @@ fn stamp_marks(w: &mut World, from: u64) {
     let props = layout_props();
     for mark in d.marks_since(from).unwrap_or_default() {
         match *mark {
+            doc::Mark::Prop(r, name) if name.as_str() == "CanvasPosition" => {
+                // CanvasPosition only shifts descendants of `r`, never `r`'s parent or siblings.
+                if d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d")) {
+                    abs_stamps.insert(r, clock);
+                }
+            }
             doc::Mark::Prop(r, name) if props.contains(&name) => {
                 let Some(i) = d.dom.get_by_ref(r) else { continue };
                 if doc::is_a(&i.class, "UIComponent") {
@@ -7863,13 +7877,24 @@ fn abs_scan(w: &mut World) {
     }
     let from = w.abs_scan;
     stamp_marks(w, from);
-    let World { doc, abs_dirty, abs_scan, abs_all, layout_dirty, read_layout, .. } = w;
+    let World { doc, abs_dirty, scroll_pos_dirty, abs_scan, abs_all, layout_dirty, read_layout, .. } = w;
     let d = doc.as_ref().expect("checked by World::d");
     if let Some(marks) = d.marks_since(*abs_scan) {
-        mark_layout_roots(d, marks, abs_dirty);
+        let props = layout_props();
         for mark in marks {
+            if let doc::Mark::Prop(r, name) = *mark {
+                if name.as_str() == "CanvasPosition" {
+                    // CanvasPosition never invalidates ReadLayout (slots, extents, scroll_geometry)
+                    // on `r` or its ancestors; only descendants' AbsolutePosition shifts.
+                    if d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d")) {
+                        scroll_pos_dirty.insert(r);
+                    }
+                    continue;
+                }
+            }
+            mark_layout_roots(d, std::slice::from_ref(mark), abs_dirty);
             let r = match *mark {
-                doc::Mark::Prop(r, name) if layout_props().contains(&name) => r,
+                doc::Mark::Prop(r, name) if props.contains(&name) => r,
                 doc::Mark::Tree(r) => r,
                 _ => continue,
             };
@@ -8103,15 +8128,24 @@ impl ContentDependencies {
         children: &[Ref],
         roots: &rustc_hash::FxHashSet<Ref>,
     ) -> bool {
-        self.parent != parent
+        if self.parent != parent
             || self.children != children
             || layout_ancestor_dirty(w.d(), roots, parent)
             || (!roots.is_empty() && children.iter().any(|r| roots.contains(r)))
             || self.widget_canvas.is_some_and(|(r, old)| old != drawn_box(w, r).map(|b| b.size))
-            || ((!w.input.gui_layout.is_empty() || !self.drawn.is_empty() || self.drawn_self.is_some())
-                && (drawn_box(w, lay) != self.drawn_self
-                    || !children.iter().filter_map(|&r| drawn_box(w, r).map(|b| (r, b)))
-                        .eq(self.drawn.iter().copied())))
+        {
+            return true;
+        }
+        let now_self = drawn_box(w, lay);
+        // When `content_size` reads the layout's own drawn size directly,
+        // scrolling shifts children's positions without changing `now_self.size`.
+        if let (Some(old), Some(now)) = (self.drawn_self, now_self) {
+            return old.size != now.size;
+        }
+        (!w.input.gui_layout.is_empty() || !self.drawn.is_empty() || self.drawn_self.is_some())
+            && (now_self != self.drawn_self
+                || !children.iter().filter_map(|&r| drawn_box(w, r).map(|b| (r, b)))
+                    .eq(self.drawn.iter().copied()))
     }
 
     fn capture(w: &World, lay: Ref, parent: Ref, children: &[Ref]) -> Self {
@@ -8179,11 +8213,19 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let mut layout_marks = Vec::new();
         let need_marks = !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty());
         let props = layout_props();
+        let mut non_scroll_layout_mark = false;
+        let is_non_scroll_layout = |m: &doc::Mark| match *m {
+            doc::Mark::Tree(_) => true,
+            doc::Mark::Prop(_, name) => props.contains(&name) && name.as_str() != "CanvasPosition",
+        };
         // The kept reads note what changed since the last look first (the
         // Layout reader holds those marks until it reads them below).
         let from = w.abs_scan;
         stamp_marks(&mut w, from);
         let ok = w.dm().visit_marks_for(doc::Reader::Layout, |m| {
+            if is_non_scroll_layout(m) {
+                non_scroll_layout_mark = true;
+            }
             if !need_marks {
                 return;
             }
@@ -8197,8 +8239,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             all = true;
         }
         let styled_marks = std::mem::take(&mut w.styled_layout_marks);
-        if need_marks && !styled_marks.is_empty() {
-            for m in styled_marks {
+        for m in styled_marks {
+            if is_non_scroll_layout(&m) {
+                non_scroll_layout_mark = true;
+            }
+            if need_marks {
                 match m {
                     doc::Mark::Tree(_) => layout_marks.push(m),
                     doc::Mark::Prop(_, name) if props.contains(&name) => layout_marks.push(m),
@@ -8206,20 +8251,38 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        let text_gen = crate::gui::text_measure_gen();
+        let text_gen_changed = w.read_layout_text_gen != text_gen;
+        w.read_layout_text_gen = text_gen;
+        // Preserve `read_layout` across CanvasPosition-only scroll ticks so
+        // ScrollingFrames keep their cached grid/list slots and scroll geometry.
+        let clear_read_layout = all
+            || w.abs_all
+            || non_scroll_layout_mark
+            || text_gen_changed
+            || !w.layout_dirty.is_empty()
+            || !w.abs_dirty.is_empty();
         // script reads still detect any mutations that happen after it.
         // (The kept reads are checked again against the cleared marks.)
         w.abs_scan = w.d().journal_end();
         w.abs_dirty.clear();
+        w.scroll_pos_dirty.clear();
         w.layout_dirty.clear();
-        w.read_layout.clear();
+        if clear_read_layout {
+            w.read_layout.clear();
+        }
         w.abs_all = false;
-        w.abs_epoch += 1;
+        let layout_updated = w.input.gui_layout_gen == 0 || w.input.gui_layout_gen != w.layout_gen_seen;
+        if clear_read_layout || !layout_marks.is_empty() || layout_updated {
+            w.abs_epoch += 1;
+        }
+        let only_canvas_pos = !all && !non_scroll_layout_mark && !layout_marks.is_empty();
         let mut roots = rustc_hash::FxHashSet::default();
         let mut scroll_roots = rustc_hash::FxHashSet::default();
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
             // Rotation and CanvasPosition never affect ScrollingFrame
-            // AbsoluteCanvasSize / AbsoluteWindowSize.
+            // AbsoluteCanvasSize / AbsoluteWindowSize or layout AbsoluteContentSize.
             let affects_scroll = |m: &doc::Mark| {
                 !matches!(m, doc::Mark::Prop(_, name) if matches!(name.as_str(), "Rotation" | "CanvasPosition"))
             };
@@ -8241,7 +8304,6 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // new drawn layout, no layout-relevant marks, and no new listeners has
         // nothing to check. Tests that insert into `gui_layout` directly leave
         // `gui_layout_gen == 0` and always run the full pass.
-        let layout_updated = w.input.gui_layout_gen == 0 || w.input.gui_layout_gen != w.layout_gen_seen;
         w.layout_gen_seen = w.input.gui_layout_gen;
         if !all && !layout_updated && roots.is_empty() && w.listen_new.is_empty() {
             return Ok(());
@@ -8259,8 +8321,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // walking up from each GUI read every one of its ancestors from the
         // tree (13 % of that game's gameplay thread). Roots too large to walk
         // within that many refs fall back to shared upward walks.
+        // Skip the subtree walk on CanvasPosition-only ticks when every listened
+        // GUI is already drawn (CanvasPosition never changes TextBounds).
+        let skip_under_for_scroll = only_canvas_pos && laid.len() == w.gui_listening.len();
         let scope = rustudio_core::bench::scope("lc_under");
-        let under = if all || roots.is_empty() {
+        let under = if all || roots.is_empty() || skip_under_for_scroll {
             None
         } else {
             under_roots(w.d(), &roots, w.gui_listening.len())
@@ -8279,12 +8344,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 let newly_laid = laid.insert(r);
-                let box_changed = w.abs_seen.get(&r) != Some(&now);
+                let prev = w.abs_seen.get(&r).copied();
+                let box_changed = prev != Some(now);
+                let size_changed = prev.is_none_or(|p| p.size != now.size);
                 if box_changed {
                     boxes.push((r, Some(now)));
                 }
                 if w.text_listening.contains(&r)
-                    && (box_changed
+                    && ((if only_canvas_pos { size_changed } else { box_changed })
                         || newly_laid
                         || all
                         || w.input.gui_layout_gen == 0
@@ -8295,30 +8362,28 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                             .get(&r)
                             .and_then(|b| b.text)
                             .is_some_and(|t| w.text_seen.get(&r) != Some(&t))
-                        || match &under {
-                            Some(under) => under.contains(&r),
-                            None => !roots.is_empty() && dirty_memo.check(w.d(), &roots, r),
-                        })
+                        || (!only_canvas_pos
+                            && match &under {
+                                Some(under) => under.contains(&r),
+                                None => !roots.is_empty() && dirty_memo.check(w.d(), &roots, r),
+                            }))
                 {
                     texts.push(r);
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                if all
-                    || was_laid
-                    || listen_new.contains(&r)
-                    || match &under {
-                        Some(under) => under.contains(&r),
-                        None => dirty_memo.check(w.d(), &roots, r),
-                    }
-                {
+                let is_dirty = match &under {
+                    Some(under) => under.contains(&r),
+                    None => dirty_memo.check(w.d(), &roots, r),
+                };
+                if all || was_laid || listen_new.contains(&r) || is_dirty {
                     if undrawn_left == 0 {
                         deferred.push(r);
                         continue;
                     }
                     undrawn_left -= 1;
                     boxes.push((r, None));
-                    if w.text_listening.contains(&r) {
+                    if w.text_listening.contains(&r) && (!only_canvas_pos || was_laid || listen_new.contains(&r)) {
                         texts.push(r);
                     }
                 }
@@ -8461,8 +8526,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let scope = rustudio_core::bench::scope("lc_layouts");
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
-            all || roots.contains(r) || w.layout_content.get(r)
-                .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &roots))
+            all || scroll_roots.contains(r) || w.layout_content.get(r)
+                .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &scroll_roots))
         }).collect();
         for r in layouts {
             let (parent, children) = layout_parent_and_children(w.d(), r);
@@ -16693,5 +16758,175 @@ print("READY")
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "errors: {out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("BULK_MOVE_OK")), "missing ok: {out:?}");
+    }
+
+    /// CanvasPosition-only scroll ticks preserve `read_layout` (cached grid/list slots
+    /// and scroll geometry) while keeping `AbsolutePosition` reads, clamping,
+    /// `GetPropertyChangedSignal("AbsolutePosition")`, and resize invalidation exact.
+    /// Also benchmarks 60 scroll ticks on a 200-item `ScrollingFrame` grid.
+    #[test]
+    fn canvas_position_preserves_read_layout_and_keeps_signals_exact() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap_or_else(|| {
+            doc.dom.insert(root, InstanceBuilder::new("Players"))
+        });
+        let player = doc.dom.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        let pg = doc.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_property("IgnoreGuiInset", true));
+        let sf = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_name("GridScroll")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 40)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 420), UDim::new(0.0, 300)))
+                .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 2000)))
+                .with_property("ScrollBarThickness", 12i32),
+        );
+        let grid = doc.dom.insert(
+            sf,
+            InstanceBuilder::new("UIGridLayout")
+                .with_property("CellSize", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 80)))
+                .with_property("CellPadding", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10))),
+        );
+        let mut items = Vec::with_capacity(200);
+        for i in 0..200 {
+            let item = doc.dom.insert(
+                sf,
+                InstanceBuilder::new("Frame")
+                    .with_name(format!("Item{i}"))
+                    .with_property("LayoutOrder", i as i32),
+            );
+            items.push(item);
+        }
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().unwrap();
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.input.view_size = [1280.0, 720.0];
+            w.input.gui_layout_gen = 1;
+            // Seed drawn boxes for ScreenGui, ScrollingFrame, and UIGridLayout.
+            w.input.gui_layout.insert(sg, crate::gui::GuiBox { pos: [0.0, 0.0], size: [1280.0, 720.0], ..Default::default() });
+            w.input.gui_layout.insert(sf, crate::gui::GuiBox {
+                pos: [20.0, 40.0],
+                size: [420.0, 300.0],
+                canvas: Some([408.0, 2000.0]),
+                window: Some([408.0, 300.0]),
+                ..Default::default()
+            });
+            w.input.gui_layout.insert(grid, crate::gui::GuiBox { pos: [20.0, 40.0], size: [350.0, 4490.0], ..Default::default() });
+        }
+
+        // Connect GetPropertyChangedSignal("AbsolutePosition") on an undrawn child +
+        // GetPropertyChangedSignal("AbsoluteContentSize") on the UIGridLayout.
+        let sss = {
+            let w = world(&rt.lua).unwrap();
+            w.d().find_child(w.d().dom.root_ref(), "ServerScriptService").unwrap()
+        };
+        let scr = {
+            let mut w = world(&rt.lua).unwrap();
+            let src = r#"
+                local pg = game:GetService("Players"):FindFirstChild("LocalPlayer").PlayerGui
+                local sf = pg.ScreenGui.GridScroll
+                local item0 = sf.Item0
+                local grid = sf.UIGridLayout
+                shared.pos_fires = 0
+                shared.last_y = item0.AbsolutePosition.Y
+                shared.content_fires = 0
+                item0:GetPropertyChangedSignal("AbsolutePosition"):Connect(function()
+                    shared.pos_fires += 1
+                    shared.last_y = item0.AbsolutePosition.Y
+                end)
+                grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+                    shared.content_fires += 1
+                end)
+            "#;
+            w.dm().insert(sss, InstanceBuilder::new("Script").with_property("Source", src.to_string()))
+        };
+        rt.run_script(scr);
+        rt.step(1.0 / 60.0);
+        let errs = world(&rt.lua).unwrap().output.clone();
+        assert!(errs.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "script errors: {errs:?}");
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        // Reset initial mount signal count before measuring the 60 scroll ticks.
+        rt.lua.load("shared.pos_fires = 0; shared.content_fires = 0").exec().unwrap();
+
+        // Warm read_layout on ScrollingFrame (slots + scroll_geometry) via first child read.
+        let y0 = {
+            let mut w = world(&rt.lua).unwrap();
+            let b = abs_now(&mut w, items[0]);
+            assert!(w.read_layout.contains_key(&sf), "read_layout populated for sf");
+            assert_eq!(w.read_layout[&sf].slots.len(), 200, "all 200 grid slots cached");
+            b.pos[1]
+        };
+        assert!((y0 - 40.0).abs() < 0.5, "initial item0 y={y0}");
+
+        // Scroll 60 ticks via CanvasPosition writes + fire_layout_changes:
+        // read_layout[sf] must stay warm (never cleared/rebuilt), AbsolutePosition must
+        // shift identically, clamping must hold, and AbsolutePosition signal must fire!
+        let t0 = std::time::Instant::now();
+        for tick in 1..=60 {
+            let target_y = (tick * 10) as f32;
+            let u = rt.lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::new(0.0, target_y))).unwrap();
+            rt.set(sf, "CanvasPosition", Value::UserData(u));
+            fire_layout_changes(&rt.lua).unwrap();
+            rt.dispatch();
+            let w = world(&rt.lua).unwrap();
+            assert!(w.read_layout.contains_key(&sf), "read_layout cleared on scroll tick {tick}");
+            assert_eq!(w.read_layout[&sf].slots.len(), 200, "grid slots lost on tick {tick}");
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[bench] 200-item ScrollingFrame grid: 60 CanvasPosition ticks in {elapsed_ms:.2} ms ({:.3} ms/tick)", elapsed_ms / 60.0);
+
+        let (pos_fires, last_y, content_fires): (i64, f64, i64) = rt.lua.load("return shared.pos_fires, shared.last_y, shared.content_fires").eval().unwrap();
+        assert_eq!(pos_fires, 60, "AbsolutePosition signal must fire on every scroll tick");
+        assert!((last_y - (40.0 - 600.0)).abs() < 0.5, "item0 moved by -600 px: got {last_y}");
+        assert_eq!(content_fires, 0, "CanvasPosition must not fire AbsoluteContentSize");
+
+        // Compare against simulating the old per-tick read_layout.clear() nuke over 60 ticks.
+        let t_nuke = std::time::Instant::now();
+        for tick in 1..=60 {
+            world(&rt.lua).unwrap().read_layout.clear();
+            let target_y = (600 + tick * 10) as f32;
+            let u = rt.lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::new(0.0, target_y))).unwrap();
+            rt.set(sf, "CanvasPosition", Value::UserData(u));
+            fire_layout_changes(&rt.lua).unwrap();
+            rt.dispatch();
+        }
+        let nuke_ms = t_nuke.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[bench] 200-item ScrollingFrame grid: 60 ticks with read_layout.clear() in {nuke_ms:.2} ms ({:.3} ms/tick), speedup = {:.1}x", nuke_ms / 60.0, nuke_ms / elapsed_ms.max(1e-6));
+
+        // Clamping check: writing past max (2000 - 300 = 1700) clamps immediately.
+        let over = rt.lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::new(0.0, 9999.0))).unwrap();
+        rt.set(sf, "CanvasPosition", Value::UserData(over));
+        {
+            let w = world(&rt.lua).unwrap();
+            let cp = match w.d().prop(sf, "CanvasPosition") {
+                Some(Variant::Vector2(v)) => v.y,
+                other => panic!("unexpected CanvasPosition: {other:?}"),
+            };
+            assert!((cp - 1700.0).abs() < 0.5, "CanvasPosition should clamp to 1700, got {cp}");
+        }
+
+        // Non-scroll layout mutation (resizing sf) MUST invalidate read_layout so new geometry takes effect.
+        let old_basis = world(&rt.lua).unwrap().read_layout[&sf].basis;
+        let resized = rt.lua.create_userdata(crate::ltypes::LUDim2 {
+            x: crate::ltypes::LUDim { scale: 0.0, offset: 500 },
+            y: crate::ltypes::LUDim { scale: 0.0, offset: 300 },
+        }).unwrap();
+        rt.set(sf, "Size", Value::UserData(resized));
+        {
+            let mut w = world(&rt.lua).unwrap();
+            abs_scan(&mut w);
+            assert!(!w.read_layout.contains_key(&sf), "non-scroll Size mutation must invalidate read_layout");
+            let _ = abs_now(&mut w, items[0]);
+            let new_basis = w.read_layout.get(&sf).and_then(|l| l.basis);
+            assert_ne!(new_basis, old_basis, "re-populated read_layout must reflect resized ScrollingFrame");
+            assert!((new_basis.unwrap().0[0] - 500.0).abs() < 1.0, "expected resized 500 px width, got {new_basis:?}");
+        }
     }
 }

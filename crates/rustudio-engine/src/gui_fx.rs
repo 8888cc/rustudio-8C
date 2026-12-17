@@ -230,9 +230,10 @@ pub(super) fn shadow_attenuation(w: f32, h: f32, blur: f32) -> f32 {
     if blur <= 0.0 || !blur.is_finite() {
         return 1.0;
     }
-    let s2 = 0.5 * blur * std::f32::consts::SQRT_2;
-    let (lo, hi) = (w.min(h), w.max(h));
-    (erff(lo / (2.0 * s2)) * erff(hi / s2)).clamp(0.0, 1.0)
+    let s2 = std::f32::consts::SQRT_2;
+    let wx = erff(w * s2 / blur) * erff(w / (blur * s2));
+    let wy = erff(h * s2 / blur) * erff(h / (blur * s2));
+    (wx * wy).max(0.0).sqrt().clamp(0.0, 1.0)
 }
 
 /// Appends the tessellated blur band connecting `inner_pts` (`uv_inner`) to
@@ -626,13 +627,14 @@ impl Walk<'_, '_> {
             .into_iter()
             .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
             .filter(|c| boolp(d, *c, "Enabled", true) && !boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 0)
+            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 0)
             .collect();
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
+        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
         let short = rect.width().min(rect.height());
+        let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         let mut parent_hole: Option<Vec<Pos2>> = None;
         for sh in shadows {
             let a_prop = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
@@ -647,7 +649,9 @@ impl Walk<'_, '_> {
             let offset = egui::vec2(o[0] * rect.width() + o[1] * me.scale, o[2] * rect.height() + o[3] * me.scale);
             let sp = udim2(d, sh, "Spread");
             let spread = egui::vec2(sp[0] * rect.width() + sp[1] * me.scale, sp[2] * rect.height() + sp[3] * me.scale);
-            let base = rect.translate(offset).expand2(spread);
+            // Spread is total width/height growth, so each side expands by 0.5 * spread.
+            let half_spread = spread * 0.5;
+            let base = rect.translate(offset).expand2(half_spread);
             if base.width() <= 0.0 || base.height() <= 0.0 {
                 continue;
             }
@@ -661,9 +665,10 @@ impl Walk<'_, '_> {
                 continue;
             }
             let show_behind = boolp(d, sh, "ShowBehindParent", true);
-            let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, base));
-            let spread_min = spread.x.min(spread.y);
-            let base_radii = corner.map(|r| shadow_corner_radius(r, spread_min));
+            let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, outer_rect));
+            let half_spread_min = half_spread.x.min(half_spread.y);
+            let base_max_r = 0.5 * base.width().min(base.height());
+            let base_radii = host_corner.map(|r| shadow_corner_radius(r, half_spread_min).clamp(0.0, base_max_r));
             let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a_eff) };
 
             let mut mesh = if blur <= 0.0 {
@@ -692,7 +697,7 @@ impl Walk<'_, '_> {
             };
 
             if !show_behind {
-                let hole = parent_hole.get_or_insert_with(|| rounded_n_radii(rect, corner, SHADOW_CORNER_SEGS));
+                let hole = parent_hole.get_or_insert_with(|| rounded_n_radii(rect, host_corner, SHADOW_CORNER_SEGS));
                 mesh = subtract_convex_from_mesh(mesh, hole);
             }
             if let Some(gr) = &grad {
@@ -725,13 +730,14 @@ impl Walk<'_, '_> {
             .into_iter()
             .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
             .filter(|c| boolp(d, *c, "Enabled", true) && boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 0)
+            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 0)
             .collect();
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
+        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
         let short = rect.width().min(rect.height());
+        let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         for sh in shadows {
             let a_prop = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
             if a_prop <= 0.0 {
@@ -746,9 +752,12 @@ impl Walk<'_, '_> {
             let sp = udim2(d, sh, "Spread");
             let spread = egui::vec2(sp[0] * rect.width() + sp[1] * me.scale, sp[2] * rect.height() + sp[3] * me.scale);
             let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, rect));
-            let hole_rect = rect.translate(offset).shrink2(spread);
-            let spread_max = spread.x.max(spread.y);
-            let hole_radii = corner.map(|r| shadow_corner_radius(r, -spread_max));
+            // Spread is total width/height shrinkage on inset shadows (0.5 * spread per side).
+            let half_spread = spread * 0.5;
+            let hole_rect = rect.translate(offset).shrink2(half_spread);
+            let half_spread_max = half_spread.x.max(half_spread.y);
+            let hole_max_r = 0.5 * hole_rect.width().min(hole_rect.height()).max(0.0);
+            let hole_radii = host_corner.map(|r| shadow_corner_radius(r, -half_spread_max).clamp(0.0, hole_max_r));
             let collapsed_hole = hole_rect.width() <= 0.0 || hole_rect.height() <= 0.0;
             let a_eff = if collapsed_hole {
                 a_prop
@@ -761,12 +770,12 @@ impl Walk<'_, '_> {
             let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a_eff) };
 
             let mut mesh = if collapsed_hole {
-                fill_rounded_aa_mesh_radii(rect, corner, 0.0, None, egui::TextureId::default(), &|_| base_col, false)
+                fill_rounded_aa_mesh_radii(rect, host_corner, 0.0, None, egui::TextureId::default(), &|_| base_col, false)
             } else if blur <= 0.0 {
                 let hole_pts = rounded_n_radii(hole_rect, hole_radii, SHADOW_CORNER_SEGS);
                 let base_quad = uniform_rect_mesh(rect, egui::TextureId::default(), egui::epaint::WHITE_UV, base_col);
                 let m = subtract_convex_from_mesh(base_quad, &hole_pts);
-                clip_mesh_rounded(m, rect, corner)
+                clip_mesh_rounded(m, rect, host_corner)
             } else {
                 let lut_tex = self.shadow_lut_tex();
                 let mut m = Mesh::with_texture(lut_tex);
@@ -790,7 +799,7 @@ impl Walk<'_, '_> {
                     m.append(ext);
                 }
                 append_shadow_band(&mut m, &inner_pts, &outer_pts, uv_inner, uv_outer, base_col);
-                clip_mesh_rounded(m, rect, corner)
+                clip_mesh_rounded(m, rect, host_corner)
             };
 
             if let Some(gr) = &grad {
@@ -821,12 +830,12 @@ impl Walk<'_, '_> {
             .into_iter()
             .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
             .filter(|c| boolp(d, *c, "Enabled", true))
-            .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 1)
+            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 1)
             .collect();
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
+        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
         let short = box_rect.width().min(box_rect.height());
         for sh in shadows {
             let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
@@ -1812,5 +1821,9 @@ mod blur_tests {
         assert!((k - 0.6516).abs() < 0.002, "k={k}");
         // Huge blur on tiny box decays toward 0.
         assert!(shadow_attenuation(10.0, 10.0, 200.0) < 0.05);
+        // Non-square box uses symmetric geometric mean across width and height.
+        let rect_k = shadow_attenuation(200.0, 40.0, 40.0);
+        assert!((rect_k - 0.8072).abs() < 0.002, "rect_k={rect_k}");
+        assert!((shadow_attenuation(40.0, 200.0, 40.0) - rect_k).abs() < 1e-6);
     }
 }
