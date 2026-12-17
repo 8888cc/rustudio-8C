@@ -1139,6 +1139,7 @@ impl Input {
                     win.pending_mouse_moved = false;
                     win.pending_mouse_move_processed = false;
                     win.pending_uis_mouse.clear();
+                    win.pending_touch_input.clear();
                     win.pending_wheel.clear();
                     win.pending_wheel_processed = false;
                     win.pending_key_taps.clear();
@@ -1155,6 +1156,7 @@ impl Input {
                 mouse_moved,
                 mouse_move_processed,
                 mouse_buttons,
+                touch_input,
                 wheel,
                 wheel_processed,
                 key_taps,
@@ -1177,6 +1179,7 @@ impl Input {
                     std::mem::take(&mut win.pending_mouse_moved),
                     std::mem::take(&mut win.pending_mouse_move_processed),
                     std::mem::take(&mut win.pending_uis_mouse),
+                    std::mem::take(&mut win.pending_touch_input),
                     std::mem::take(&mut win.pending_wheel),
                     std::mem::take(&mut win.pending_wheel_processed),
                     std::mem::take(&mut win.pending_key_taps),
@@ -1192,6 +1195,7 @@ impl Input {
                     glam::Vec2::ZERO,
                     false,
                     false,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     false,
@@ -1218,7 +1222,7 @@ impl Input {
                 mouse_moved,
                 mouse_move_processed,
                 mouse_buttons,
-                touch_input: Vec::new(),
+                touch_input,
                 wheel,
                 wheel_processed,
                 menu_open: p.menu_open,
@@ -2922,7 +2926,8 @@ impl ThreadedPlay {
                         .then(|| std::mem::take(&mut win.pending_gui_layout));
                     if is_focused {
                         let kb = win.pending_keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
-                        let (mo, me, st, rst, lv, ti) = target_menu.unwrap_or_default();
+                        let (mo, me, st, rst, lv, mut ti) = target_menu.unwrap_or_default();
+                        ti.extend(std::mem::take(&mut win.pending_touch_input));
                         Some(ClientInputFrame {
                             keyboard: kb,
                             phys: win.phys.clone(),
@@ -2964,6 +2969,7 @@ impl ThreadedPlay {
                         win.pending_mouse_moved = false;
                         win.pending_mouse_move_processed = false;
                         win.pending_uis_mouse.clear();
+                        win.pending_touch_input.clear();
                         win.pending_wheel.clear();
                         win.pending_wheel_processed = false;
                         win.pending_key_taps.clear();

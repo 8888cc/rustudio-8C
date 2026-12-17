@@ -923,6 +923,7 @@ pub struct ClientWindowState {
     pub pending_mouse_moved: bool,
     pub pending_mouse_move_processed: bool,
     pub pending_uis_mouse: Vec<(u8, bool, bool)>,
+    pub pending_touch_input: Vec<(crate::touch::TouchEvent, bool)>,
     pub pending_wheel: Vec<f32>,
     pub pending_wheel_processed: bool,
     pub pending_key_taps: Vec<(egui::Key, bool)>,
@@ -980,6 +981,7 @@ impl ClientWindowState {
             pending_mouse_moved: false,
             pending_mouse_move_processed: false,
             pending_uis_mouse: Vec::new(),
+            pending_touch_input: Vec::new(),
             pending_wheel: Vec::new(),
             pending_wheel_processed: false,
             pending_key_taps: Vec::new(),
@@ -992,6 +994,7 @@ impl ClientWindowState {
         self.open = false;
         self.phys.clear();
         self.pending_keyboard = None;
+        self.pending_touch_input.clear();
         self.game_grab = None;
         self.cursor_hidden = false;
     }
@@ -7923,6 +7926,7 @@ impl Game {
                     std::mem::take(&mut win.pending_mouse_moved),
                     std::mem::take(&mut win.pending_mouse_move_processed),
                     std::mem::take(&mut win.pending_uis_mouse),
+                    std::mem::take(&mut win.pending_touch_input),
                     std::mem::take(&mut win.pending_wheel),
                     std::mem::take(&mut win.pending_wheel_processed),
                     std::mem::take(&mut win.pending_key_taps),
@@ -7938,6 +7942,7 @@ impl Game {
                     win.pending_mouse_moved = false;
                     win.pending_mouse_move_processed = false;
                     win.pending_uis_mouse.clear();
+                    win.pending_touch_input.clear();
                     win.pending_wheel.clear();
                     win.pending_wheel_processed = false;
                     win.pending_key_taps.clear();
@@ -7979,6 +7984,7 @@ impl Game {
             mouse_moved,
             mouse_move_processed,
             uis_mouse,
+            touch_input,
             wheel,
             wheel_processed,
             key_taps,
@@ -8013,6 +8019,7 @@ impl Game {
                 s.mouse_moved |= mouse_moved;
                 s.mouse_move_processed |= mouse_move_processed;
                 p.uis_mouse.extend(uis_mouse);
+                p.touch_input.extend(touch_input);
                 s.wheel.extend(wheel);
                 s.wheel_processed |= wheel_processed;
                 p.key_taps.extend(key_taps);
