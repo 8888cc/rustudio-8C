@@ -343,6 +343,22 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
                 deferred.push((r, target_name.to_string()));
                 continue;
             }
+            if target_name == "SolidMeshHolder" {
+                if let Variant::NetAssetRef(net) = value {
+                    let has_md2 = matches!(
+                        inst.properties.get(&rbx_dom_weak::ustr("MeshData2")),
+                        Some(Variant::SharedString(s)) if !s.data().is_empty()
+                    );
+                    if !has_md2 {
+                        if let Some(blob) = solid_mesh_to_csgmdl(net.data()) {
+                            if emitted.insert(rbx_dom_weak::ustr("MeshData2")) {
+                                props.push(("MeshData2".to_string(), PropValue::SharedString(blob)));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             match live_value(value, model) {
                 Some(value) => props.push((target_name.to_string(), value)),
                 None => skipped.push((r, format!("{}.{target_name}: its value has no Team Create form yet", path(doc, r)))),
@@ -371,6 +387,27 @@ fn same_default_value(default: &Variant, value: &Variant) -> bool {
     }
 }
 
+/// Converts a `SolidMeshHolder` (`SolidMesh` v0) payload into a `CSGMDL` v5
+/// blob (with tangents) for Team Create `MeshData2` replication while outbound
+/// `0xa5` `NetAssetRef` streaming is not yet implemented.
+fn solid_mesh_to_csgmdl(bytes: &[u8]) -> Option<Vec<u8>> {
+    let m = rustudio_core::mesh::parse(bytes).ok()?;
+    if m.positions.len() < 3 || m.positions.len() % 3 != 0 {
+        return None;
+    }
+    let default_col = [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0];
+    let mut tris = Vec::with_capacity(m.positions.len() / 3);
+    for (ti, tri) in m.positions.chunks_exact(3).enumerate() {
+        let c = m
+            .colors
+            .get(ti * 3)
+            .map(|v| [v.x, v.y, v.z])
+            .unwrap_or(default_col);
+        tris.push(([tri[0], tri[1], tri[2]], c));
+    }
+    rustudio_engine::runtime::domains::geometry::csg::csgmdl(&tris).ok()
+}
+
 /// Non-replicated `rbx_binary` serialization-only alias names that should not
 /// be sent directly in `NewObject` (canonical properties like `FormFactor` and
 /// `Attributes` still map through `writer::wire_name_for` when non-default).
@@ -391,6 +428,7 @@ fn is_materialized_default_base_prop(name: &str, value: &Variant) -> bool {
             "ModelMeshData" | "PhysicalConfigData" | "AeroMeshData" | "MeshData" | "MeshData2",
             Variant::SharedString(s),
         ) => s.data().is_empty(),
+        ("SolidMeshHolder", Variant::NetAssetRef(n)) => n.data().is_empty(),
         ("PrimaryPart", Variant::Ref(r)) => r.is_none(),
         ("NeedsPivotMigration", Variant::Bool(false)) => true,
         ("ModelMeshSize", Variant::Vector3(v)) => v.x == 0.0 && v.y == 0.0 && v.z == 0.0,
@@ -1839,4 +1877,34 @@ mod studio_parity_tests {
         ));
     }
 
+    #[test]
+    fn union_solid_mesh_holder_transcodes_to_valid_mesh_data2_for_team_create() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let holder = rustudio_core::mesh::encode_solid_mesh_holder(&[(
+            [glam::Vec3::ZERO, glam::Vec3::new(2.0, 0.0, 0.0), glam::Vec3::new(0.0, 2.0, 0.0)],
+            [1.0, 0.25, 0.25],
+        )])
+        .expect("encode SolidMeshHolder");
+        let u = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("UnionOperation")
+                .with_name("WallUnion")
+                .with_property("SolidMeshHolder", Variant::NetAssetRef(rbx_types::NetAssetRef::new(holder))),
+        );
+        let model = LiveModel::default();
+        let mut skipped = Vec::new();
+        let mut deferred = Vec::new();
+        let props = create_props(&doc, &model, u, &mut skipped, &mut deferred);
+        assert!(skipped.is_empty(), "unexpected skipped props: {skipped:?}");
+        let md2 = props
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("MeshData2", PropValue::SharedString(b)) => Some(b.as_slice()),
+                _ => None,
+            })
+            .expect("MeshData2 fallback should be emitted for Team Create");
+        assert!(!rustudio_core::mesh::csgmdl_missing_tangents(md2));
+        assert!(rustudio_core::mesh::parse(md2).is_ok());
+    }
 }

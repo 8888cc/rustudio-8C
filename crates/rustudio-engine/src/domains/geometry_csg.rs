@@ -707,7 +707,26 @@ pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
             out.extend_from_slice(&c.to_le_bytes());
         }
     }
-    out.extend_from_slice(&0u16.to_le_bytes()); // no tangents
+    out.extend_from_slice(&n.to_le_bytes());
+    if n > 0 {
+        out.extend_from_slice(&(n as u32 * 6).to_le_bytes());
+        for (&v, &t) in nrm.iter().zip(&tag) {
+            let base = match t {
+                1 => Vec3::NEG_Z,
+                2 => Vec3::NEG_X,
+                3 => Vec3::X,
+                4 => Vec3::Z,
+                5 => Vec3::X,
+                _ => Vec3::NEG_X,
+            };
+            let mut tan = base - v * base.dot(v);
+            if tan.length_squared() < 1e-8 {
+                let alt = if v.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                tan = v.cross(alt);
+            }
+            pack_unit(&mut out, tan.normalize_or_zero());
+        }
+    }
     out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
     let mut body = Vec::new();
     let mut prev = 0i64;
@@ -771,6 +790,10 @@ mod tests {
             .map(|(t, c)| (t.map(|p| p.as_vec3()), c))
             .collect();
         let blob = csgmdl(&tris).unwrap();
+        assert!(
+            !rustudio_core::mesh::csgmdl_missing_tangents(&blob),
+            "CSGMDL v5 must include packed tangents matching vertex count"
+        );
         let m = rustudio_core::mesh::parse(&blob).unwrap();
         assert_eq!(m.positions.len(), 36);
         assert_eq!(m.min, Vec3::splat(-2.0));

@@ -1142,30 +1142,33 @@ impl AssetManager {
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .stroke(Stroke::new(1.0, theme::divider()))
                 .show(&mut child, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new("Re-upload Animations…").size(11.5))
-                            .on_hover_text(
-                                "Download accessible animations and re-upload them under your account or group",
-                            )
-                            .clicked()
-                        {
-                            self.actions.push(Action::ReuploadAnimations);
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let summary = if anim_count == 0 {
-                                "Animations in scripts or instances".to_string()
-                            } else if anim_count == 1 {
-                                "1 animation in place".to_string()
-                            } else {
-                                format!("{anim_count} animations in place")
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(summary).size(11.5).color(theme::text_dim()),
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new("Re-upload Animations…").size(11.5))
+                                .on_hover_text(
+                                    "Download accessible animations and re-upload them under your account or group",
                                 )
-                                .truncate(),
-                            );
+                                .clicked()
+                            {
+                                self.actions.push(Action::ReuploadAnimations);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let summary = if anim_count == 0 {
+                                    "Animations in scripts or instances".to_string()
+                                } else if anim_count == 1 {
+                                    "1 animation in place".to_string()
+                                } else {
+                                    format!("{anim_count} animations in place")
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary).size(11.5).color(theme::text_dim()),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
                 });
@@ -2472,4 +2475,119 @@ fn draw_error_state(ui: &mut egui::Ui, msg: &str, mut on_retry: impl FnMut()) {
             on_retry();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_text_y(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Vec<f32> {
+        let mut ys = Vec::new();
+        for cs in shapes {
+            fn walk(shape: &egui::Shape, needle: &str, ys: &mut Vec<f32>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        if t.galley.text().contains(needle) {
+                            ys.push(t.pos.y);
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, needle, ys);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&cs.shape, needle, &mut ys);
+        }
+        ys
+    }
+
+    #[test]
+    fn experience_quick_action_strip_does_not_swallow_asset_grid() {
+        let mut am = AssetManager::default();
+        am.persist.scope = Scope::Experience;
+        am.persist.view = ViewMode::Grid;
+        am.experience_assets = vec![
+            AssetEntry {
+                id: 14038853412,
+                name: "EquipAnim (14038853412)".into(),
+                kind: AssetKind::Animation,
+                creator_name: "In Experience".into(),
+                creator_id: 0,
+                creator_verified: false,
+                created: String::new(),
+                updated: String::new(),
+                description: String::new(),
+                is_start_place: false,
+                usages: std::sync::Arc::default(),
+                is_creation: false,
+                raw: None,
+            },
+            AssetEntry {
+                id: 999,
+                name: "TreeMesh (999)".into(),
+                kind: AssetKind::MeshPart,
+                creator_name: "In Experience".into(),
+                creator_id: 0,
+                creator_verified: false,
+                created: String::new(),
+                updated: String::new(),
+                description: String::new(),
+                is_start_place: false,
+                usages: std::sync::Arc::default(),
+                is_creation: false,
+                raw: None,
+            },
+        ];
+
+        am.experience_anim_count = 1;
+        let visible = am.experience_assets.clone();
+        let dctx = DrawCtx {
+            project_name: "TestPlace",
+            universe_id: None,
+            place_id: None,
+            root_place_id: None,
+            instance_name: &|_| String::new(),
+        };
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_engine::ti::bundled_fonts());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 420.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 420.0));
+                    am.draw_main(ui, rect, &visible, &dctx);
+                });
+        });
+        out.textures_delta.clear();
+
+        let strip_ys = collect_text_y(&out.shapes, "1 animation in place");
+        assert!(
+            !strip_ys.is_empty(),
+            "expected quick-action strip label to be drawn"
+        );
+        assert!(
+            strip_ys[0] < 48.0,
+            "quick-action strip should stay pinned at the top, got y={}",
+            strip_ys[0]
+        );
+
+        let tile_ys = collect_text_y(&out.shapes, "EquipAnim");
+        assert!(
+            !tile_ys.is_empty(),
+            "expected asset grid tiles to be visible below quick-action strip"
+        );
+        assert!(
+            tile_ys[0] < 360.0,
+            "expected first asset tile inside the visible panel, got y={}",
+            tile_ys[0]
+        );
+    }
 }

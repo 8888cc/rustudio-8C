@@ -3266,6 +3266,17 @@ impl Game {
         rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level())
     }
 
+    pub fn preparing_editor_viewport(&mut self) -> bool {
+        if self.is_playing() || self.renderer.as_ref().is_none_or(|r| r.texture_id.is_some()) {
+            return false;
+        }
+        let quality = self.quality_profile();
+        match (&mut self.renderer, &self.render_state) {
+            (Some(renderer), Some(rs)) => renderer.preparing_viewport(rs, quality),
+            _ => false,
+        }
+    }
+
     pub fn draw_world(
         &mut self,
         ctx: &egui::Context,
@@ -3325,6 +3336,12 @@ impl Game {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
                     let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
+                    let doc = &self.doc;
+                    self.automatic_quality.enter_place(doc.id, || match &doc.cloud {
+                        Some(cloud) if cloud.place_id != 0 => Some(format!("place:{}", cloud.place_id)),
+                        // (canonical: the same file opened from another folder is the same place)
+                        _ => doc.path.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()),
+                    });
                     self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
                 }
             }

@@ -21,7 +21,7 @@ use std::sync::mpsc;
 
 use glam::{DVec3, Mat3, Vec3};
 use mlua::{Lua, MultiValue, Value};
-use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
+use rbx_dom_weak::types::{Enum, NetAssetRef, Ref, SharedString, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
 use super::csg::{self, Poly, Shape};
@@ -168,7 +168,7 @@ const COPIED: &[&str] = &[
 pub struct Piece {
     pub xf: Xform,
     pub size: Vec3,
-    pub blob: Vec<u8>,
+    pub solid_mesh: Vec<u8>,
     pub tris: usize,
     pub phys: PhysicalConfig,
 }
@@ -196,7 +196,8 @@ fn piece_in_str(
     if out.len() > MAX_TRIS {
         return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
     }
-    let blob = csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
+    let solid_mesh = rustudio_core::mesh::encode_solid_mesh_holder(&out)
+        .map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
     let size = (hi - lo).as_vec3().max(Vec3::splat(0.001));
     let mut positions = Vec::with_capacity(out.len() * 3);
     for (tri, _) in &out {
@@ -206,7 +207,7 @@ fn piece_in_str(
     Ok(Piece {
         xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
         size,
-        blob,
+        solid_mesh,
         tris: out.len(),
         phys,
     })
@@ -280,13 +281,15 @@ fn build_result_from_snapshot(
         .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
         .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
         .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
-        .with_property("MeshData2", Variant::SharedString(SharedString::new(p.blob.clone())))
+        .with_property("FormFactor", Variant::Enum(Enum::from_u32(3)))
+        .with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(p.solid_mesh.clone())))
         .with_property("UsePartColor", Variant::Bool(false))
         .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
-        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)));
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
+        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)));
     for (k, v) in p.phys.dom_properties() {
         b = b.with_property(k, v);
     }
@@ -825,7 +828,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     };
     let id = format!("rbxtemp://rustudio/geometry/mesh/{n}");
-    rustudio_core::assets::register_generated(&id, p.blob.clone());
+    rustudio_core::assets::register_generated(&id, p.solid_mesh.clone());
     let mut w = world(lua)?;
     let d = w.dm();
     let mut b = InstanceBuilder::new("MeshPart").with_name("MeshPart");
@@ -842,6 +845,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
         .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
+        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("MeshId", Variant::ContentId(id.clone().into()))
         .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(id)));
     for (k, v) in p.phys.dom_properties() {
@@ -1159,7 +1163,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             if let Some(p) = built {
                 let s = p.size;
                 let sv = Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z));
-                store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(p.blob)))?;
+                store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(p.solid_mesh)))?;
+                store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(Vec::new())))?;
+                store_prop(lua, this, "FormFactor", Variant::Enum(Enum::from_u32(3)))?;
                 store_prop(lua, this, "TriangleCount", Variant::Int32(p.tris as i32))?;
                 store_prop(lua, this, "Size", sv.clone())?;
                 store_prop(lua, this, "InitialSize", sv)?;

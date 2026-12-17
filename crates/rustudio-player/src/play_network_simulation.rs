@@ -148,6 +148,7 @@ impl Guest {
                     .movement
                     .map(|(state, speed)| (state.enum_name(), speed)),
                 running_speed: event.running,
+                floor_notifications: Vec::new(),
                 humanoid_server: Some(event.humanoid),
                 seat_server: seat,
             });

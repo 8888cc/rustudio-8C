@@ -1370,6 +1370,236 @@ fn delta_u32s(r: &mut Reader) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
+/// Encodes a u32 index list with Roblox's 7/23-bit signed delta coding
+/// (exact inverse of [`delta_u32s`]).
+fn write_delta_u32s(out: &mut Vec<u8>, values: &[u32]) -> Result<(), String> {
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    let mut prev: i64 = 0;
+    for (i, &v) in values.iter().enumerate() {
+        let cur = v as i64;
+        let d = if i == 0 { cur } else { cur - prev };
+        if !(-(1 << 22)..(1 << 22)).contains(&d) {
+            return Err(format!("SolidMesh: delta {d} out of 23-bit range"));
+        }
+        let d = d as i32;
+        if (-64..64).contains(&d) {
+            out.push((d & 0x7f) as u8);
+        } else {
+            out.push(0x80 | ((d >> 16) & 0x7f) as u8);
+            out.push(((d >> 8) & 0xff) as u8);
+            out.push((d & 0xff) as u8);
+        }
+        prev = cur;
+    }
+    Ok(())
+}
+
+fn canon_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn vec3_key(v: Vec3) -> [u32; 3] {
+    [canon_f32(v.x).to_bits(), canon_f32(v.y).to_bits(), canon_f32(v.z).to_bits()]
+}
+
+fn wrap_solid_mesh_holder(
+    positions: &[Vec3],
+    normals: &[Vec3],
+    colors: &[Vec3],
+    pos_idx: &[u32],
+    nrm_idx: &[u32],
+    col_idx: &[u32],
+) -> Result<Vec<u8>, String> {
+    if positions.is_empty() || pos_idx.is_empty() || pos_idx.len() % 3 != 0 {
+        return Err("SolidMesh: empty geometry".into());
+    }
+    let mut body = Vec::with_capacity(
+        13 + 8 * 8 + positions.len() * 12 + normals.len() * 12 + colors.len() * 12 + pos_idx.len() * 4,
+    );
+    body.extend_from_slice(b"SolidMesh");
+    body.extend_from_slice(&0u32.to_le_bytes()); // version 0
+    let write_vec3s = |dst: &mut Vec<u8>, arr: &[Vec3]| {
+        dst.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+        for v in arr {
+            dst.extend_from_slice(&canon_f32(v.x).to_le_bytes());
+            dst.extend_from_slice(&canon_f32(v.y).to_le_bytes());
+            dst.extend_from_slice(&canon_f32(v.z).to_le_bytes());
+        }
+    };
+    write_vec3s(&mut body, positions);
+    write_vec3s(&mut body, normals);
+    body.extend_from_slice(&0u64.to_le_bytes()); // uvs (empty: planar box-projected from face normal)
+    write_vec3s(&mut body, colors);
+    write_delta_u32s(&mut body, pos_idx)?;
+    write_delta_u32s(&mut body, nrm_idx)?;
+    body.extend_from_slice(&0u64.to_le_bytes()); // uv_idx (empty)
+    write_delta_u32s(&mut body, col_idx)?;
+
+    let body_len = u32::try_from(body.len()).map_err(|_| "SolidMesh: payload exceeds 4 GiB".to_string())?;
+    let mut holder = Vec::with_capacity(14 + body.len());
+    holder.extend_from_slice(&[0x03, 0x01]);
+    holder.extend_from_slice(&body_len.to_le_bytes());
+    holder.extend_from_slice(&0u32.to_le_bytes());
+    holder.extend_from_slice(&body_len.to_le_bytes());
+    holder.extend_from_slice(&body);
+    Ok(holder)
+}
+
+/// Encodes local-space CSG triangles (`([Vec3; 3], sRGB [f32; 3])`) into
+/// Roblox's modern `PartOperation.SolidMeshHolder` (`NetAssetRef`) format:
+/// 14-byte holder header (`03 01 <len:u32> <0:u32> <len:u32>`) followed by
+/// `SolidMesh` v0 (matching modern Studio).
+pub fn encode_solid_mesh_holder(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    if tris.is_empty() {
+        return Err("SolidMesh: empty geometry".into());
+    }
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<Vec3> = Vec::new();
+    let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut nrm_map: HashMap<[i32; 3], u32> = HashMap::new();
+    let mut col_map: HashMap<[u8; 3], u32> = HashMap::new();
+    let mut pos_idx = Vec::with_capacity(tris.len() * 3);
+    let mut nrm_idx = Vec::with_capacity(tris.len() * 3);
+    let mut col_idx = Vec::with_capacity(tris.len() * 3);
+    for (t, c) in tris {
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+        let nq = [
+            (n.x * 1000.0).round() as i32,
+            (n.y * 1000.0).round() as i32,
+            (n.z * 1000.0).round() as i32,
+        ];
+        let ni = *nrm_map.entry(nq).or_insert_with(|| {
+            let i = normals.len() as u32;
+            normals.push(n);
+            i
+        });
+        let c8 = [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let ci = *col_map.entry(c8).or_insert_with(|| {
+            let i = colors.len() as u32;
+            colors.push(Vec3::new(c8[0] as f32 / 255.0, c8[1] as f32 / 255.0, c8[2] as f32 / 255.0));
+            i
+        });
+        for &p in t {
+            let pi = *pos_map.entry(vec3_key(p)).or_insert_with(|| {
+                let i = positions.len() as u32;
+                positions.push(p);
+                i
+            });
+            pos_idx.push(pi);
+            nrm_idx.push(ni);
+            col_idx.push(ci);
+        }
+    }
+    wrap_solid_mesh_holder(&positions, &normals, &colors, &pos_idx, &nrm_idx, &col_idx)
+}
+
+/// Encodes an already-parsed [`MeshData`] (e.g. a legacy `CSGMDL` v5 blob)
+/// into a modern `PartOperation.SolidMeshHolder` (`NetAssetRef`) payload.
+pub fn encode_solid_mesh_holder_from_mesh(m: &MeshData) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let n_corners = m.positions.len();
+    if n_corners == 0 || n_corners % 3 != 0 {
+        return Err("SolidMesh: empty or non-triangle mesh".into());
+    }
+    let has_colors = m.colors.len() == n_corners;
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<Vec3> = Vec::new();
+    let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut nrm_map: HashMap<[i32; 3], u32> = HashMap::new();
+    let mut col_map: HashMap<[u8; 3], u32> = HashMap::new();
+    let mut pos_idx = Vec::with_capacity(n_corners);
+    let mut nrm_idx = Vec::with_capacity(n_corners);
+    let mut col_idx = Vec::with_capacity(if has_colors { n_corners } else { 0 });
+    for i in 0..n_corners {
+        let p = m.positions[i];
+        let pi = *pos_map.entry(vec3_key(p)).or_insert_with(|| {
+            let idx = positions.len() as u32;
+            positions.push(p);
+            idx
+        });
+        pos_idx.push(pi);
+
+        let n = m.normals.get(i).copied().unwrap_or(Vec3::Y).normalize_or_zero();
+        let nq = [
+            (n.x * 1000.0).round() as i32,
+            (n.y * 1000.0).round() as i32,
+            (n.z * 1000.0).round() as i32,
+        ];
+        let ni = *nrm_map.entry(nq).or_insert_with(|| {
+            let idx = normals.len() as u32;
+            normals.push(n);
+            idx
+        });
+        nrm_idx.push(ni);
+
+        if has_colors {
+            let c = m.colors[i];
+            let c8 = [
+                (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            let ci = *col_map.entry(c8).or_insert_with(|| {
+                let idx = colors.len() as u32;
+                colors.push(Vec3::new(c8[0] as f32 / 255.0, c8[1] as f32 / 255.0, c8[2] as f32 / 255.0));
+                idx
+            });
+            col_idx.push(ci);
+        }
+    }
+    wrap_solid_mesh_holder(&positions, &normals, &colors, &pos_idx, &nrm_idx, &col_idx)
+}
+
+/// Returns `true` when `bytes` is a `CSGMDL` v5/v6 blob with vertices
+/// (`n > 0`) and missing tangents (`nt == 0`). Earlier Rustudio builds wrote
+/// this form into `MeshData2`, which Rustudio's own parser tolerated while
+/// Roblox Studio / Player rejected it on upload/play.
+pub fn csgmdl_missing_tangents(bytes: &[u8]) -> bool {
+    let Some(version) = csgmdl_header(bytes) else {
+        return false;
+    };
+    if version != 5 && version != 6 {
+        return false;
+    }
+    let mut r = Reader::new(&bytes[10..]);
+    let Ok(n) = r.u16() else { return false };
+    let n = n as usize;
+    if n == 0 || n > 60000 {
+        return false;
+    }
+    if r.take(n * 12).is_err() {
+        return false;
+    }
+    let Ok(nn) = r.u16() else { return false };
+    if nn > 0 {
+        let Ok(nb) = r.u32() else { return false };
+        if r.take(nb as usize).is_err() {
+            return false;
+        }
+    }
+    let Ok(nc) = r.u16() else { return false };
+    if r.take(nc as usize * 4).is_err() {
+        return false;
+    }
+    let Ok(nd) = r.u16() else { return false };
+    if r.take(nd as usize).is_err() {
+        return false;
+    }
+    let Ok(nu) = r.u16() else { return false };
+    if r.take(nu as usize * 8).is_err() {
+        return false;
+    }
+    let Ok(nt) = r.u16() else { return false };
+    nt == 0
+}
+
 // ---------------------------------------------------------------------------
 // Wavefront OBJ
 // ---------------------------------------------------------------------------
@@ -2251,6 +2481,44 @@ mod csg_projection_tests {
         let m = parse(&b).unwrap();
         assert_eq!(m.projection_tags, [1,5,0]);
         assert_eq!(m.uvs[0], Vec2::new(0.25,0.75));
+        assert!(csgmdl_missing_tangents(&b));
+
+        // Converting that legacy CSGMDL v5 mesh into modern SolidMeshHolder round-trips cleanly.
+        let holder = encode_solid_mesh_holder_from_mesh(&m).expect("encode SolidMeshHolder");
+        assert_eq!(&holder[..2], &[0x03, 0x01]);
+        let body_len = (holder.len() - 14) as u32;
+        assert_eq!(u32::from_le_bytes(holder[2..6].try_into().unwrap()), body_len);
+        assert_eq!(u32::from_le_bytes(holder[6..10].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(holder[10..14].try_into().unwrap()), body_len);
+        assert_eq!(&holder[14..23], b"SolidMesh");
+        assert!(!csgmdl_missing_tangents(&holder));
+        let parsed = parse(&holder).expect("parse encoded SolidMeshHolder");
+        assert_eq!(parsed.positions, m.positions);
+    }
+
+    #[test]
+    fn encode_solid_mesh_holder_round_trips_colors_and_large_deltas() {
+        // Two colored triangles + enough vertices to exercise 23-bit signed deltas (> 64).
+        let mut tris: Vec<([Vec3; 3], [f32; 3])> = Vec::new();
+        for i in 0..40 {
+            let x = i as f32;
+            let col = if i % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 0.5, 1.0] };
+            tris.push((
+                [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)],
+                col,
+            ));
+        }
+        // Jump back to index 0 at the end to force a negative 23-bit delta (< -64).
+        tris.push(([Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)], [1.0, 0.0, 0.0]));
+
+        let holder = encode_solid_mesh_holder(&tris).expect("encode holder");
+        let m = parse(&holder).expect("parse holder");
+        assert_eq!(m.positions.len(), tris.len() * 3);
+        assert_eq!(m.colors.len(), tris.len() * 3);
+        assert!((m.colors[0].x - 1.0).abs() < 1e-3 && m.colors[0].y < 1e-3);
+        assert!(m.colors[3].x < 1e-3 && (m.colors[3].z - 1.0).abs() < 1e-3);
+        assert_eq!(m.projection_tags.len(), tris.len() * 3);
+        assert!(m.projection_tags.iter().all(|&t| (9..=14).contains(&t)));
     }
 }
 

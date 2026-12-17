@@ -3855,6 +3855,9 @@ impl Editor {
                         });
                     }
 
+                    if touch_editor {
+                        crate::touch_text_menu::suppress_for(ui.ctx(), editor_id);
+                    }
                     if let Some(cr) = effective_cursor_range {
                         let lo = cr.primary.index.0.min(cr.secondary.index.0);
                         let hi = cr.primary.index.0.max(cr.secondary.index.0);

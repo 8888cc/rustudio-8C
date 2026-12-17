@@ -794,9 +794,15 @@ enum Img {
         base_bytes: usize,
         mip_bytes: usize,
         last_used: u64,
-        editable: bool,
     },
     Failed,
+}
+
+struct EditableTex {
+    handle: TextureHandle,
+    size: [usize; 2],
+    base_bytes: usize,
+    gen: u64,
 }
 
 enum FxImg {
@@ -1028,9 +1034,11 @@ pub struct Gui {
     last_oom_epoch: u64,
     /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
     last_retry_epoch: u64,
-    /// EditableImage textures (runtime/editable.rs) by id without the
-    /// generation: the generation shown (updated in place when it moves on).
-    editable_gens: HashMap<String, u64>,
+    /// EditableImage GPU textures (runtime/editable.rs) keyed by id without
+    /// generation: slot `0` is bilinear (`ResampleMode::Default`), slot `1` is
+    /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
+    /// lazily and updated in place when its generation advances.
+    editable_images: [HashMap<String, EditableTex>; 2],
     /// Font file → egui family name, once added to egui.
     fonts: HashMap<String, String>,
     /// Font files currently parsing GSUB ligatures on a background worker thread
@@ -3983,8 +3991,8 @@ impl Gui {
             };
             let mut candidates: Vec<(u64, usize, bool, String)> = Vec::new();
             for (k, v) in &self.images {
-                if let Img::Ready { base_bytes, mip_bytes, last_used, editable, .. } = v {
-                    if !*editable && *last_used <= max_last_used {
+                if let Img::Ready { base_bytes, mip_bytes, last_used, .. } = v {
+                    if *last_used <= max_last_used {
                         candidates.push((*last_used, base_bytes + mip_bytes, false, k.clone()));
                     }
                 }
@@ -4024,9 +4032,9 @@ impl Gui {
         if budget < usize::MAX && self.gui_vram_bytes > target {
             let mut oversized: Vec<(u64, usize, bool, String)> = Vec::new();
             for (k, v) in &self.images {
-                if let Img::Ready { base_bytes, mip_bytes, last_used, editable, .. } = v {
+                if let Img::Ready { base_bytes, mip_bytes, last_used, .. } = v {
                     let b = base_bytes + mip_bytes;
-                    if !*editable && b > COMPACT_BYTES && *last_used < self.vram_frame {
+                    if b > COMPACT_BYTES && *last_used < self.vram_frame {
                         oversized.push((*last_used, b, false, k.clone()));
                     }
                 }
@@ -4082,10 +4090,80 @@ impl Gui {
     /// Whether an image went through `texture` (GUI images and, since
     /// round 26, effect textures): loaded, failed, or never asked for (None).
     pub fn image_state(&self, id: &str) -> Option<Result<(), String>> {
+        if let Some((base, _)) = rustudio_core::editable_source::image_key(id) {
+            return self.editable_images.iter().any(|m| m.contains_key(base)).then_some(Ok(()));
+        }
         match self.images.get(id)? {
             Img::Ready { .. } => Some(Ok(())),
             Img::Failed => Some(Err("not decoded or unavailable".into())),
         }
+    }
+
+    /// An EditableImage as an egui texture, updated in place when its
+    /// generation advances. `nearest = false` uses bilinear filtering without
+    /// mipmaps (`ResampleMode::Default`); `nearest = true` uses
+    /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
+    /// lazily so single-mode usage pays for only one GPU texture.
+    fn editable_texture(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        base: &str,
+        gen: u64,
+        nearest: bool,
+    ) -> Option<(egui::TextureId, [usize; 2])> {
+        // (EditableImage pixels change without a document mark)
+        self.no_cache = Some("editable image");
+        let slot = usize::from(nearest);
+        if let Some(entry) = self.editable_images[slot].get(base) {
+            if entry.gen >= gen {
+                return Some((entry.handle.id(), entry.size));
+            }
+        }
+        let (now, img) = rustudio_core::editable_source::image_pixels(id)?;
+        let size = [img.width as usize, img.height as usize];
+        let new_bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
+        let opts = if nearest {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+        let next_gen = now.max(gen);
+        let out = match self.editable_images[slot].get_mut(base) {
+            Some(entry) => {
+                entry.handle.set(color, opts);
+                entry.size = size;
+                self.gui_vram_bytes = self
+                    .gui_vram_bytes
+                    .saturating_sub(entry.base_bytes)
+                    .saturating_add(new_bytes);
+                entry.base_bytes = new_bytes;
+                entry.gen = next_gen;
+                (entry.handle.id(), size)
+            }
+            None => {
+                let name = if nearest {
+                    format!("gui-nearest:{base}")
+                } else {
+                    format!("gui:{base}")
+                };
+                let handle = ctx.load_texture(name, color, opts);
+                let out = (handle.id(), size);
+                self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(new_bytes);
+                self.editable_images[slot].insert(
+                    base.to_string(),
+                    EditableTex {
+                        handle,
+                        size,
+                        base_bytes: new_bytes,
+                        gen: next_gen,
+                    },
+                );
+                out
+            }
+        };
+        Some(out)
     }
 
     /// An image as an egui texture (and its pixel size), loaded on first use.
@@ -4098,48 +4176,7 @@ impl Gui {
     ) -> Option<(egui::TextureId, [usize; 2])> {
         let now_frame = self.vram_frame;
         if let Some((base, gen)) = rustudio_core::editable_source::image_key(id) {
-            // (EditableImage pixels change without a document mark)
-            self.no_cache = Some("editable image");
-            if self.editable_gens.get(base).is_some_and(|h| *h >= gen) {
-                if let Some(Img::Ready { handle, size, last_used, .. }) = self.images.get_mut(base) {
-                    *last_used = now_frame;
-                    return Some((handle.id(), *size));
-                }
-            }
-            let (now, img) = rustudio_core::editable_source::image_pixels(id)?;
-            let size = [img.width as usize, img.height as usize];
-            let new_bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
-            let opts = egui::TextureOptions::NEAREST;
-            let out = match self.images.get_mut(base) {
-                Some(Img::Ready { handle, size: s, base_bytes, last_used, .. }) => {
-                    handle.set(color, opts);
-                    *s = size;
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(*base_bytes).saturating_add(new_bytes);
-                    *base_bytes = new_bytes;
-                    *last_used = now_frame;
-                    (handle.id(), size)
-                }
-                _ => {
-                    let handle = ctx.load_texture(format!("gui:{base}"), color, opts);
-                    let out = (handle.id(), size);
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(new_bytes);
-                    self.images.insert(
-                        base.to_string(),
-                        Img::Ready {
-                            handle,
-                            size,
-                            base_bytes: new_bytes,
-                            mip_bytes: 0,
-                            last_used: now_frame,
-                            editable: true,
-                        },
-                    );
-                    out
-                }
-            };
-            self.editable_gens.insert(base.to_string(), now.max(gen));
-            return Some(out);
+            return self.editable_texture(ctx, id, base, gen, false);
         }
         if !store.allows(id) {
             return None;
@@ -4354,7 +4391,6 @@ impl Gui {
                 base_bytes,
                 mip_bytes,
                 last_used: self.vram_frame,
-                editable: false,
             },
         );
         share().loaded.insert(id.to_string());
@@ -4369,10 +4405,10 @@ impl Gui {
         doc_dir: Option<&std::path::Path>,
         id: &str,
     ) -> Option<(egui::TextureId, [usize; 2])> {
-        let (base_tid, size) = self.texture(ctx, store, doc_dir, id)?;
-        if rustudio_core::editable_source::image_key(id).is_some() {
-            return Some((base_tid, size));
+        if let Some((base, gen)) = rustudio_core::editable_source::image_key(id) {
+            return self.editable_texture(ctx, id, base, gen, true);
         }
+        let (_base_tid, size) = self.texture(ctx, store, doc_dir, id)?;
         if let Some(handle) = self.images_nearest.get(id) {
             return Some((handle.id(), size));
         }
@@ -5176,6 +5212,82 @@ mod tests {
         let compacted = Gui::compact_color_image(big, 64);
         assert_eq!(compacted.size, [64, 64]);
         assert_eq!(compacted.pixels.len() * 4, 64 * 64 * 4);
+    }
+
+    #[test]
+    fn editable_image_resample_modes_are_lazy_and_filtered() {
+        use crate::runtime::editable;
+
+        let lua = mlua::Lua::new();
+        editable::install(&lua).expect("install editable source");
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+
+        let k_lin = Ref::new();
+        let k_pix = Ref::new();
+        let px_4x4 = vec![255u8; 4 * 4 * 4];
+        let id_lin = editable::external_image(k_lin, 4, 4, px_4x4.clone());
+        let id_pix = editable::external_image(k_pix, 4, 4, px_4x4.clone());
+
+        // 1. Default (bilinear) upload only allocates the linear slot with LINEAR (no mipmaps).
+        let (tid_lin, sz_lin) = gui.texture(&ctx, &mut store, None, &id_lin).expect("linear texture");
+        assert_eq!(sz_lin, [4, 4]);
+        assert_eq!(gui.editable_images[0].len(), 1);
+        assert_eq!(gui.editable_images[1].len(), 0);
+        assert_eq!(gui.gui_vram_bytes, 4 * 4 * 4);
+        assert!(matches!(gui.image_state(&id_lin), Some(Ok(()))));
+
+        // 2. Pixelated-only EditableImage only allocates the nearest slot with NEAREST.
+        let (tid_pix, sz_pix) =
+            gui.texture_nearest(&ctx, &mut store, None, &id_pix).expect("nearest texture");
+        assert_eq!(sz_pix, [4, 4]);
+        assert_eq!(gui.editable_images[0].len(), 1);
+        assert_eq!(gui.editable_images[1].len(), 1);
+        assert_eq!(gui.gui_vram_bytes, 2 * 4 * 4 * 4);
+        assert_ne!(tid_lin, tid_pix);
+
+        // Verify the uploaded TextureOptions from egui's texture delta.
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let opts_of = |tid: egui::TextureId| {
+            delta
+                .set
+                .iter()
+                .find(|(id, _)| **id == tid)
+                .and_then(|(_, ds)| ds.last().map(|d| d.options))
+                .expect("texture delta present")
+        };
+        assert_eq!(opts_of(tid_lin), egui::TextureOptions::LINEAR);
+        assert_eq!(opts_of(tid_lin).mipmap_mode, None);
+        assert_eq!(opts_of(tid_pix), egui::TextureOptions::NEAREST);
+        delta.clear();
+
+        // 3. Using both modes on the same EditableImage keeps distinct handles and updates in place.
+        let (tid_lin_nearest, _) =
+            gui.texture_nearest(&ctx, &mut store, None, &id_lin).expect("second mode");
+        assert_ne!(tid_lin, tid_lin_nearest);
+        assert_eq!(gui.editable_images[0].len(), 1);
+        assert_eq!(gui.editable_images[1].len(), 2);
+
+        let id_lin_v2 = editable::external_image(k_lin, 8, 4, vec![128u8; 8 * 4 * 4]);
+        let (tid_lin_v2, sz_v2) =
+            gui.texture(&ctx, &mut store, None, &id_lin_v2).expect("updated linear");
+        assert_eq!(tid_lin_v2, tid_lin, "linear EditableImage updates in place");
+        assert_eq!(sz_v2, [8, 4]);
+        let mut delta2 = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta2.set.len(), 2, "nearest init + linear v2 update only");
+        let v2_opts = delta2
+            .set
+            .iter()
+            .find(|(id, _)| **id == tid_lin)
+            .and_then(|(_, ds)| ds.last().map(|d| d.options))
+            .expect("v2 linear delta");
+        assert_eq!(v2_opts, egui::TextureOptions::LINEAR);
+        delta2.clear();
+        assert_eq!(gui.gui_vram_bytes, (8 * 4 + 4 * 4 + 4 * 4) * 4);
+
+        editable::drop_external_image(k_lin);
+        editable::drop_external_image(k_pix);
     }
 
     #[test]

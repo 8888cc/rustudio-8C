@@ -17,7 +17,7 @@ use crate::mcp::tree;
 
 use super::{
     ActiveToolKind, AssistantProvider, ConnState, ContextSnapshot, OpenAiApiMode, ProviderKey,
-    ReasoningEffort, ToolCallRecord, ToolCallStatus,
+    ReasoningEffort, ToolCallRecord, ToolCallStatus, LOWER_INFERENCE_REFERRAL_URL,
 };
 
 const OK_GREEN: Color32 = Color32::from_rgb(78, 201, 120);
@@ -113,6 +113,9 @@ fn assistant_text_edit_long_press_menu(
     const MAX_DRIFT_DP: f32 = 10.0;
 
     let ctx = ui.ctx();
+    if resp.has_focus() {
+        crate::touch_text_menu::suppress_for(ctx, resp.id);
+    }
     let state_key = egui::Id::new(("assistant_text_lp", resp.id));
     let mut st: TextEditLongPressState = ctx
         .data(|d| d.get_temp::<TextEditLongPressState>(state_key))
@@ -769,6 +772,7 @@ impl Editor {
     /// Main dockable AI Assistant panel UI.
     pub fn assistant_ui(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.available_rect_before_wrap();
+        self.ui_rects.insert("assistant.panel", panel_rect);
         ui.set_max_width(panel_rect.width().max(80.0));
         ui.painter().rect_filled(panel_rect, 0.0, canvas_bg());
 
@@ -799,6 +803,26 @@ impl Editor {
             return;
         }
 
+        // ── One-time dismissible LowerInference referral popup at top of AI tab ─
+        let show_lower_inference_popup = !compact_ime
+            && !self.assistant.lower_inference_promo_dismissed
+            && !self.assistant.byok.has_lower_inference_provider();
+        if show_lower_inference_popup {
+            match render_lower_inference_top_popup(ui) {
+                LowerInferencePopupAction::None => {}
+                LowerInferencePopupAction::OpenReferral => {
+                    open_external_url(ui.ctx(), LOWER_INFERENCE_REFERRAL_URL);
+                }
+                LowerInferencePopupAction::OpenApiKeys => {
+                    self.assistant.settings_open = true;
+                }
+                LowerInferencePopupAction::Dismiss => {
+                    self.assistant.lower_inference_promo_dismissed = true;
+                    self.assistant.save_store();
+                }
+            }
+        }
+
         // ── Signed-out state (only blocks when no Roblox session AND no BYOK key) ─
         if !self.assistant.byok.provider.is_byok() && self.game.account.active_id().is_none() {
             if let Some(first_key) = self
@@ -811,7 +835,7 @@ impl Editor {
                 self.assistant.byok.select_provider_key(Some(&first_key), None);
                 self.assistant.byok.save();
             } else {
-                ui.add_space(36.0);
+                ui.add_space(if show_lower_inference_popup { 18.0 } else { 36.0 });
                 ui.vertical_centered(|ui| {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                     ui.painter()
@@ -1287,7 +1311,14 @@ impl Editor {
         }
 
         // ── 6. Unified rounded bottom composer (Studio-style) ────────────────
-        self.assistant_composer_ui(ui, panel_rect.width(), compact_ime, composer_input_h, &mut send_prompt);
+        self.assistant_composer_ui(
+            ui,
+            panel_rect.width(),
+            compact_ime,
+            transcript_h >= 30.0,
+            composer_input_h,
+            &mut send_prompt,
+        );
 
         // Apply deferred actions cleanly outside borrows
         if cancel_edit_msg {
@@ -1450,30 +1481,53 @@ impl Editor {
         let mut open_settings_delete = false;
         let mut open_byok_settings = false;
         let mut toggle_auto: Option<bool> = None;
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut toggle_skill: Option<(String, bool)> = None;
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut, unused_variables))]
+        let mut open_skills_dir = false;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Overflow menu button (⋯)
             let more_resp = icon_btn(ui, "dots", 16.0, 26.0, text_muted(), "Assistant options");
             if more_resp.clicked() {
                 self.assistant.refresh_quota();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.assistant.refresh_skills_cache();
             }
             let (dot_col, dot_tip) = self.assistant_status_dot();
-            let quota_clone = self.assistant.quota.clone();
+            let is_byok_active = self.assistant.byok.provider.is_byok();
+            let quota_clone = (!is_byok_active)
+                .then(|| self.assistant.quota.clone())
+                .flatten();
             let auto_now = self.assistant.auto_approve;
+            #[cfg(not(target_arch = "wasm32"))]
+            let (skills_now, skills_off) = (
+                self.assistant.skills_cache.clone(),
+                self.assistant.skills_disabled_cache.clone(),
+            );
 
             egui::Popup::menu(&more_resp)
-                .width(248.0)
+                .width(264.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
-                    const W: f32 = 232.0;
+                    const W: f32 = 248.0;
                     ui.set_width(W);
-                    // Connection row
+                    ui.set_max_width(W);
+                    // Connection row (truncated cleanly so long model names never widen the menu)
                     ui.horizontal(|ui| {
                         let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().circle_filled(dr.center(), 3.5, dot_col);
-                        ui.label(RichText::new(&dot_tip).size(12.0).color(theme::text()));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&dot_tip).size(12.0).color(theme::text()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&dot_tip);
                     });
 
-                    // Quota section (product=2: Studio Assistant)
+                    let row_w = ui.available_width().max(W);
+
+                    // Quota section (product=2: Roblox Studio Assistant only)
                     if let Some(q) = &quota_clone {
                         ui.add_space(6.0);
                         let used_frac = q.used_fraction();
@@ -1494,7 +1548,7 @@ impl Editor {
                             });
                         });
                         let (bar_r, _) =
-                            ui.allocate_exact_size(Vec2::new(W, 4.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(row_w, 4.0), Sense::hover());
                         ui.painter().rect_filled(bar_r, 2.0, pill_bg());
                         let fill_w = bar_r.width() * used_frac;
                         if fill_w > 0.0 {
@@ -1556,7 +1610,13 @@ impl Editor {
                     }
 
                     ui.separator();
-                    if menu_row_btn(ui, W, "adjustments-horizontal", "Providers & API keys…", false) {
+                    if menu_row_btn(
+                        ui,
+                        row_w,
+                        "adjustments-horizontal",
+                        "Providers & API keys…",
+                        false,
+                    ) {
                         open_byok_settings = true;
                         ui.close();
                     }
@@ -1570,8 +1630,30 @@ impl Editor {
                     {
                         toggle_auto = Some(auto);
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        ui.separator();
+                        // Skills: on/off per skill, like Studio's Skills tab.
+                        ui.label(RichText::new("Skills").size(11.5).color(text_muted()));
+                        if skills_now.is_empty() {
+                            ui.label(RichText::new("No skills yet").size(10.5).color(text_faint()));
+                        }
+                        for s in &skills_now {
+                            let mut on = !skills_off.contains(&s.name);
+                            let resp = ui
+                                .checkbox(&mut on, RichText::new(&s.name).size(12.0))
+                                .on_hover_text(&s.description);
+                            if resp.changed() {
+                                toggle_skill = Some((s.name.clone(), on));
+                            }
+                        }
+                        if menu_row_btn(ui, row_w, "folder", "Open skills folder…", false) {
+                            open_skills_dir = true;
+                            ui.close();
+                        }
+                    }
                     ui.separator();
-                    if menu_row_btn(ui, W, "trash", "Delete current chat", true) {
+                    if menu_row_btn(ui, row_w, "trash", "Delete current chat", true) {
                         open_settings_delete = true;
                         ui.close();
                     }
@@ -1601,6 +1683,19 @@ impl Editor {
             self.assistant.auto_approve = auto;
             self.assistant.save_store();
         }
+        if let Some((name, on)) = toggle_skill {
+            if let Err(e) = super::skills::set_enabled(&name, on) {
+                self.assistant.last_error = Some(format!("Could not save the skill setting: {e}"));
+            } else {
+                self.assistant.refresh_skills_cache();
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if open_skills_dir {
+            if let Err(e) = super::skills::open_dir() {
+                self.assistant.last_error = Some(format!("Could not open the skills folder: {e}"));
+            }
+        }
         if open_settings_delete {
             self.assistant.delete_active_thread();
         }
@@ -1611,7 +1706,9 @@ impl Editor {
         let mut refresh_now = false;
         let mut switched_key: Option<ProviderKey> = None;
         let mut add_custom = false;
+        let mut add_lower_inference = false;
         let mut remove_custom_id: Option<String> = None;
+        let has_lower_inference = self.assistant.byok.has_lower_inference_provider();
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1651,6 +1748,21 @@ impl Editor {
                         });
                         ui.add_space(12.0);
 
+                        // Featured LowerInference referral card in the API keys area
+                        // (auto-hides once LowerInference is already configured below).
+                        if !has_lower_inference {
+                            match render_lower_inference_settings_card(ui, false) {
+                                LowerInferenceSettingsAction::None => {}
+                                LowerInferenceSettingsAction::OpenReferral => {
+                                    open_external_url(ui.ctx(), LOWER_INFERENCE_REFERRAL_URL);
+                                }
+                                LowerInferenceSettingsAction::AddEndpoint => {
+                                    add_lower_inference = true;
+                                }
+                            }
+                            ui.add_space(10.0);
+                        }
+
                         for prov in [
                             AssistantProvider::Anthropic,
                             AssistantProvider::OpenAI,
@@ -1668,30 +1780,72 @@ impl Editor {
                             let err_msg = self.assistant.models_error.get(&key).cloned();
                             let has_creds = self.assistant.byok.has_credentials_for_key(&key);
 
-                            Frame::new()
-                                .fill(composer_bg())
-                                .corner_radius(CornerRadius::same(8))
-                                .stroke(Stroke::new(1.0, border_subtle()))
+                            let is_li_openai = prov == AssistantProvider::OpenAI
+                                && self
+                                    .assistant
+                                    .byok
+                                    .openai_base_url
+                                    .to_ascii_lowercase()
+                                    .contains("lowerinference.com");
+                            let li_pal = is_li_openai.then(LowerInferencePalette::current);
+                            let mut li_deco_slot = None;
+
+                            let card_resp = Frame::new()
+                                .fill(li_pal.as_ref().map_or_else(composer_bg, |p| p.card_bg))
+                                .corner_radius(CornerRadius::same(if is_li_openai { 10 } else { 8 }))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    li_pal.as_ref().map_or_else(border_subtle, |p| p.border),
+                                ))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
+                                    if is_li_openai {
+                                        li_deco_slot = Some(ui.painter().add(egui::Shape::Noop));
+                                    }
                                     let inner_w = ui.available_width().max(120.0);
                                     ui.set_width(inner_w);
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(prov.display_name())
-                                                .size(12.5)
-                                                .strong()
-                                                .color(text_bright()),
-                                        );
-                                        if env_present {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({})",
-                                                    prov.env_var().unwrap_or("")
-                                                ))
-                                                .size(10.5)
-                                                .color(text_muted()),
+                                        if let Some(pal) = &li_pal {
+                                            lower_inference_logo(ui, 18.0, pal);
+                                            lower_inference_wordmark(ui, 12.5, pal);
+                                            if inner_w >= 210.0 {
+                                                lower_inference_savings_pill(ui, "10%+ OFF", pal);
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if lower_inference_cta_btn_compact(
+                                                        ui,
+                                                        "Get an API key",
+                                                        pal,
+                                                    )
+                                                    .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
+                                                    .clicked()
+                                                    {
+                                                        open_external_url(
+                                                            ui.ctx(),
+                                                            LOWER_INFERENCE_REFERRAL_URL,
+                                                        );
+                                                    }
+                                                },
                                             );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(prov.display_name())
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(text_bright()),
+                                            );
+                                            if env_present {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "({})",
+                                                        prov.env_var().unwrap_or("")
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(text_muted()),
+                                                );
+                                            }
                                         }
                                     });
                                     ui.add_space(5.0);
@@ -1710,6 +1864,7 @@ impl Editor {
                                     };
                                     let hint = match prov {
                                         AssistantProvider::Anthropic => "sk-ant-…",
+                                        AssistantProvider::OpenAI if is_li_openai => "li_live_…",
                                         AssistantProvider::OpenAI => "sk-…",
                                         AssistantProvider::Gemini => "AIza…",
                                         _ => "",
@@ -1833,6 +1988,15 @@ impl Editor {
                                         );
                                     }
                                 });
+                            if let (Some(slot), Some(pal)) = (li_deco_slot, &li_pal) {
+                                ui.painter().set(
+                                    slot,
+                                    build_lower_inference_backdrop_shapes(
+                                        card_resp.response.rect,
+                                        pal,
+                                    ),
+                                );
+                            }
                             ui.add_space(8.0);
                         }
 
@@ -1863,7 +2027,7 @@ impl Editor {
                         if self.assistant.byok.custom_providers.is_empty() {
                             ui.label(
                                 RichText::new(
-                                    "Add multiple OpenAI-compatible endpoints (OpenRouter, DeepSeek, Groq, Ollama, LM Studio, or custom /responses proxies).",
+                                    "Add multiple OpenAI-compatible endpoints (LowerInference, OpenRouter, DeepSeek, Groq, Ollama, LM Studio, or custom /responses proxies).",
                                 )
                                 .size(11.0)
                                 .color(text_faint()),
@@ -1889,23 +2053,74 @@ impl Editor {
                                 continue;
                             };
 
-                            Frame::new()
-                                .fill(composer_bg())
-                                .corner_radius(CornerRadius::same(8))
-                                .stroke(Stroke::new(1.0, border_subtle()))
+                            let is_li = prov
+                                .base_url
+                                .to_ascii_lowercase()
+                                .contains("lowerinference.com");
+                            let li_pal = is_li.then(LowerInferencePalette::current);
+                            let mut li_deco_slot = None;
+
+                            let card_resp = Frame::new()
+                                .fill(li_pal.as_ref().map_or_else(composer_bg, |p| p.card_bg))
+                                .corner_radius(CornerRadius::same(if is_li { 10 } else { 8 }))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    li_pal.as_ref().map_or_else(border_subtle, |p| p.border),
+                                ))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
+                                    if is_li {
+                                        li_deco_slot = Some(ui.painter().add(egui::Shape::Noop));
+                                    }
                                     let inner_w = ui.available_width().max(120.0);
                                     ui.set_width(inner_w);
 
-                                    // Name + remove button
-                                    ui.horizontal(|ui| {
-                                        let name_w = (inner_w - 30.0).max(80.0);
+                                    if let Some(pal) = &li_pal {
+                                        // LowerInference branded header bar with logo, wordmark, savings pill & link
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            lower_inference_logo(ui, 18.0, pal);
+                                            lower_inference_wordmark(ui, 12.5, pal);
+                                            if inner_w >= 260.0 {
+                                                lower_inference_savings_pill(ui, "10%+ OFF", pal);
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if icon_btn(
+                                                        ui,
+                                                        "trash",
+                                                        13.5,
+                                                        22.0,
+                                                        text_faint(),
+                                                        "Remove provider",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        remove_custom_id = Some(cid.clone());
+                                                    }
+                                                    if lower_inference_cta_btn_compact(
+                                                        ui,
+                                                        "Get an API key",
+                                                        pal,
+                                                    )
+                                                    .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
+                                                    .clicked()
+                                                    {
+                                                        open_external_url(
+                                                            ui.ctx(),
+                                                            LOWER_INFERENCE_REFERRAL_URL,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
                                         let name_resp = ui.add_sized(
-                                            Vec2::new(name_w, 24.0),
+                                            Vec2::new(inner_w, 24.0),
                                             egui::TextEdit::singleline(&mut prov.name)
                                                 .id(egui::Id::new(("custom_prov_name", &cid)))
-                                                .hint_text("Provider name (e.g. OpenRouter, Ollama)"),
+                                                .hint_text("LowerInference"),
                                         );
                                         let name_edited = assistant_text_edit_long_press_menu(
                                             ui, &name_resp, &mut prov.name, true, false,
@@ -1913,19 +2128,36 @@ impl Editor {
                                         if name_resp.changed() || name_edited {
                                             changed = true;
                                         }
-                                        if icon_btn(
-                                            ui,
-                                            "trash",
-                                            13.5,
-                                            24.0,
-                                            text_faint(),
-                                            "Remove provider",
-                                        )
-                                        .clicked()
-                                        {
-                                            remove_custom_id = Some(cid.clone());
-                                        }
-                                    });
+                                    } else {
+                                        // Name + remove button
+                                        ui.horizontal(|ui| {
+                                            let name_w = (inner_w - 30.0).max(80.0);
+                                            let name_resp = ui.add_sized(
+                                                Vec2::new(name_w, 24.0),
+                                                egui::TextEdit::singleline(&mut prov.name)
+                                                    .id(egui::Id::new(("custom_prov_name", &cid)))
+                                                    .hint_text("Provider name (e.g. OpenRouter, Ollama)"),
+                                            );
+                                            let name_edited = assistant_text_edit_long_press_menu(
+                                                ui, &name_resp, &mut prov.name, true, false,
+                                            );
+                                            if name_resp.changed() || name_edited {
+                                                changed = true;
+                                            }
+                                            if icon_btn(
+                                                ui,
+                                                "trash",
+                                                13.5,
+                                                24.0,
+                                                text_faint(),
+                                                "Remove provider",
+                                            )
+                                            .clicked()
+                                            {
+                                                remove_custom_id = Some(cid.clone());
+                                            }
+                                        });
+                                    }
 
                                     ui.add_space(6.0);
                                     ui.label(RichText::new("Base URL").size(10.5).color(text_muted()));
@@ -1950,12 +2182,17 @@ impl Editor {
                                     ui.add_space(6.0);
                                     ui.label(RichText::new("API Key").size(10.5).color(text_muted()));
                                     ui.add_space(2.0);
+                                    let key_hint = if is_li {
+                                        "li_live_…"
+                                    } else {
+                                        "sk-… (optional for local servers)"
+                                    };
                                     let key_resp = ui.add_sized(
                                         Vec2::new(inner_w, 24.0),
                                         egui::TextEdit::singleline(&mut prov.api_key)
                                             .id(egui::Id::new(("custom_prov_key", &cid)))
                                             .password(true)
-                                            .hint_text("sk-… (optional for local servers)"),
+                                            .hint_text(key_hint),
                                     );
                                     let key_edited = assistant_text_edit_long_press_menu(
                                         ui, &key_resp, &mut prov.api_key, true, true,
@@ -2026,6 +2263,15 @@ impl Editor {
                                         );
                                     }
                                 });
+                            if let (Some(slot), Some(pal)) = (li_deco_slot, &li_pal) {
+                                ui.painter().set(
+                                    slot,
+                                    build_lower_inference_backdrop_shapes(
+                                        card_resp.response.rect,
+                                        pal,
+                                    ),
+                                );
+                            }
                             ui.add_space(8.0);
                         }
 
@@ -2039,6 +2285,10 @@ impl Editor {
                     });
             });
 
+        if add_lower_inference {
+            self.assistant.byok.add_lower_inference_provider();
+            self.assistant.byok.save();
+        }
         if add_custom {
             self.assistant.byok.add_custom_provider();
             self.assistant.byok.save();
@@ -2104,6 +2354,7 @@ impl Editor {
         ui: &mut egui::Ui,
         panel_w: f32,
         compact_ime: bool,
+        show_floating_strip: bool,
         input_max_h: f32,
         send_prompt: &mut Option<String>,
     ) {
@@ -2952,7 +3203,7 @@ impl Editor {
         // Floating strip directly above the composer card (selection chip on the left,
         // context ring on the right). Drawn as a zero-layout-impact overlay so neither
         // selecting objects nor the context ring ever shifts the composer or transcript.
-        if !compact_ime && card_rect.is_positive() && card_rect.width() >= 60.0 {
+        if !compact_ime && show_floating_strip && card_rect.is_positive() && card_rect.width() >= 60.0 {
             let strip_h = 26.0;
             let strip_rect = Rect::from_min_max(
                 Pos2::new(card_rect.min.x, card_rect.min.y - strip_h - 4.0),
@@ -3974,6 +4225,10 @@ fn tool_human_title(tc: &ToolCallRecord) -> String {
                 None => format!("Inserted asset #{id}"),
             }
         }
+        super::skills::TOOL_NAME => match tc.input.get("skill_name").and_then(|v| v.as_str()) {
+            Some(n) => format!("{} skill: {n}", if running { "Loading" } else { "Loaded" }),
+            None => "Loaded skill".into(),
+        },
         "update_plan" => "Updated plan".into(),
         "complete_todo_items" => "Completed plan step".into(),
         "finalize_plan" => "Finalized plan".into(),
@@ -4346,6 +4601,731 @@ fn pill_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui
         fg,
     );
     resp
+}
+
+fn open_external_url(ctx: &egui::Context, url: &str) {
+    if cfg!(any(target_os = "android", target_os = "ios")) || cfg!(target_arch = "wasm32") {
+        crate::android_bridge::open_url(url);
+    } else {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+enum LowerInferencePopupAction {
+    None,
+    OpenReferral,
+    OpenApiKeys,
+    Dismiss,
+}
+
+enum LowerInferenceSettingsAction {
+    None,
+    OpenReferral,
+    AddEndpoint,
+}
+
+struct LowerInferencePalette {
+    card_bg: Color32,
+    border: Color32,
+    glow_center: Color32,
+    bar_left: Color32,
+    bar_right: Color32,
+    logo_red: Color32,
+    logo_cutout: Color32,
+    wordmark_strong: Color32,
+    wordmark_muted: Color32,
+    accent_text: Color32,
+    badge_bg: Color32,
+    badge_stroke: Color32,
+    badge_fg: Color32,
+    chip_bg: Color32,
+    chip_stroke: Color32,
+    chip_fg: Color32,
+    chip_icon: Color32,
+    body_fg: Color32,
+    cta_bg: Color32,
+    cta_hover: Color32,
+    cta_fg: Color32,
+    secondary_bg: Color32,
+    secondary_hover: Color32,
+    secondary_stroke: Color32,
+    secondary_fg: Color32,
+    shadow: egui::Shadow,
+}
+
+impl LowerInferencePalette {
+    fn current() -> Self {
+        // Official LowerInference palette:
+        // red #D23A26, red-hover #A82C1C, blue #1F4AA8, blue-on-ink #8FB0FF,
+        // paper #F2F0EA, ink #141414, muted #5F5D58.
+        if theme::is_dark() {
+            let card_bg = Color32::from_rgb(29, 27, 27);
+            Self {
+                card_bg,
+                border: Color32::from_rgba_unmultiplied(210, 58, 38, 108),
+                glow_center: Color32::from_rgba_unmultiplied(210, 58, 38, 32),
+                bar_left: Color32::from_rgb(210, 58, 38),
+                bar_right: Color32::from_rgb(143, 176, 255),
+                logo_red: Color32::from_rgb(210, 58, 38),
+                logo_cutout: card_bg,
+                wordmark_strong: Color32::from_rgb(245, 243, 238),
+                wordmark_muted: Color32::from_rgb(169, 165, 155),
+                accent_text: Color32::from_rgb(238, 92, 72),
+                badge_bg: Color32::from_rgba_unmultiplied(210, 58, 38, 34),
+                badge_stroke: Color32::from_rgba_unmultiplied(238, 92, 72, 92),
+                badge_fg: Color32::from_rgb(252, 138, 120),
+                chip_bg: Color32::from_rgba_unmultiplied(242, 240, 234, 10),
+                chip_stroke: Color32::from_rgba_unmultiplied(242, 240, 234, 24),
+                chip_fg: Color32::from_rgb(214, 210, 202),
+                chip_icon: Color32::from_rgb(238, 92, 72),
+                body_fg: Color32::from_rgb(198, 194, 186),
+                cta_bg: Color32::from_rgb(210, 58, 38),
+                cta_hover: Color32::from_rgb(228, 72, 50),
+                cta_fg: Color32::WHITE,
+                secondary_bg: Color32::from_rgba_unmultiplied(143, 176, 255, 14),
+                secondary_hover: Color32::from_rgba_unmultiplied(143, 176, 255, 28),
+                secondary_stroke: Color32::from_rgba_unmultiplied(143, 176, 255, 96),
+                secondary_fg: Color32::from_rgb(143, 176, 255),
+                shadow: egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+                },
+            }
+        } else {
+            let card_bg = Color32::from_rgb(242, 240, 234);
+            Self {
+                card_bg,
+                border: Color32::from_rgb(212, 206, 196),
+                glow_center: Color32::from_rgba_unmultiplied(210, 58, 38, 18),
+                bar_left: Color32::from_rgb(210, 58, 38),
+                bar_right: Color32::from_rgb(31, 74, 168),
+                logo_red: Color32::from_rgb(210, 58, 38),
+                logo_cutout: card_bg,
+                wordmark_strong: Color32::from_rgb(20, 20, 20),
+                wordmark_muted: Color32::from_rgb(95, 93, 88),
+                accent_text: Color32::from_rgb(210, 58, 38),
+                badge_bg: Color32::from_rgba_unmultiplied(210, 58, 38, 22),
+                badge_stroke: Color32::from_rgba_unmultiplied(210, 58, 38, 76),
+                badge_fg: Color32::from_rgb(168, 44, 28),
+                chip_bg: Color32::from_rgba_unmultiplied(20, 20, 20, 9),
+                chip_stroke: Color32::from_rgba_unmultiplied(20, 20, 20, 26),
+                chip_fg: Color32::from_rgb(74, 72, 67),
+                chip_icon: Color32::from_rgb(210, 58, 38),
+                body_fg: Color32::from_rgb(95, 93, 88),
+                cta_bg: Color32::from_rgb(210, 58, 38),
+                cta_hover: Color32::from_rgb(168, 44, 28),
+                cta_fg: Color32::WHITE,
+                secondary_bg: Color32::from_rgba_unmultiplied(31, 74, 168, 8),
+                secondary_hover: Color32::from_rgba_unmultiplied(31, 74, 168, 20),
+                secondary_stroke: Color32::from_rgb(31, 74, 168),
+                secondary_fg: Color32::from_rgb(31, 74, 168),
+                shadow: egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+                },
+            }
+        }
+    }
+}
+
+fn color_with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn build_lower_inference_backdrop_shapes(
+    card_rect: Rect,
+    pal: &LowerInferencePalette,
+) -> egui::Shape {
+    let mut shapes = Vec::with_capacity(2);
+
+    // 1. Soft seam-free radial warm glow strictly inside card bounds (perimeter alpha = 0).
+    let inset = 6.0;
+    let max_rx = ((card_rect.width() - inset * 2.0) * 0.5).max(0.0);
+    let max_ry = ((card_rect.height() - inset * 2.0) * 0.5).max(0.0);
+    if max_rx > 12.0 && max_ry > 12.0 {
+        let rx = max_rx.min(82.0);
+        let ry = max_ry.min(48.0);
+        let cx = (card_rect.min.x + inset + rx).min(card_rect.max.x - inset - rx);
+        let cy = (card_rect.min.y + inset + ry).min(card_rect.max.y - inset - ry);
+        const SEGS: u32 = 24;
+        let mut glow = egui::Mesh::default();
+        glow.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(cx, cy),
+            uv: egui::epaint::WHITE_UV,
+            color: pal.glow_center,
+        });
+        for i in 0..SEGS {
+            let a = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+            glow.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(cx + rx * a.cos(), cy + ry * a.sin()),
+                uv: egui::epaint::WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+        }
+        for i in 0..SEGS {
+            let next = if i + 1 == SEGS { 1 } else { i + 2 };
+            glow.indices.extend_from_slice(&[0, i + 1, next]);
+        }
+        shapes.push(egui::Shape::mesh(glow));
+    }
+
+    // 2. Crisp vermilion -> cobalt specular hairline strictly inside the flat top edge.
+    let bar_x0 = card_rect.min.x + 11.0;
+    let bar_x3 = card_rect.max.x - 11.0;
+    let bar_y0 = card_rect.min.y + 1.0;
+    let bar_y1 = card_rect.min.y + 2.5;
+    if bar_x3 > bar_x0 + 8.0 {
+        let span = bar_x3 - bar_x0;
+        let bar_x1 = bar_x0 + span * 0.16;
+        let bar_x2 = bar_x0 + span * 0.84;
+        let stops = [
+            (bar_x0, color_with_alpha(pal.bar_left, 0)),
+            (bar_x1, color_with_alpha(pal.bar_left, 205)),
+            (bar_x2, color_with_alpha(pal.bar_right, 165)),
+            (bar_x3, color_with_alpha(pal.bar_right, 0)),
+        ];
+        let mut bar_mesh = egui::Mesh::default();
+        for &(x, col) in &stops {
+            bar_mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x, bar_y0),
+                uv: egui::epaint::WHITE_UV,
+                color: col,
+            });
+            bar_mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x, bar_y1),
+                uv: egui::epaint::WHITE_UV,
+                color: col,
+            });
+        }
+        for seg in 0..3u32 {
+            let i = seg * 2;
+            bar_mesh
+                .indices
+                .extend_from_slice(&[i, i + 2, i + 3, i, i + 3, i + 1]);
+        }
+        shapes.push(egui::Shape::mesh(bar_mesh));
+    }
+
+    egui::Shape::Vec(shapes)
+}
+
+/// Official LowerInference mark from `lowerinference.com/icon.svg`:
+/// Vermilion disc (#D23A26) with an inner cutout circle lowered toward the bottom.
+fn lower_inference_logo(ui: &mut egui::Ui, size: f32, pal: &LowerInferencePalette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = r.center();
+    let p = ui.painter();
+    p.circle_filled(c, size * 0.50, pal.logo_red);
+    p.circle_filled(
+        Pos2::new(c.x, c.y + size * 0.13),
+        size * 0.29,
+        pal.logo_cutout,
+    );
+}
+
+/// Official `lowerinference` wordmark (`lower` bold + `inference` regular).
+fn lower_inference_wordmark(ui: &mut egui::Ui, size: f32, pal: &LowerInferencePalette) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "lower",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(size, FontFamily::Name("bold".into())),
+            color: pal.wordmark_strong,
+            ..Default::default()
+        },
+    );
+    job.append(
+        "inference",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(size),
+            color: pal.wordmark_muted,
+            ..Default::default()
+        },
+    );
+    ui.label(job);
+}
+
+/// Hero tagline: `"Every model. "` + `"Lower."` in signature vermilion.
+fn lower_inference_tagline(ui: &mut egui::Ui, size: f32, pal: &LowerInferencePalette) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "Every model. ",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(size, FontFamily::Name("bold".into())),
+            color: pal.wordmark_strong,
+            ..Default::default()
+        },
+    );
+    job.append(
+        "Lower.",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(size, FontFamily::Name("bold".into())),
+            color: pal.accent_text,
+            ..Default::default()
+        },
+    );
+    ui.label(job);
+}
+
+fn lower_inference_savings_pill(ui: &mut egui::Ui, label: &str, pal: &LowerInferencePalette) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(9.0), pal.badge_fg);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 10.0, 16.0), Sense::hover());
+    ui.painter().rect(
+        r,
+        8.0,
+        pal.badge_bg,
+        Stroke::new(1.0, pal.badge_stroke),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0),
+        g,
+        pal.badge_fg,
+    );
+}
+
+fn lower_inference_feature_chip(ui: &mut egui::Ui, label: &str, pal: &LowerInferencePalette) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(10.0), pal.chip_fg);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 19.0, 18.0), Sense::hover());
+    ui.painter().rect(
+        r,
+        9.0,
+        pal.chip_bg,
+        Stroke::new(1.0, pal.chip_stroke),
+        StrokeKind::Inside,
+    );
+    let ir = Rect::from_center_size(Pos2::new(r.min.x + 9.0, r.center().y), Vec2::splat(9.5));
+    ti::paint(ui.painter(), ir, "check", pal.chip_icon);
+    ui.painter().galley(
+        Pos2::new(r.min.x + 15.0, r.center().y - g.size().y / 2.0),
+        g,
+        pal.chip_fg,
+    );
+}
+
+fn lower_inference_cta_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    pal: &LowerInferencePalette,
+) -> egui::Response {
+    lower_inference_cta_btn_sized(ui, label, 11.0, 25.0, pal)
+}
+
+fn lower_inference_cta_btn_compact(
+    ui: &mut egui::Ui,
+    label: &str,
+    pal: &LowerInferencePalette,
+) -> egui::Response {
+    lower_inference_cta_btn_sized(ui, label, 10.5, 21.0, pal)
+}
+
+fn lower_inference_cta_btn_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    font_size: f32,
+    height: f32,
+    pal: &LowerInferencePalette,
+) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(
+        label.into(),
+        FontId::new(font_size, FontFamily::Name("bold".into())),
+        pal.cta_fg,
+    );
+    let pad_l = if height < 23.0 { 7.5 } else { 9.0 };
+    let gap = 3.0;
+    let icon_sz = if height < 23.0 { 11.5 } else { 12.5 };
+    let pad_r = if height < 23.0 { 6.0 } else { 7.0 };
+    let w = pad_l + g.size().x + gap + icon_sz + pad_r;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    let fill = if resp.hovered() {
+        pal.cta_hover
+    } else {
+        pal.cta_bg
+    };
+    ui.painter().rect_filled(r, 6.0, fill);
+    ui.painter().galley(
+        Pos2::new(r.min.x + pad_l, r.center().y - g.size().y / 2.0),
+        g,
+        pal.cta_fg,
+    );
+    let ir = Rect::from_center_size(
+        Pos2::new(r.max.x - pad_r - icon_sz / 2.0, r.center().y),
+        Vec2::splat(icon_sz),
+    );
+    ti::paint(ui.painter(), ir, "arrow-up-right", pal.cta_fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn lower_inference_secondary_btn(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    accented_icon: bool,
+    pal: &LowerInferencePalette,
+) -> egui::Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(11.0), pal.secondary_fg);
+    let pad_l = 8.0;
+    let icon_sz = 12.0;
+    let gap = 4.0;
+    let pad_r = 8.0;
+    let w = pad_l + icon_sz + gap + g.size().x + pad_r;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
+    let fill = if resp.hovered() {
+        pal.secondary_hover
+    } else {
+        pal.secondary_bg
+    };
+    ui.painter().rect(
+        r,
+        6.0,
+        fill,
+        Stroke::new(1.0, pal.secondary_stroke),
+        StrokeKind::Inside,
+    );
+    let ir = Rect::from_center_size(
+        Pos2::new(r.min.x + pad_l + icon_sz / 2.0, r.center().y),
+        Vec2::splat(icon_sz),
+    );
+    let icon_col = if accented_icon {
+        OK_GREEN
+    } else {
+        pal.secondary_fg
+    };
+    ti::paint(ui.painter(), ir, icon, icon_col);
+    ui.painter().galley(
+        Pos2::new(
+            r.min.x + pad_l + icon_sz + gap,
+            r.center().y - g.size().y / 2.0,
+        ),
+        g,
+        pal.secondary_fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Dismissible referral popup shown at the top of the AI Assistant tab when opened.
+/// Closing it persists dismissal so it does not reappear.
+fn render_lower_inference_top_popup(ui: &mut egui::Ui) -> LowerInferencePopupAction {
+    let pal = LowerInferencePalette::current();
+    let mut action = LowerInferencePopupAction::None;
+
+    Frame::new()
+        .inner_margin(Margin {
+            left: 10,
+            right: 10,
+            top: 6,
+            bottom: 2,
+        })
+        .show(ui, |ui| {
+            let mut deco_slot = None;
+            let card_resp = Frame::new()
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(pal.shadow)
+                .inner_margin(Margin {
+                    left: 10,
+                    right: 10,
+                    top: 8,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+                    deco_slot = Some(ui.painter().add(egui::Shape::Noop));
+                    let inner_w = ui.available_width().max(120.0);
+                    ui.set_width(inner_w);
+
+                    if inner_w >= 460.0 {
+                        // Wide horizontal banner: brand + pitch on left, CTAs + dismiss on right.
+                        let right_reserve = 228.0;
+                        let left_w = (inner_w - right_reserve).max(180.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    lower_inference_logo(ui, 18.0, &pal);
+                                    lower_inference_wordmark(ui, 12.5, &pal);
+                                    lower_inference_savings_pill(ui, "10%+ OFF", &pal);
+                                    if left_w >= 340.0 {
+                                        ui.add_space(2.0);
+                                        lower_inference_tagline(ui, 11.0, &pal);
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "Anthropic, OpenAI, Gemini & DeepSeek — one key, always below list prices.",
+                                    )
+                                    .size(11.0)
+                                    .color(pal.body_fg),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if icon_btn(
+                                    ui,
+                                    "x",
+                                    13.0,
+                                    22.0,
+                                    text_muted(),
+                                    "Close (won't show again)",
+                                )
+                                .clicked()
+                                {
+                                    action = LowerInferencePopupAction::Dismiss;
+                                }
+                                if lower_inference_secondary_btn(
+                                    ui,
+                                    "key",
+                                    "API keys",
+                                    false,
+                                    &pal,
+                                )
+                                .on_hover_text("Open Providers & API keys")
+                                .clicked()
+                                {
+                                    action = LowerInferencePopupAction::OpenApiKeys;
+                                }
+                                if lower_inference_cta_btn(ui, "Get an API key", &pal)
+                                    .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
+                                    .clicked()
+                                {
+                                    action = LowerInferencePopupAction::OpenReferral;
+                                }
+                            });
+                        });
+                    } else {
+                        // Compact stacked layout for narrow sidebars & portrait phones.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            lower_inference_logo(ui, 18.0, &pal);
+                            lower_inference_wordmark(ui, 12.5, &pal);
+                            if inner_w >= 188.0 {
+                                lower_inference_savings_pill(ui, "10%+ OFF", &pal);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_btn(
+                                    ui,
+                                    "x",
+                                    12.5,
+                                    18.0,
+                                    text_muted(),
+                                    "Close (won't show again)",
+                                )
+                                .clicked()
+                                {
+                                    action = LowerInferencePopupAction::Dismiss;
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Anthropic, OpenAI, Gemini & DeepSeek — one key, always below list prices.",
+                            )
+                            .size(11.0)
+                            .color(pal.body_fg),
+                        );
+
+                        ui.add_space(7.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                            if lower_inference_cta_btn(ui, "Get an API key", &pal)
+                                .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
+                                .clicked()
+                            {
+                                action = LowerInferencePopupAction::OpenReferral;
+                            }
+                            if lower_inference_secondary_btn(ui, "key", "API keys", false, &pal)
+                                .on_hover_text("Open Providers & API keys")
+                                .clicked()
+                            {
+                                action = LowerInferencePopupAction::OpenApiKeys;
+                            }
+                        });
+                    }
+                });
+
+            if let Some(slot) = deco_slot {
+                ui.painter().set(
+                    slot,
+                    build_lower_inference_backdrop_shapes(card_resp.response.rect, &pal),
+                );
+            }
+        });
+
+    action
+}
+
+/// Featured LowerInference referral card shown in the Providers & API keys area.
+fn render_lower_inference_settings_card(
+    ui: &mut egui::Ui,
+    endpoint_added: bool,
+) -> LowerInferenceSettingsAction {
+    let pal = LowerInferencePalette::current();
+    let mut action = LowerInferenceSettingsAction::None;
+    let mut deco_slot = None;
+
+    let card_resp = Frame::new()
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(pal.shadow)
+        .inner_margin(Margin {
+            left: 10,
+            right: 10,
+            top: 9,
+            bottom: 9,
+        })
+        .show(ui, |ui| {
+            deco_slot = Some(ui.painter().add(egui::Shape::Noop));
+            let inner_w = ui.available_width().max(120.0);
+            ui.set_width(inner_w);
+
+            if inner_w >= 480.0 {
+                // Wide layout: brand + details on the left, CTAs right-aligned.
+                let right_reserve = 214.0;
+                let left_w = (inner_w - right_reserve).max(200.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            lower_inference_logo(ui, 24.0, &pal);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                                    lower_inference_wordmark(ui, 13.0, &pal);
+                                    lower_inference_savings_pill(ui, "10%+ OFF", &pal);
+                                });
+                                lower_inference_tagline(ui, 11.0, &pal);
+                            });
+                        });
+                        ui.label(
+                            RichText::new(
+                                "One endpoint for Anthropic, OpenAI, Gemini & DeepSeek — below list prices, no expiry or monthly fees.",
+                            )
+                            .size(11.0)
+                            .color(pal.body_fg),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            lower_inference_feature_chip(ui, "Below list price", &pal);
+                            lower_inference_feature_chip(ui, "OpenAI-compatible", &pal);
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if endpoint_added {
+                            lower_inference_secondary_btn(ui, "check", "Added", true, &pal)
+                                .on_hover_text(
+                                    "LowerInference is already in OpenAI-Compatible Providers below",
+                                );
+                        } else if lower_inference_secondary_btn(
+                            ui,
+                            "plus",
+                            "Quick-add",
+                            false,
+                            &pal,
+                        )
+                        .on_hover_text(
+                            "Pre-fill LowerInference (https://api.lowerinference.com/v1) below",
+                        )
+                        .clicked()
+                        {
+                            action = LowerInferenceSettingsAction::AddEndpoint;
+                        }
+                        if lower_inference_cta_btn(ui, "Get an API key", &pal)
+                            .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
+                            .clicked()
+                        {
+                            action = LowerInferenceSettingsAction::OpenReferral;
+                        }
+                    });
+                });
+            } else {
+                // Compact stacked layout for narrow sidebars & portrait phones.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    lower_inference_logo(ui, 24.0, &pal);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                            lower_inference_wordmark(ui, 13.0, &pal);
+                            lower_inference_savings_pill(ui, "10%+ OFF", &pal);
+                        });
+                        lower_inference_tagline(ui, 11.0, &pal);
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "One endpoint for Anthropic, OpenAI, Gemini & DeepSeek — below list prices, no expiry or monthly fees.",
+                    )
+                    .size(11.0)
+                    .color(pal.body_fg),
+                );
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    lower_inference_feature_chip(ui, "Below list price", &pal);
+                    lower_inference_feature_chip(ui, "OpenAI-compatible", &pal);
+                });
+
+                ui.add_space(7.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    if lower_inference_cta_btn(ui, "Get an API key", &pal)
+                        .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
+                        .clicked()
+                    {
+                        action = LowerInferenceSettingsAction::OpenReferral;
+                    }
+                    if endpoint_added {
+                        lower_inference_secondary_btn(ui, "check", "Added", true, &pal)
+                            .on_hover_text("LowerInference is already in OpenAI-Compatible Providers below");
+                    } else if lower_inference_secondary_btn(ui, "plus", "Quick-add", false, &pal)
+                        .on_hover_text(
+                            "Pre-fill LowerInference (https://api.lowerinference.com/v1) below",
+                        )
+                        .clicked()
+                    {
+                        action = LowerInferenceSettingsAction::AddEndpoint;
+                    }
+                });
+            }
+        });
+
+    if let Some(slot) = deco_slot {
+        ui.painter().set(
+            slot,
+            build_lower_inference_backdrop_shapes(card_resp.response.rect, &pal),
+        );
+    }
+
+    action
 }
 
 fn menu_row_btn(ui: &mut egui::Ui, width: f32, icon: &str, label: &str, danger: bool) -> bool {
@@ -5383,6 +6363,39 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lower_inference_cards_stay_compact_on_wide_panels() {
+        let ctx = egui::Context::default();
+        ti::install(&ctx);
+        let mut popup_h = 0.0;
+        let mut settings_h = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(900.0);
+                let y0 = ui.cursor().min.y;
+                let _ = render_lower_inference_top_popup(ui);
+                popup_h = ui.cursor().min.y - y0;
+
+                let y1 = ui.cursor().min.y;
+                let _ = render_lower_inference_settings_card(ui, false);
+                settings_h = ui.cursor().min.y - y1;
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            popup_h > 30.0 && popup_h < 90.0,
+            "wide top popup should stay compact horizontal banner, got {popup_h}px"
+        );
+        assert!(
+            settings_h > 50.0 && settings_h < 140.0,
+            "wide settings card should stay compact horizontal card, got {settings_h}px"
+        );
+    }
 
     #[test]
     fn parses_gfm_table_cells_and_separators() {

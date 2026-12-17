@@ -510,6 +510,7 @@ struct HumPhaseEvents {
     seat_change: Option<SeatChange>,
     move_event: Option<(&'static str, f32)>,
     running_speed: Option<f32>,
+    floor_notifications: Vec<u64>,
     humanoid_server: Option<Ref>,
     seat_server: Option<Ref>,
 }
@@ -531,6 +532,12 @@ impl HumPhaseEvents {
 
     fn fire(&self, rt: &Runtime, h: Option<Ref>, seat: Option<Ref>, client: bool) {
         let Some(h) = h else { return };
+        // The server and each client can be standing on different surfaces.
+        if !self.floor_notifications.is_empty()
+            && rt.world_mut().is_some_and(|w| self.floor_notifications.contains(&w.d().id))
+        {
+            rt.notify_prop(h, "FloorMaterial");
+        }
         let seated = |active: bool| {
             let part = if active { seat.map(|s| rt.inst(s)).unwrap_or(Value::Nil) } else { Value::Nil };
             rt.fire(h, "Seated", vec![Value::Boolean(active), part]);
@@ -8806,9 +8813,10 @@ impl Game {
         // it synchronously right after launch.
         if realtime {
             // `before_async_physics` (e.g. `publish_local_peers`) expects the
-            // shown DataModel in front and leaves it there; pair with
-            // `server_front()` below so a no-op callback never double-swaps
-            // `self.doc` and `other_doc` when `showing == Side::Client`.
+            // shown DataModel in front and leaves it there (even when there are
+            // no peers); pair with `server_front()` below so a no-op callback
+            // never double-swaps `self.doc` and `other_doc` when
+            // `showing == Side::Client`.
             self.shown_front();
             before_async_physics(self, host);
             if self.play.is_none() {
@@ -8903,6 +8911,7 @@ impl Game {
                 seat_change,
                 move_event: o.move_event,
                 running_speed: o.running_speed,
+                floor_notifications: o.floor_notifications,
                 humanoid_server: o.humanoid.is_some().then_some(o.humanoid),
                 seat_server,
             });
@@ -11045,6 +11054,29 @@ mod client_start_order_tests {
     use rustudio_engine::runtime::{RunMode, Side};
 
     #[test]
+    fn realtime_peer_publication_preserves_the_viewed_client() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let play = game.play.as_ref().unwrap();
+        assert_eq!(play.showing, Side::Client);
+        let client = game.doc.id;
+        let server = play.other_doc.as_ref().unwrap().id;
+        assert_ne!(client, server);
+        let mut published = false;
+        game.step_play_with_pre_physics(1.0 / 60.0, &mut (), &super::PlayKeyboard::focused(), true, |game, _| {
+            published = true;
+            assert_eq!(game.doc.id, client);
+            game.server_front();
+            assert_eq!(game.doc.id, server);
+            game.shown_front();
+        });
+        assert!(published);
+        assert_eq!(game.doc.id, client);
+        assert_eq!(game.play.as_ref().unwrap().other_doc.as_ref().unwrap().id, server);
+        game.wait_for_play_physics();
+    }
+
+    #[test]
     fn play_uses_workspace_signal_behavior_on_both_sides() {
         use super::SignalMode;
         use rbx_dom_weak::{types::Enum, ustr};
@@ -11962,6 +11994,7 @@ mod client_start_order_tests {
     #[test]
     fn mouse_and_keys_on_a_console() {
         use rustudio_core::devices::Preferred;
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = Game::new(None);
         game.device = Some(device_view("xbox"));
         let f = game.device_input().flags;
@@ -12195,6 +12228,7 @@ mod client_start_order_tests {
 
     #[test]
     fn multi_touch_tap_activates_equipped_tool() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if rustudio_core::default_scripts::studio_dir().is_none() {
             return;
         }

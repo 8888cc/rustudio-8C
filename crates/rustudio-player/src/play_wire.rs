@@ -691,6 +691,7 @@ fn approx_variant_bytes(v: &Variant) -> usize {
         Variant::String(s) => s.len() + 5,
         Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).len() + 5,
         Variant::SharedString(s) => s.data().len() + 5,
+        Variant::NetAssetRef(n) => n.data().len() + 5,
         Variant::Content(_) | Variant::ContentId(_) => 64,
         Variant::Attributes(a) => 16 + a.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>(),
         Variant::Tags(t) => 8 + t.iter().map(|s| s.len() + 2).sum::<usize>(),

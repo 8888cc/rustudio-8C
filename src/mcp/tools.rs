@@ -103,6 +103,12 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("team_create_status", Read, false, false,
         "The live Team Create session of this window, if any: joining / connected, place and universe, script_editing_mode (\"live\" for Live Scripting vs \"drafts\" for Collaborative Editing), instance count, edits that could not be sent (unsynced) and why, the edits sent in the last 10 s (a disconnect may still drop those), script drafts (path, submitted, conflicting) and script commits waiting for the server. The server doesn't acknowledge plain edits: a rejected one ends the connection, and edits that can't be sent are warned about in the Output (team_create_wait collects them).",
         "{}", []),
+    tool!("gpu_memory", Read, false, false,
+        "What this window holds in graphics memory (on an integrated GPU that is system RAM): bytes allocated and reserved, and the allocations grouped by label, largest first (count, bytes). Use it to find what a place costs before and after a change.",
+        r#"{"top": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Groups to list (default 30)"}}"#, []),
+    tool!("mesh_cost", Read, false, false,
+        "Which meshes the place spends its triangles on: per mesh asset the parts that use it, its triangles at full detail and at each coarser level it carries (none: it draws at full detail from any distance), and parts x triangles, largest first, with one part as an example. Meshes not loaded yet are counted as unloaded.",
+        r#"{"top": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Meshes to list (default 30)"}}"#, []),
     tool!("capture_profile", Read, false, false,
         "Records a live MicroProfiler + Luau Script Profiler capture from this window for `seconds` (default 3) and returns the structured JSON report (frame times, lanes, hottest scopes with self/incl ms & source locations, frame spikes with culprits, counters, and top Luau scripts/functions). Works in Edit or Play mode. Pass `save_path` to also write a `.rsprof` (opens in View > MicroProfiler or profile_diff) or `.json` Chrome trace.",
         r#"{"seconds": {"type": "number", "minimum": 0.2, "maximum": 60, "description": "Duration to record in seconds (default 3)"},
@@ -225,6 +231,12 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("send_input", Play, true, false,
         "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: {\"key\": \"W\", \"hold\": 0.5} (egui key names: A-Z, Num0-9, Space, Enter, Escape, Tab, ArrowUp…, F1…), {\"click\": [x, y]} (3D view pixels), {\"type\": \"text\"}, {\"wheel\": notches}, {\"move\": [dx, dy]} (raw mouse motion), with optional \"at\" seconds from now. Waits until the last step has happened.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
+    tool!("frame_shot", Play, true, false,
+        "Frames an instance (or a point and radius) and returns a screenshot of it: tries camera positions round it (elevation and bearing), keeps the first from which parts and terrain don't hide it, and moves the editor camera there. For checking one spot in a big place without placing the camera by hand. Returns the PNG; with `path` it is also saved there.",
+        r#"{"target": {"type": "string", "description": "Instance path (GetFullName) or id; its parts' bounds are framed"}, "point": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z] to frame instead of a target"}, "radius": {"type": "number", "description": "Studs round `point` to keep in view (default 8)"}, "bearing": {"type": "number", "description": "Preferred compass bearing in degrees to look from (default: the current camera's)"}, "path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
+    tool!("shot_path", Play, true, false,
+        "Renders one frame per camera pose into a folder (0000.png, 0001.png, ...): a flight, a ride line or a turntable for review or a video. Each pose is {\"position\": [x, y, z], \"look_at\": [x, y, z]}; each frame is drawn after its pose is set. At most 3000 poses. Refuses to overwrite existing target PNGs unless `overwrite` is true.",
+        r#"{"poses": {"type": "array", "items": {"type": "object"}}, "dir": {"type": "string", "description": "Folder for the PNGs (absolute path; made if missing)"}, "overwrite": {"type": "boolean", "description": "Allow overwriting existing 0000.png.. files in dir (default false)"}}"#, ["poses", "dir"]),
     tool!("set_camera", Play, true, false,
         "Moves the editor camera (edit mode or the server view): position [x, y, z], yaw and pitch in degrees, optional vertical fov.",
         r#"{"position": {"type": "array", "items": {"type": "number"}}, "yaw": {"type": "number"}, "pitch": {"type": "number"}, "fov": {"type": "number"}}"#, ["position"]),
@@ -328,6 +340,7 @@ pub fn available_on_target(name: &str) -> bool {
                 | "list_plugins"
                 | "profile_diff"
                 | "send_input"
+                | "shot_path"
                 | "open_place"
                 | "save_place"
                 | "upload_asset"

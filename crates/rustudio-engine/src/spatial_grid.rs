@@ -569,6 +569,9 @@ pub struct SpatialGrid {
     worlds: FxHashMap<Ref, WorldGrid>,
     holder: FxHashMap<Ref, Ref>,
     scratch_units: Vec<u32>,
+    moved_assemblies: FxHashSet<(Ref, u32)>,
+    #[cfg(test)]
+    batch_bounds_parts: usize,
 }
 
 #[inline]
@@ -1719,13 +1722,16 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
 }
 
 /// Batched version of `on_prop_written(..., "CFrame")` for `WorldRoot:BulkMoveTo`.
-/// Borrows `SpatialGrid` once for the whole batch and avoids cloning single-part unit lists.
+/// All poses are final by this point. A carried assembly contributes every
+/// member to `refs`, but only needs one scan of its bounds, in first-seen order.
 pub fn on_cframes_written_batch(lua: &Lua, d: &Document, refs: &[Ref]) {
     if refs.is_empty() || lua.app_data_ref::<SpatialGrid>().is_none() {
         return;
     }
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
     sg.reset_if_doc_changed(d.id);
+    let sg = &mut *sg;
+    sg.moved_assemblies.clear();
     for &r in refs {
         let Some(&root) = sg.holder.get(&r) else { continue };
         let Some(wg) = sg.worlds.get_mut(&root) else { continue };
@@ -1734,12 +1740,15 @@ pub fn on_cframes_written_batch(lua: &Lua, d: &Document, refs: &[Ref]) {
         if u.place == Place::Waits {
             continue;
         }
-        let np = if u.parts.len() == 1 {
-            unit_place(d, &[r])
-        } else {
-            let parts = u.parts.clone();
-            unit_place(d, &parts)
-        };
+        // IDs are local to a WorldRoot. Keep single-part moves off the hash path.
+        if u.parts.len() > 1 && !sg.moved_assemblies.insert((root, uid)) {
+            continue;
+        }
+        #[cfg(test)]
+        {
+            sg.batch_bounds_parts += u.parts.len();
+        }
+        let np = unit_place(d, &u.parts);
         wg.set_place(uid, np, false);
     }
 }
@@ -1875,5 +1884,51 @@ pub fn for_filed_parts(lua: &Lua, d: &Document, root: Ref, mut f: impl FnMut(Ref
                 f(p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RunMode, Runtime, World};
+
+    #[test]
+    fn bulk_move_scans_welded_bounds_once_per_assembly_per_batch() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local function assembly(z)
+                local root = Instance.new("Part")
+                root.Anchored = true
+                root.Position = Vector3.new(0, 50, z)
+                root.Parent = workspace
+                local tip
+                for i = 1, 64 do
+                    tip = Instance.new("Part")
+                    tip.Position = root.Position + Vector3.new(0, 0, i * 4)
+                    tip.Parent = workspace
+                    local weld = Instance.new("WeldConstraint")
+                    weld.Part0, weld.Part1 = root, tip
+                    weld.Parent = tip
+                end
+                return root, tip
+            end
+            local function hit(x, z)
+                local r = workspace:Raycast(Vector3.new(x, 60, z), Vector3.new(0, -20, 0))
+                return r and r.Instance
+            end
+            local a, tipA = assembly(0)
+            local b, tipB = assembly(500)
+            assert(hit(0, 256) == tipA and hit(0, 756) == tipB)
+            for i = 1, 2 do
+                local x = i * 600
+                workspace:BulkMoveTo({a, b}, {CFrame.new(x, 50, 0), CFrame.new(x, 50, 500)})
+                assert(not hit(x - 600, 256) and not hit(x - 600, 756))
+                assert(hit(x, 256) == tipA and hit(x, 756) == tipB)
+            end
+        "#).exec().unwrap();
+        let grid = rt.lua.app_data_ref::<SpatialGrid>().unwrap();
+        assert_eq!(grid.batch_bounds_parts, 2 * 2 * 65);
     }
 }

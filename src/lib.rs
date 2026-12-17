@@ -141,6 +141,7 @@ pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
 pub mod touch_scroll;
+pub mod touch_text_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;

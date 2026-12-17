@@ -919,12 +919,47 @@ pub fn is_archivable(inst: &rbx_dom_weak::Instance) -> bool {
     !matches!(inst.properties.get(&arch_lower), Some(Variant::Bool(false)))
 }
 
+/// True when a `PartOperation` has an older Rustudio-generated `MeshData2`
+/// (`CSGMDL` v5 with `nt == 0`, no tangents) and no modern `SolidMeshHolder`
+/// or cloud `AssetId`/`Content`. Upgrading it on serialization lets existing
+/// places publish cleanly to Roblox without rebuilding every union.
+fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
+    if !matches!(
+        inst.class.as_str(),
+        "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
+    ) {
+        return false;
+    }
+    let has_holder = matches!(
+        inst.properties.get(&crate::ukey!("SolidMeshHolder")),
+        Some(Variant::NetAssetRef(h)) if !h.data().is_empty()
+    );
+    if has_holder {
+        return false;
+    }
+    let has_cloud = [
+        crate::ukey!("AssetId"),
+        crate::ukey!("SolidModelContent"),
+        crate::ukey!("Content"),
+    ]
+    .into_iter()
+    .any(|k| content_string(inst.properties.get(&k).cloned()).is_some());
+    if has_cloud {
+        return false;
+    }
+    matches!(
+        inst.properties.get(&crate::ukey!("MeshData2")),
+        Some(Variant::SharedString(s)) if crate::mesh::csgmdl_missing_tangents(s.data())
+    )
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
     let decal = crate::ukey!("Decal");
     let texture = crate::ukey!("Texture");
     let mut decals = Vec::new();
+    let mut upgrade_unions = Vec::new();
     let mut colors = false;
     let mut skipped_roots = false;
     let mut non_archivable_descendants = Vec::new();
@@ -955,13 +990,21 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                     decals.push(cur);
                 }
             }
+            if needs_solid_mesh_upgrade(inst) {
+                upgrade_unions.push(cur);
+            }
             colors = colors || has_legacy_color(inst);
             for &child in inst.children().iter().rev() {
                 stack.push((child, false));
             }
         }
     }
-    if !skipped_roots && non_archivable_descendants.is_empty() && !colors && decals.is_empty() {
+    if !skipped_roots
+        && non_archivable_descendants.is_empty()
+        && !colors
+        && decals.is_empty()
+        && upgrade_unions.is_empty()
+    {
         return None;
     }
     let keep_roots: Vec<Ref> = refs
@@ -987,6 +1030,47 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                 let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
                 for key in &keys[first + 1..] {
                     inst.properties.remove(key);
+                }
+            }
+        }
+    }
+    if !upgrade_unions.is_empty() {
+        let mut upgraded_cache: std::collections::HashMap<
+            rbx_dom_weak::types::SharedStringHash,
+            rbx_dom_weak::types::NetAssetRef,
+        > = std::collections::HashMap::new();
+        let md2_key = crate::ukey!("MeshData2");
+        let holder_key = crate::ukey!("SolidMeshHolder");
+        let ff_key = crate::ukey!("FormFactor");
+        let fluid_key = crate::ukey!("FluidFidelity");
+        let fluid_int_key = crate::ukey!("FluidFidelityInternal");
+        for r in upgrade_unions {
+            let Some(&mapped) = map.get(&r) else { continue };
+            let Some(inst) = clean.get_by_ref_mut(mapped) else { continue };
+            let Some(Variant::SharedString(s)) = inst.properties.get(&md2_key) else {
+                continue;
+            };
+            let hash = s.hash();
+            let holder = if let Some(cached) = upgraded_cache.get(&hash) {
+                cached.clone()
+            } else {
+                let Ok(parsed) = crate::mesh::parse(s.data()) else { continue };
+                let Ok(bytes) = crate::mesh::encode_solid_mesh_holder_from_mesh(&parsed) else {
+                    continue;
+                };
+                let net = rbx_dom_weak::types::NetAssetRef::new(bytes);
+                upgraded_cache.insert(hash, net.clone());
+                net
+            };
+            inst.properties.insert(holder_key, Variant::NetAssetRef(holder));
+            inst.properties.remove(&md2_key);
+            if !inst.properties.contains_key(&ff_key) {
+                inst.properties
+                    .insert(ff_key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
+            }
+            if !inst.properties.contains_key(&fluid_int_key) {
+                if let Some(v) = inst.properties.get(&fluid_key).cloned() {
+                    inst.properties.insert(fluid_int_key, v);
                 }
             }
         }
@@ -10114,5 +10198,154 @@ mod spill_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn serialization_upgrades_legacy_no_tangent_unions_to_solid_mesh_holder() {
+        use rbx_dom_weak::types::{ContentId, SharedString};
+
+        let make_csgmdl = |with_tangents: bool| -> Vec<u8> {
+            let mut b = b"CSGMDL".to_vec();
+            b.extend(5u32.to_le_bytes());
+            let mut x: u32 = 1337;
+            let mut key = [0u8; 31];
+            for kb in &mut key {
+                x = x.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+                *kb = (((x >> 16) & 0x7fff) % 127) as u8;
+            }
+            for (i, v) in b.iter_mut().enumerate() {
+                *v ^= key[i % key.len()];
+            }
+            b.extend(3u16.to_le_bytes()); // positions
+            for v in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0] {
+                b.extend(v.to_le_bytes());
+            }
+            b.extend(3u16.to_le_bytes()); // normals
+            b.extend((3u32 * 6).to_le_bytes());
+            for _ in 0..3 {
+                for q in [0x7fffu16, 0x7fffu16, 0xfffeu16] {
+                    b.extend(q.to_le_bytes());
+                }
+            }
+            b.extend(3u16.to_le_bytes()); // colors
+            for _ in 0..3 {
+                b.extend([200u8, 100, 50, 255]);
+            }
+            b.extend(3u16.to_le_bytes()); // tags
+            b.extend([3u8, 3, 3]);
+            b.extend(3u16.to_le_bytes()); // uvs
+            for v in [0.0f32, 0.0, 2.0, 0.0, 0.0, -2.0] {
+                b.extend(v.to_le_bytes());
+            }
+            if with_tangents {
+                b.extend(3u16.to_le_bytes());
+                b.extend((3u32 * 6).to_le_bytes());
+                for _ in 0..3 {
+                    for q in [0xfffeu16, 0x7fffu16, 0x7fffu16] {
+                        b.extend(q.to_le_bytes());
+                    }
+                }
+            } else {
+                b.extend(0u16.to_le_bytes());
+            }
+            b.extend(3u32.to_le_bytes()); // ni
+            b.extend(3u32.to_le_bytes()); // nb
+            b.extend([0u8, 1, 1]); // indices 0, 1, 2
+            b.push(2);
+            b.extend(0u32.to_le_bytes());
+            b.extend(3u32.to_le_bytes());
+            b
+        };
+
+        let old_blob = SharedString::new(make_csgmdl(false));
+        let studio_blob = SharedString::new(make_csgmdl(true));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("OldWallA")
+                .with_property("MeshData2", Variant::SharedString(old_blob.clone()))
+                .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(1))),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("OldWallB")
+                .with_property("MeshData2", Variant::SharedString(old_blob.clone())),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("RealStudioV5")
+                .with_property("MeshData2", Variant::SharedString(studio_blob.clone())),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("CloudUnion")
+                .with_property("MeshData2", Variant::SharedString(old_blob))
+                .with_property("AssetId", Variant::ContentId(ContentId::from("rbxassetid://10540475849"))),
+        );
+
+        let mut zstd_bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut zstd_bytes)
+            .expect("zstd encode");
+        let rt = Document::from_place_bytes(&zstd_bytes, "upgraded.rbxl".into()).expect("decode");
+
+        let by_name = |name: &str| {
+            rt.dom
+                .descendants()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let wall_a = by_name("OldWallA");
+        let wall_b = by_name("OldWallB");
+        let holder_a = match wall_a.properties.get(&ustr("SolidMeshHolder")) {
+            Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => h,
+            other => panic!("OldWallA should have non-empty SolidMeshHolder, got {other:?}"),
+        };
+        let holder_b = match wall_b.properties.get(&ustr("SolidMeshHolder")) {
+            Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => h,
+            other => panic!("OldWallB should have non-empty SolidMeshHolder, got {other:?}"),
+        };
+        assert_eq!(holder_a.hash(), holder_b.hash(), "identical walls should share one NetAssetRef");
+        assert!(crate::mesh::parse(holder_a.data()).is_ok(), "upgraded SolidMeshHolder must parse");
+        assert!(
+            match wall_a.properties.get(&ustr("MeshData2")) {
+                None => true,
+                Some(Variant::SharedString(s)) => s.data().is_empty(),
+                _ => false,
+            },
+            "OldWallA legacy MeshData2 should be cleared"
+        );
+        assert_eq!(
+            wall_a.properties.get(&ustr("FluidFidelityInternal")),
+            Some(&Variant::Enum(Enum::from_u32(1)))
+        );
+
+        // Real Studio CSGMDL v5 (with tangents) and cloud-backed unions stay untouched.
+        let real_v5 = by_name("RealStudioV5");
+        assert!(
+            matches!(real_v5.properties.get(&ustr("MeshData2")), Some(Variant::SharedString(s)) if s.data() == studio_blob.data()),
+            "real Studio CSGMDL v5 with tangents should stay intact"
+        );
+        let cloud = by_name("CloudUnion");
+        assert!(
+            match cloud.properties.get(&ustr("SolidMeshHolder")) {
+                None => true,
+                Some(Variant::NetAssetRef(h)) => h.data().is_empty(),
+                _ => false,
+            },
+            "cloud-backed union should not be rewritten"
+        );
+
+        // XML save must also succeed with NetAssetRef.
+        let mut xml_bytes = Vec::new();
+        let roots = doc.save_roots();
+        xml_to_writer(&doc.dom, &roots, &mut xml_bytes).expect("xml encode with NetAssetRef");
+        let xml_str = String::from_utf8(xml_bytes).expect("utf8 xml");
+        assert!(xml_str.contains("SolidMeshHolder"), "XML should serialize upgraded SolidMeshHolder");
     }
 }

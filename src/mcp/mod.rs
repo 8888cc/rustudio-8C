@@ -262,9 +262,16 @@ pub(crate) enum Op {
         requested: bool,
         settled: bool,
         asked: Instant,
+        /// `Game::frame_no` when asked: the shot is a frame drawn after it,
+        /// so a camera moved in the same call (frame_shot) is in the picture.
+        after: u64,
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
+    /// `shot_path`: one frame per camera pose into `dir`; `next` is the pose
+    /// on screen, saved once two frames are drawn after `after`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
     Play { want: bool },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
