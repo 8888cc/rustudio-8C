@@ -1793,7 +1793,12 @@ pub fn scan_dom_assets(doc: &Document) -> Vec<AssetEntry> {
             let raw_str: Option<&str> = match val {
                 Variant::Content(c) => c.as_uri(),
                 Variant::ContentId(c) => Some(c.as_str()),
-                Variant::String(s) if pname.ends_with("Id") || pname.contains("Texture") || pname == "Image" => {
+                Variant::String(s)
+                    if pname.ends_with("Id")
+                        || pname == "AnimationContent"
+                        || pname.contains("Texture")
+                        || pname == "Image" =>
+                {
                     Some(s.as_str())
                 }
                 _ => None,
@@ -1836,7 +1841,7 @@ pub fn scan_dom_assets(doc: &Document) -> Vec<AssetEntry> {
 fn infer_dom_asset_kind(class: &str, prop: &str) -> AssetKind {
     match (class, prop) {
         ("Sound", _) | (_, "SoundId") => AssetKind::Audio,
-        ("Animation", _) | (_, "AnimationId") => AssetKind::Animation,
+        ("Animation" | "AnimationPlayer", _) | (_, "AnimationId" | "AnimationContent") => AssetKind::Animation,
         ("VideoFrame", _) | (_, "Video") => AssetKind::Video,
         ("PackageLink", _) | (_, "PackageId") => AssetKind::Package,
         (_, "MeshId") => AssetKind::MeshPart,
@@ -2070,5 +2075,36 @@ mod tests {
         assert_eq!(am.places.root_place_id, Some(300));
         assert!(!am.places.places.iter().find(|p| p.id == 100).unwrap().is_start_place);
         assert!(am.places.places.iter().find(|p| p.id == 300).unwrap().is_start_place);
+    }
+
+    #[test]
+    fn scan_dom_assets_classifies_animation_content_as_animation() {
+        use rbx_dom_weak::types::Content;
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        doc.insert(
+            ws,
+            InstanceBuilder::new("Animation")
+                .with_name("EquipAnim")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://14038853412")),
+                ),
+        );
+        doc.insert(
+            ws,
+            InstanceBuilder::new("AnimationPlayer")
+                .with_name("WalkPlayer")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://24038853412")),
+                ),
+        );
+        let assets = scan_dom_assets(&doc);
+        let a1 = assets.iter().find(|a| a.id == 14038853412).expect("EquipAnim");
+        let a2 = assets.iter().find(|a| a.id == 24038853412).expect("WalkPlayer");
+        assert_eq!(a1.kind, AssetKind::Animation);
+        assert_eq!(a2.kind, AssetKind::Animation);
     }
 }

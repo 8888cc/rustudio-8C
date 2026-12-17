@@ -1,7 +1,7 @@
 //! Batch re-upload / migrate animations referenced in the current place or
 //! selection.
 //!
-//! Scans `Animation.AnimationId` properties (and optionally `rbxassetid://` /
+//! Scans `Animation.AnimationId` / `AnimationContent` properties (and optionally `rbxassetid://` /
 //! `roblox.com/asset/?id=` URIs inside Luau scripts), downloads each accessible
 //! animation from Roblox, validates that the payload is an `AnimationClip`
 //! (`KeyframeSequence` or `CurveAnimation`), re-uploads it to the chosen owner
@@ -93,7 +93,7 @@ impl ScanScope {
     }
 }
 
-/// A single `AnimationId` property occurrence on an instance.
+/// A single `AnimationId` / `AnimationContent` property occurrence on an instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnimPropRef {
     pub(crate) inst: Ref,
@@ -132,6 +132,14 @@ pub(crate) struct AnimCandidate {
 }
 
 impl AnimCandidate {
+    fn unique_instance_count(&self) -> usize {
+        let mut seen = HashSet::with_capacity(self.instance_refs.len());
+        for pref in &self.instance_refs {
+            seen.insert(pref.inst);
+        }
+        seen.len()
+    }
+
     fn script_occurrence_count(&self) -> usize {
         self.script_refs.iter().map(|s| s.count).sum()
     }
@@ -415,13 +423,22 @@ pub(crate) fn scan_animations(
         };
         let class = inst.class.as_str();
 
-        // 1. Animation instances and AnimationId properties.
-        for (prop, val) in &inst.properties {
-            let pname = prop.as_str();
-            let is_anim_prop = pname == "AnimationId" || (class == "Animation" && pname.ends_with("Id"));
-            if !is_anim_prop {
-                continue;
-            }
+        // 1. Animation instances and AnimationId / AnimationContent properties.
+        // Sort matching properties deterministically (AnimationContent before AnimationId)
+        // since `inst.properties` is a hash map.
+        let mut anim_props: Vec<(Ustr, &Variant)> = inst
+            .properties
+            .iter()
+            .filter_map(|(prop, val)| {
+                let pname = prop.as_str();
+                let is_anim_prop = matches!(pname, "AnimationId" | "AnimationContent")
+                    || (class == "Animation" && pname.ends_with("Id"));
+                is_anim_prop.then_some((*prop, val))
+            })
+            .collect();
+        anim_props.sort_by_key(|(p, _)| p.as_str());
+
+        for (prop, val) in anim_props {
             let raw_str = match val {
                 Variant::Content(c) => c.as_uri(),
                 Variant::ContentId(c) => Some(c.as_str()),
@@ -439,7 +456,10 @@ pub(crate) fn scan_animations(
                 script_counts: HashMap::new(),
             });
             let trimmed = inst.name.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Animation") {
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("Animation")
+                && !trimmed.eq_ignore_ascii_case("AnimationPlayer")
+            {
                 entry.best_name.get_or_insert_with(|| trimmed.to_string());
             } else if !trimmed.is_empty() {
                 // If the Animation itself is just named "Animation", use parent's name if helpful.
@@ -458,7 +478,7 @@ pub(crate) fn scan_animations(
             }
             entry.instance_refs.push(AnimPropRef {
                 inst: r,
-                prop: *prop,
+                prop,
                 original: raw.to_string(),
             });
         }
@@ -678,6 +698,7 @@ pub(crate) fn apply_reupload_mapping(
         };
         let remote = format!("rbxassetid://{new_id}");
 
+        let mut updated_insts: HashSet<Ref> = HashSet::new();
         for pref in &cand.instance_refs {
             let Some(inst) = doc.dom.get_by_ref(pref.inst) else {
                 continue;
@@ -701,7 +722,9 @@ pub(crate) fn apply_reupload_mapping(
                 _ => continue,
             };
             edits.push((pref.inst, pref.prop, next));
-            summary.prop_updates += 1;
+            if updated_insts.insert(pref.inst) {
+                summary.prop_updates += 1;
+            }
         }
 
         if include_scripts {
@@ -2308,7 +2331,7 @@ fn draw_animation_card(
                         mini_pill(ui, STUDIO_BLUE, &s);
                     }
                     if !cand.instance_refs.is_empty() {
-                        let n = cand.instance_refs.len();
+                        let n = cand.unique_instance_count();
                         let s = if n == 1 {
                             "1 anim".to_string()
                         } else {
@@ -3233,6 +3256,81 @@ mod tests {
         };
         assert!(restored_src.contains("Slash = \"rbxassetid://1001\""));
         assert!(restored_src.contains("Legacy = \"https://www.roblox.com/asset/?id=1001\""));
+    }
+
+    #[test]
+    fn scans_and_rewrites_animation_content_and_twins() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let equip = doc.insert(
+            ws,
+            InstanceBuilder::new("Animation")
+                .with_name("EquipAnim")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://14038853412")),
+                ),
+        );
+        let player = doc.insert(
+            ws,
+            InstanceBuilder::new("AnimationPlayer")
+                .with_name("WalkPlayer")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://14038853412")),
+                ),
+        );
+        let both = doc.insert(
+            ws,
+            InstanceBuilder::new("Animation")
+                .with_name("TwinAnim")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://14038853412")),
+                )
+                .with_property("AnimationId", ContentId::from("rbxassetid://14038853412")),
+        );
+
+        let cands = scan_animations(&doc, &ScanScope::WholePlace, false);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].id, 14038853412);
+        assert_eq!(cands[0].name, "EquipAnim");
+        // Both AnimationContent and AnimationId exist on `both`, but unique_instance_count
+        // reports 3 animation instances rather than double-counting the twin pair.
+        assert_eq!(cands[0].unique_instance_count(), 3);
+
+        let mut map = HashMap::new();
+        map.insert(14038853412, 99887766);
+        let summary = apply_reupload_mapping(&mut doc, &cands, &map, false);
+        assert_eq!(summary.prop_updates, 3);
+
+        assert_eq!(
+            doc.prop(equip, "AnimationContent"),
+            Some(Variant::Content(Content::from_uri("rbxassetid://99887766")))
+        );
+        assert_eq!(
+            doc.prop(player, "AnimationContent"),
+            Some(Variant::Content(Content::from_uri("rbxassetid://99887766")))
+        );
+        assert_eq!(
+            doc.prop(both, "AnimationContent"),
+            Some(Variant::Content(Content::from_uri("rbxassetid://99887766")))
+        );
+        assert_eq!(
+            doc.prop(both, "AnimationId"),
+            Some(Variant::ContentId(ContentId::from("rbxassetid://99887766")))
+        );
+
+        // Single Undo restores all instances cleanly.
+        assert!(doc.undo().is_some());
+        assert_eq!(
+            doc.prop(equip, "AnimationContent"),
+            Some(Variant::Content(Content::from_uri("rbxassetid://14038853412")))
+        );
+        assert_eq!(
+            doc.prop(both, "AnimationId"),
+            Some(Variant::ContentId(ContentId::from("rbxassetid://14038853412")))
+        );
     }
 
     #[test]
