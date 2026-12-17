@@ -7,8 +7,9 @@
 //! alone: server physics and replication own them.
 //!
 //! WeldConstraint and RigidConstraint hold their parts too (one assembly in
-//! Studio): a WeldConstraint keeps the offset its parts had when it is first
-//! seen here, a RigidConstraint Attachment0 · Attachment1⁻¹. Without them a
+//! Studio): a WeldConstraint uses its latched `CFrame0` offset when active
+//! (falling back to the offset its parts had when first seen here), a
+//! RigidConstraint Attachment0 · Attachment1⁻¹. Without them a
 //! Laser Tag view model's Trim pieces, welded to its animated Body, stayed in
 //! the rest pose while the Body swung through Reload.
 
@@ -517,6 +518,8 @@ fn is_rig_or_joint_mark(m: &doc::Mark) -> bool {
                 | "CurrentAngle"
                 | "C0"
                 | "C1"
+                | "CFrame0"
+                | "State"
                 | "Part0"
                 | "Part1"
                 | "Attachment0"
@@ -1051,6 +1054,9 @@ impl ClientJoints {
             return rustudio_core::body::joint_frames_for(cd, joint);
         }
         if !rustudio_core::body::joint_enabled(cd, j) {
+            if class == "WeldConstraint" {
+                self.welds.remove(&j);
+            }
             return None;
         }
         let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
@@ -1060,6 +1066,10 @@ impl ClientJoints {
             return Some((p0, p1, c0, c1));
         }
         let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
+        if let Some(rel) = rustudio_core::body::weld_offset(cd, j) {
+            self.welds.insert(j, (p0, p1, rel));
+            return Some((p0, p1, rel, ident));
+        }
         match self.welds.get(&j) {
             Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
             _ => {
@@ -2285,6 +2295,100 @@ mod tests {
         assert!(
             (pos(&d, handle) - Vec3::new(10.5, 6.5, -3.0)).length() < 1e-4,
             "external welded accessory did not follow Motor6D.Transform: {:?}",
+            pos(&d, handle)
+        );
+    }
+
+    /// When a script creates a `WeldConstraint` attached to an animated limb,
+    /// `CFrame0` + `State` bit 2 are latched at activation time. If the rig's
+    /// root or `Motor6D.Transform` updates before `ClientJoints::solve` first
+    /// sees the weld, `pose_rigs_with` moves the limb before `solve_rest` runs,
+    /// so `ClientJoints` must honor `CFrame0` instead of re-capturing a drifted
+    /// `Part0⁻¹ · Part1`. Updating `CFrame0` later (e.g. via `Part.Position`)
+    /// must also refresh the solved offset.
+    #[test]
+    fn weld_constraint_uses_latched_cframe0_when_limb_moves_before_first_solve() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hum = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(0.0, 5.0, 0.0)),
+        );
+        let torso = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("UpperTorso")
+                .with_property("CFrame", at(0.0, 6.0, 0.0)),
+        );
+        let waist = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("C0", at(0.0, 1.0, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0))
+                .with_property("Transform", at(0.0, 0.0, 0.0)),
+        );
+        let replicated: rustudio_core::RefMap =
+            [character, hum, root, torso, waist].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &replicated);
+
+        // Script spawns an external welded accessory at localOffset = (0, 0.5, -0.8)
+        // from torso (0, 6, 0), latching CFrame0 + State=3.
+        let visuals = d.dom.insert(ws, InstanceBuilder::new("Folder").with_name("ExternalVisuals"));
+        let handle = d.dom.insert(
+            visuals,
+            InstanceBuilder::new("Part")
+                .with_name("Necklace")
+                .with_property("CFrame", at(0.0, 6.5, -0.8)),
+        );
+        let weld = d.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", torso)
+                .with_property("Part1", handle)
+                .with_property("CFrame0", at(0.0, 0.5, -0.8))
+                .with_property("State", Variant::Int32(3)),
+        );
+        d.mark_tree(visuals);
+
+        // Before ClientJoints::solve runs, Animator advances Waist.Transform
+        // (tilting/shifting torso by 0.2 studs in X).
+        d.dom
+            .get_by_ref_mut(waist)
+            .unwrap()
+            .properties
+            .insert(ustr("Transform"), Variant::CFrame(at(0.2, 0.0, 0.0)));
+        d.mark_prop(waist, ustr("Transform"));
+
+        cj.solve(&mut d, &replicated);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(0.2, 6.0, 0.0)).length() < 1e-4);
+        assert!(
+            (pos(&d, handle) - Vec3::new(0.2, 6.5, -0.8)).length() < 1e-4,
+            "weld drifted from latched CFrame0: {:?}",
+            pos(&d, handle)
+        );
+
+        // Later updating CFrame0 (as Part.Position does) updates the solved pose.
+        d.dom
+            .get_by_ref_mut(weld)
+            .unwrap()
+            .properties
+            .insert(ustr("CFrame0"), Variant::CFrame(at(0.0, 1.0, -0.4)));
+        d.mark_prop(weld, ustr("CFrame0"));
+        cj.solve(&mut d, &replicated);
+        assert!(
+            (pos(&d, handle) - Vec3::new(0.2, 7.0, -0.4)).length() < 1e-4,
+            "updated CFrame0 did not take effect: {:?}",
             pos(&d, handle)
         );
     }

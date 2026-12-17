@@ -1471,8 +1471,9 @@ fn push_rigid_edge(
     }
     if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
         let held = match ji.class.as_str() {
-            "WeldConstraint" => crate::runtime::weld_offset(doc, j),
+            "WeldConstraint" => rustudio_core::body::weld_offset(doc, j),
             "RigidConstraint" => {
+
                 let att = |k: &str| match doc.prop(j, k) {
                     Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
                     _ => None,
