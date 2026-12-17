@@ -1837,7 +1837,7 @@ mod gpu_tests {
         let too_big = device.limits().max_texture_dimension_2d.saturating_mul(2).max(65536);
         let (param_layers, params) = MaterialArrays::default_params(false);
         let expected_len = params.len();
-        let err = MaterialArrays::try_with_params(&device, too_big, 4, param_layers, params);
+        let err = MaterialArrays::try_with_params(&device, &queue, too_big, 4, param_layers, params);
         let Ok((returned_params, _)) = err.map_or_else(Ok, |_| Err(())) else {
             panic!("oversized MaterialArrays allocation must fail");
         };
@@ -1847,9 +1847,112 @@ mod gpu_tests {
         // without issuing invalid write_texture/create_view calls or poisoning globals.
         assert!(Renderer::try_cube_view_mipped(&device, &queue, too_big, &[]).is_err());
 
+        // Oversized buffer creation returns Err cleanly instead of panicking inside create_buffer_init.
+        let huge_buf = device.limits().max_buffer_size.saturating_add(1024);
+        assert!(try_create_buffer_with_data_sized(&device, &queue, "oversized", huge_buf, &[], wgpu::BufferUsages::VERTEX).is_err());
+
         // Existing sky state and globals_bg remain valid and usable.
         assert_eq!(r.sky_size, 4);
         r.rebind_globals(&device);
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    #[test]
+    fn material_arrays_copy_layers_preserves_texels_when_compacting_resolution() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: material_arrays_copy_layers_preserves_texels_when_compacting_resolution skipped");
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (param_layers, params) = MaterialArrays::default_params(false);
+        let src = MaterialArrays::try_with_params(&device, &queue, 128, 2, param_layers, params.clone())
+            .expect("128x128 src material arrays");
+        let dst = MaterialArrays::try_with_params(&device, &queue, 64, 4, param_layers, params)
+            .expect("64x64 compacted material arrays");
+
+        // Populate every mip of layer 0 on src with distinct non-black albedo and
+        // non-mirror surface texels (normal=(0,0,1), rough=180, metal=24).
+        let albedo_px = [180u8, 120, 90, 255];
+        let surface_px = [128u8, 128, 180, 24];
+        let emission_px = [32u8, 200];
+        for mip in 0..mip_levels(128, 128) {
+            let side = (128 >> mip).max(1);
+            let n = (side * side) as usize;
+            let a_data = albedo_px.repeat(n);
+            let s_data = surface_px.repeat(n);
+            let e_data = emission_px.repeat(n);
+            let write_mip = |tex: &wgpu::Texture, data: &[u8], channels: u32| {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * channels),
+                        rows_per_image: Some(side),
+                    },
+                    wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                );
+            };
+            write_mip(&src.albedo, &a_data, 4);
+            write_mip(&src.surface, &s_data, 4);
+            write_mip(&src.emission, &e_data, 2);
+        }
+
+        // Compacting 128 -> 64 must copy from src mip 1.. into dst mip 0.. instead of leaving zeros.
+        assert!(dst.copy_layers(&device, &queue, &src, 1));
+        // Upsampling 64 -> 128 with live layers must be refused cleanly.
+        assert!(!src.copy_layers(&device, &queue, &dst, 1));
+
+        let read_texel0 = |tex: &wgpu::Texture, bpp: u32| -> Vec<u8> {
+            let bpr = 256u32;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mat readback"),
+                size: bpr as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let out = slice.get_mapped_range().unwrap()[..bpp as usize].to_vec();
+            buf.unmap();
+            out
+        };
+
+        assert_eq!(read_texel0(&dst.albedo, 4), albedo_px);
+        assert_eq!(read_texel0(&dst.surface, 4), surface_px);
+        assert_eq!(read_texel0(&dst.emission, 2), emission_px);
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
@@ -1904,19 +2007,55 @@ mod sky_env_tests {
     }
 
     #[test]
-    fn material_grow_candidates_step_down_on_initial_grow_and_tighten_on_regrow() {
+    fn material_grow_candidates_step_down_on_initial_grow_and_compact_on_regrow() {
         // Initial grow from 1x1 placeholder tries requested size/cap, then tight cap,
         // then halved sizes down to 128 px.
         assert_eq!(
             material_grow_candidates(1, 1024, 1, 4),
             vec![(1024, 4), (1024, 1), (512, 1), (256, 1), (128, 1)],
         );
-        // Existing array preserves its layer size so copy_layers remains valid,
-        // falling back from power-of-two capacity to exact needed layers.
+        // Existing array compacts via mip-shifted copy_layers down to 128 px on OOM.
         assert_eq!(
             material_grow_candidates(512, 512, 5, 8),
-            vec![(512, 8), (512, 5)],
+            vec![(512, 8), (512, 5), (256, 5), (128, 5)],
         );
+        // Compacting from 1024 -> 512 after OOM starts at 512 and can step down further.
+        assert_eq!(
+            material_grow_candidates(1024, 512, 9, 16),
+            vec![(512, 16), (512, 9), (256, 9), (128, 9)],
+        );
+        // Existing array never upsamples above cur_size (copy_layers only downscales).
+        assert_eq!(
+            material_grow_candidates(512, 1024, 9, 16),
+            vec![(512, 16), (512, 9), (256, 9), (128, 9)],
+        );
+    }
+
+    #[test]
+    fn effective_viewport_samples_preserves_msaa_on_high_vram_after_unrelated_oom() {
+        // Capable >3 GiB desktop GPU keeps 4x MSAA after an unrelated material/texture OOM
+        // because ensure_target itself guards MSAA allocation via msaa_unavailable.
+        assert_eq!(effective_viewport_samples(4, true, false, false, true, false), 4);
+        // Drops to 1x once an MSAA target allocation itself actually fails.
+        assert_eq!(effective_viewport_samples(4, true, true, false, true, false), 1);
+        // Constrained low-VRAM GPU drops to 1x after OOM to free target memory.
+        assert_eq!(effective_viewport_samples(4, true, false, true, true, false), 1);
+        // Mobile or adapters without sampled MSAA always stay at 1x.
+        assert_eq!(effective_viewport_samples(4, false, false, false, false, false), 1);
+        assert_eq!(effective_viewport_samples(4, true, false, false, false, true), 1);
+    }
+
+    #[test]
+    fn neutral_material_stub_values_avoid_black_albedo_and_mirror_roughness() {
+        // Albedo must be opaque white so sampling a stub never turns parts black.
+        assert_eq!(NEUTRAL_MATERIAL_ALBEDO, [255, 255, 255, 255]);
+        // Surface must have flat tangent normal (128, 128 -> xy=0, z=1), non-mirror
+        // roughness (~0.64), and zero metalness.
+        assert_eq!(NEUTRAL_MATERIAL_SURFACE[0], 128);
+        assert_eq!(NEUTRAL_MATERIAL_SURFACE[1], 128);
+        assert!(NEUTRAL_MATERIAL_SURFACE[2] >= 128);
+        assert_eq!(NEUTRAL_MATERIAL_SURFACE[3], 0);
+        assert_eq!(NEUTRAL_MATERIAL_EMISSION, [0, 0]);
     }
 
     #[test]
@@ -3068,23 +3207,85 @@ impl Drop for TerrainChunk {
     }
 }
 
+/// Allocates a GPU buffer of `size` bytes and uploads `contents` without using
+/// `mapped_at_creation`, so an `OutOfMemory` failure returns `Err` instead of
+/// panicking inside `wgpu::util::DeviceExt::create_buffer_init`.
+fn try_create_buffer_with_data_sized(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: u64,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer, String> {
+    let aligned_size = size
+        .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        .max(wgpu::COPY_BUFFER_ALIGNMENT);
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: aligned_size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+    let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+    if let Some(err) = oom_err {
+        return Err(err.to_string());
+    }
+    if let Some(err) = val_err {
+        return Err(err.to_string());
+    }
+    if !contents.is_empty() {
+        let aligned_len = contents.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        if aligned_len == contents.len() {
+            queue.write_buffer(&buf, 0, contents);
+        } else {
+            let mut padded = Vec::with_capacity(aligned_len);
+            padded.extend_from_slice(contents);
+            padded.resize(aligned_len, 0);
+            queue.write_buffer(&buf, 0, &padded);
+        }
+    }
+    Ok(buf)
+}
+
+fn try_create_buffer_with_data(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer, String> {
+    try_create_buffer_with_data_sized(device, queue, label, contents.len() as u64, contents, usage)
+}
+
 /// One solid terrain chunk's GPU buffer and bounds (None: out of memory).
-fn terrain_chunk_buffer(device: &wgpu::Device, verts: &[rustudio_core::terrain::TerrainVertex]) -> Option<TerrainChunk> {
+fn terrain_chunk_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    verts: &[rustudio_core::terrain::TerrainVertex],
+) -> Option<TerrainChunk> {
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     for v in verts {
         lo = lo.min(Vec3::from(v.pos));
         hi = hi.max(Vec3::from(v.pos));
     }
-    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("terrain chunk"),
-        contents: bytemuck::cast_slice(verts),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-        crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
-        return None;
-    }
+    let vbuf = match try_create_buffer_with_data(
+        device,
+        queue,
+        "terrain chunk",
+        bytemuck::cast_slice(verts),
+        wgpu::BufferUsages::VERTEX,
+    ) {
+        Ok(vbuf) => vbuf,
+        Err(err) => {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("terrain chunk", &err);
+            return None;
+        }
+    };
     Some(TerrainChunk {
         grass_ranges: Vec::new(),
         diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
@@ -3156,7 +3357,11 @@ fn water_normals_smooth_complete_fans_and_preserve_seam_gradients() {
 /// Expects `m.positions` to already have `WATER_RAY_DROP` applied (as
 /// `terrain::chunk_water_mesh` produces) and writes them in world space
 /// without an extra drop or whole-map normalization.
-fn water_chunk_buffer(device: &wgpu::Device, m: &rustudio_core::terrain::MaterialMesh) -> Option<WaterChunk> {
+fn water_chunk_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    m: &rustudio_core::terrain::MaterialMesh,
+) -> Option<WaterChunk> {
     let normals = water_surface_normals(m);
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     let mut verts = Vec::with_capacity(m.indices.len());
@@ -3188,18 +3393,29 @@ fn water_chunk_buffer(device: &wgpu::Device, m: &rustudio_core::terrain::Materia
         return None;
     }
     let bytes = std::mem::size_of_val(verts.as_slice());
-    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("terrain water chunk"),
-        contents: bytemuck::cast_slice(&verts),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-        crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
-        return None;
-    }
+    let vbuf = match try_create_buffer_with_data(
+        device,
+        queue,
+        "terrain water chunk",
+        bytemuck::cast_slice(&verts),
+        wgpu::BufferUsages::VERTEX,
+    ) {
+        Ok(vbuf) => vbuf,
+        Err(err) => {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("terrain water chunk", &err);
+            return None;
+        }
+    };
     Some(WaterChunk { vbuf, count: verts.len() as u32, lo, hi, bytes })
 }
+
+/// Neutral fallback texels for an unpopulated 1×1 `MaterialArrays` stub:
+/// opaque white albedo, flat tangent normal `(0, 0, 1)` + Plastic-like
+/// roughness (`163/255 ≈ 0.64`) + non-metal `0`, and zero emission/tint.
+const NEUTRAL_MATERIAL_ALBEDO: [u8; 4] = [255, 255, 255, 255];
+const NEUTRAL_MATERIAL_SURFACE: [u8; 4] = [128, 128, 163, 0];
+const NEUTRAL_MATERIAL_EMISSION: [u8; 2] = [0, 0];
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
 const MAT_PARAM_LAYERS: usize = 256;
@@ -3255,9 +3471,46 @@ impl MaterialArrays {
         (param_layers, p)
     }
 
-    fn new(device: &wgpu::Device, size: u32, capacity: u32, full: bool) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, capacity: u32, full: bool) -> Self {
         let (param_layers, params) = Self::default_params(full);
-        Self::with_params(device, size, capacity, param_layers, params)
+        let mats = Self::with_params(device, size, capacity, param_layers, params);
+        if size == 1 {
+            mats.write_neutral_stub(queue);
+        }
+        mats
+    }
+
+    /// Populates a 1×1 placeholder array with neutral white albedo, flat
+    /// normal, mid roughness, and zero metalness/emission so sampling an
+    /// unpopulated stub never produces pure-black or zero-roughness chrome.
+    fn write_neutral_stub(&self, queue: &wgpu::Queue) {
+        if self.size != 1 {
+            return;
+        }
+        let layers = self.albedo.depth_or_array_layers();
+        for layer in 0..layers {
+            for (tex, px, bpr) in [
+                (&self.albedo, &NEUTRAL_MATERIAL_ALBEDO[..], 4u32),
+                (&self.surface, &NEUTRAL_MATERIAL_SURFACE[..], 4u32),
+                (&self.emission, &NEUTRAL_MATERIAL_EMISSION[..], 2u32),
+            ] {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    px,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+        }
     }
 
     fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
@@ -3319,12 +3572,14 @@ impl MaterialArrays {
     /// `globals_bg` (which would drop every viewport command buffer).
     fn try_with_params(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         size: u32,
         capacity: u32,
         param_layers: usize,
         params: Vec<[f32; 4]>,
     ) -> Result<Self, (Vec<[f32; 4]>, String)> {
         let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let params_bytes = bytemuck::cast_slice(&params);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let make = |label, format| {
@@ -3349,10 +3604,11 @@ impl MaterialArrays {
         let albedo = make("material albedo", wgpu::TextureFormat::Rgba8Unorm);
         let surface = make("material surface", wgpu::TextureFormat::Rgba8Unorm);
         let emission = make("material emission and tint", wgpu::TextureFormat::Rg8Unorm);
-        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material params"),
-            contents: bytemuck::cast_slice(&params),
+            size: (params_bytes.len() as u64).max(wgpu::COPY_BUFFER_ALIGNMENT),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let val_err = crate::gpu_caps::pop_error_scope(val_scope);
         let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
@@ -3362,13 +3618,16 @@ impl MaterialArrays {
         if let Some(err) = val_err {
             return Err((params, err.to_string()));
         }
+        if !params_bytes.is_empty() {
+            queue.write_buffer(&params_buf, 0, params_bytes);
+        }
         let view = |t: &wgpu::Texture| {
             t.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             })
         };
-        Ok(MaterialArrays {
+        let mats = MaterialArrays {
             albedo_view: view(&albedo),
             surface_view: view(&surface),
             emission_view: view(&emission),
@@ -3382,28 +3641,57 @@ impl MaterialArrays {
             param_layers,
             params,
             params_buf,
-        })
+        };
+        if size == 1 {
+            mats.write_neutral_stub(queue);
+        }
+        Ok(mats)
     }
 
     /// Copies `from`'s first `layers` layers (every mip) into these arrays.
-    fn copy_layers(&self, device: &wgpu::Device, queue: &wgpu::Queue, from: &MaterialArrays, layers: u32) {
-        if layers == 0 || from.size != self.size {
-            return;
+    /// Supports both same-size copies and power-of-two downsampling
+    /// (`from.size >= self.size`) by copying from `from`'s matching mip tail
+    /// (`src_mip = dst_mip + mip_shift`), so compacting material resolution
+    /// under VRAM pressure preserves every already-uploaded material layer
+    /// instead of leaving them zero-initialized.
+    fn copy_layers(&self, device: &wgpu::Device, queue: &wgpu::Queue, from: &MaterialArrays, layers: u32) -> bool {
+        if layers == 0 {
+            return true;
+        }
+        if from.size < self.size
+            || !from.size.is_power_of_two()
+            || !self.size.is_power_of_two()
+        {
+            return false;
+        }
+        let mip_shift = (from.size / self.size).trailing_zeros();
+        let dst_mips = mip_levels(self.size, self.size);
+        let src_mips = mip_levels(from.size, from.size);
+        if mip_shift + dst_mips > src_mips {
+            return false;
         }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("material arrays grow") });
         for (src, dst) in [(&from.albedo, &self.albedo), (&from.surface, &self.surface), (&from.emission, &self.emission)] {
-            for mip in 0..mip_levels(self.size, self.size) {
-                let side = (self.size >> mip).max(1);
-                let at = |texture| wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: mip,
+            for dst_mip in 0..dst_mips {
+                let src_mip = dst_mip + mip_shift;
+                let side = (self.size >> dst_mip).max(1);
+                let src_loc = wgpu::TexelCopyTextureInfo {
+                    texture: src,
+                    mip_level: src_mip,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 };
-                enc.copy_texture_to_texture(at(src), at(dst), wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers });
+                let dst_loc = wgpu::TexelCopyTextureInfo {
+                    texture: dst,
+                    mip_level: dst_mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                };
+                enc.copy_texture_to_texture(src_loc, dst_loc, wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers });
             }
         }
         queue.submit(Some(enc.finish()));
+        true
     }
 
     fn upload(
@@ -3637,17 +3925,38 @@ impl MeshPool {
             }
         }
         let id = self.slabs.len() as u64 + 1;
-        // (mapped at creation: wgpu then counts the whole buffer as zeroed,
-        // instead of tracking which ranges were written and clearing the
-        // rest when a draw first reads the slab)
-        let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
-            b.unmap();
-            b
-        };
+        // Guard slab creation so an OutOfMemory failure never calls unmap() on
+        // invalid buffers or pushes a poisoned slab into `self.slabs`.
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh slab vertices"),
+            size: SLAB_VERTEX_BYTES,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh slab indices"),
+            size: SLAB_INDEX_BYTES,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("mesh slab", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "mesh slab allocation failed: {err}");
+            return None;
+        }
+        vbuf.unmap();
+        ibuf.unmap();
         let slab = std::sync::Arc::new(Slab {
-            vbuf: buf("mesh slab vertices", SLAB_VERTEX_BYTES, wgpu::BufferUsages::VERTEX),
-            ibuf: buf("mesh slab indices", SLAB_INDEX_BYTES, wgpu::BufferUsages::INDEX),
+            vbuf,
+            ibuf,
             id,
             free: std::sync::Mutex::new([vec![(0, SLAB_VERTEX_BYTES)], vec![(0, SLAB_INDEX_BYTES)]]),
         });
@@ -3917,9 +4226,10 @@ impl Mesh {
         Self::try_upload_in(None, device, label, verts, usage, cull)
     }
 
-    /// `upload` into the pool's slabs (own buffers when it doesn't fit one).
-    fn upload_pooled(pool: &mut MeshPool, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
-        Self::try_upload_in(Some(pool), device, label, verts, usage, cull).unwrap_or_else(|| Self::upload(device, label, verts, usage, cull))
+    /// `upload` into the pool's slabs (own buffers when it doesn't fit one);
+    /// returns `None` on GPU OOM so callers can fall back to the built-in unit mesh.
+    fn try_upload_pooled(pool: &mut MeshPool, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
+        Self::try_upload_in(Some(pool), device, label, verts, usage, cull)
     }
 
     fn try_upload_in(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
@@ -3938,14 +4248,15 @@ impl Mesh {
             None
         };
         let bounds = rustudio_core::vertex::bounds_of(verts.iter().map(|v| v.pos));
-        Some(match shared {
+        match shared {
             Some((unique, index)) => Self::place(pool, device, label, &unique, Some(index), bounds, usage, cull),
             None => Self::place(pool, device, label, verts, None, bounds, usage, cull),
-        })
+        }
     }
 
     /// A mesh laid out on the asset workers (`vertex::Prepared`) into the
-    /// pool: only copies here. None when it doesn't fit a buffer as laid out.
+    /// pool: only copies here. None when it doesn't fit a buffer as laid out
+    /// or when GPU allocation hits OutOfMemory.
     fn upload_prepared(pool: &mut MeshPool, device: &wgpu::Device, label: &str, p: &rustudio_core::vertex::Prepared, usage: wgpu::BufferUsages) -> Option<Mesh> {
         let max = device.limits().max_buffer_size;
         match &p.indexed {
@@ -3953,18 +4264,20 @@ impl Mesh {
                 if std::mem::size_of_val(unique.as_slice()) as u64 > max || index.len() as u64 * 4 > max {
                     return None;
                 }
-                Some(Self::place(Some(pool), device, label, unique, Some(index.clone()), p.bounds, usage, None))
+                Self::place(Some(pool), device, label, unique, Some(index.clone()), p.bounds, usage, None)
             }
             None if std::mem::size_of_val(p.corners.as_slice()) as u64 > max => None,
-            None => Some(Self::place(Some(pool), device, label, &p.corners, None, p.bounds, usage, None)),
+            None => Self::place(Some(pool), device, label, &p.corners, None, p.bounds, usage, None),
         }
     }
 
     /// Puts vertices (shared through `index`, or a corner list) into the
     /// pool's slabs, or buffers of their own when they don't fit one.
+    /// Returns `None` if standalone buffer allocation fails under GPU OOM.
     #[allow(clippy::too_many_arguments)]
-    fn place(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, vdata: &[Vertex], index: Option<Vec<u32>>, bounds: Option<(Vec3, Vec3)>, usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
+    fn place(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, vdata: &[Vertex], index: Option<Vec<u32>>, bounds: Option<(Vec3, Vec3)>, usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
         let vsize = std::mem::size_of::<Vertex>() as u64;
+        let queue_for_fallback = pool.as_ref().map(|p| p.queue.clone());
         // (into a slab: storage meshes, the skinning pass's, keep their own)
         if let Some(pool) = pool.filter(|_| !usage.contains(wgpu::BufferUsages::STORAGE)) {
             let vlen = vdata.len() as u64 * vsize;
@@ -3982,7 +4295,7 @@ impl Mesh {
                     }
                 }
                 let count = index.as_ref().map_or(vdata.len(), |i| i.len()) as u32;
-                return Mesh {
+                return Some(Mesh {
                     vbuf: slab.vbuf.clone(),
                     base_vertex,
                     first_index: range.i.map_or(0, |i| (i.0 / 4) as u32),
@@ -3998,8 +4311,46 @@ impl Mesh {
                     storage: false,
                     occluder: None,
                     _pool_range: Some(std::sync::Arc::new(range)),
-                };
+                });
             }
+        }
+        if let Some(queue) = queue_for_fallback {
+            let (ibuf, remap, count) = match index {
+                Some(index) => {
+                    let ibuf = match try_create_buffer_with_data(
+                        device,
+                        &queue,
+                        label,
+                        bytemuck::cast_slice(&index),
+                        wgpu::BufferUsages::INDEX,
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            egui_wgpu::prewarm::disable_after_oom();
+                            crate::gpu_health::mark_oom(label, &err);
+                            return None;
+                        }
+                    };
+                    let count = index.len() as u32;
+                    (Some(ibuf), Some(std::sync::Arc::from(index)), count)
+                }
+                None => (None, None, vdata.len() as u32),
+            };
+            let vbuf = match try_create_buffer_with_data(
+                device,
+                &queue,
+                label,
+                bytemuck::cast_slice(vdata),
+                usage,
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    egui_wgpu::prewarm::disable_after_oom();
+                    crate::gpu_health::mark_oom(label, &err);
+                    return None;
+                }
+            };
+            return Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None });
         }
         let (ibuf, remap, count) = match index {
             Some(index) => {
@@ -4018,7 +4369,7 @@ impl Mesh {
             contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None }
+        Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None })
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -6229,7 +6580,7 @@ impl Renderer {
             ..Default::default()
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 128]);
-        let materials = MaterialArrays::new(device, 1, 1, full_mat);
+        let materials = MaterialArrays::new(device, queue, 1, 1, full_mat);
         let allow_aniso = !cfg!(any(target_os = "android", target_os = "ios"))
             && caps.downlevel.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
         let tex_aniso = if allow_aniso { rustudio_core::mech::TEXTURE_ANISOTROPY } else { 1 };
@@ -7295,166 +7646,176 @@ impl Renderer {
         // Guard texture + bind group creation so an OutOfMemory failure never
         // pushes an invalid BindGroup into `self.textures` (which would
         // invalidate the entire main 3D CommandEncoder and freeze the world).
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut local_jobs: Vec<egui_wgpu::mipgen::MipJob> = Vec::new();
-        let mut uploaded = 0usize;
+        // On a first OOM above 128 px, step down and retry once before falling
+        // back to slot 0 so textures don't vanish into solid colours.
+        let (bg, local_jobs, uploaded) = loop {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut local_jobs: Vec<egui_wgpu::mipgen::MipJob> = Vec::new();
+            let mut uploaded = 0usize;
 
-        let upload_rgba_or_chain = |label: &str,
-                                    w0: u32,
-                                    h0: u32,
-                                    data: &[u8],
-                                    format: wgpu::TextureFormat,
-                                    mode: egui_wgpu::mipgen::MipMode,
-                                    jobs: &mut Vec<egui_wgpu::mipgen::MipJob>|
-         -> (wgpu::Texture, usize) {
-            let full_levels = mip_levels(w0, h0);
-            let level0_bytes = (w0 as usize).saturating_mul(h0 as usize).saturating_mul(4);
-            if data.len() == level0_bytes {
-                // Single level-0 image: upload level 0 and generate mips on GPU.
-                let (w, h, cow) = downscale_rgba_once(w0, h0, data, max_dim);
-                let levels = mip_levels(w, h);
-                let usage = if levels > 1 {
-                    wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::RENDER_ATTACHMENT
-                } else {
-                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
-                };
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: levels,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &cow,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 4),
-                        rows_per_image: Some(h),
-                    },
-                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                );
-                if levels > 1 {
-                    jobs.push(egui_wgpu::mipgen::MipJob {
-                        texture: tex.clone(),
-                        array_layer: 0,
-                        mode,
-                        dirty: None,
-                    });
-                }
-                let bytes = mip_chain_bytes_rgba(w, h, levels);
-                (tex, bytes)
-            } else {
-                // Pre-authored mip chain (e.g. Studio ACR SurfaceAppearance KTX2) or fallback.
-                let full_size = mip_chain_bytes_rgba(w0, h0, full_levels);
-                let levels = if data.len() == full_size { full_levels } else { 1 };
-                let (w, h, levels, slice) = downscale_mip_chain(w0, h0, levels, data, max_dim);
-                let tex = device.create_texture_with_data(
-                    queue,
-                    &wgpu::TextureDescriptor {
+            let upload_rgba_or_chain = |label: &str,
+                                        w0: u32,
+                                        h0: u32,
+                                        data: &[u8],
+                                        format: wgpu::TextureFormat,
+                                        mode: egui_wgpu::mipgen::MipMode,
+                                        jobs: &mut Vec<egui_wgpu::mipgen::MipJob>|
+             -> (wgpu::Texture, usize) {
+                let full_levels = mip_levels(w0, h0);
+                let level0_bytes = (w0 as usize).saturating_mul(h0 as usize).saturating_mul(4);
+                if data.len() == level0_bytes {
+                    // Single level-0 image: upload level 0 and generate mips on GPU.
+                    let (w, h, cow) = downscale_rgba_once(w0, h0, data, max_dim);
+                    let levels = mip_levels(w, h);
+                    let usage = if levels > 1 {
+                        wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    } else {
+                        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+                    };
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
                         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                         mip_level_count: levels,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        usage,
                         view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    slice,
-                );
-                (tex, slice.len())
-            }
-        };
+                    });
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &cow,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    );
+                    if levels > 1 {
+                        jobs.push(egui_wgpu::mipgen::MipJob {
+                            texture: tex.clone(),
+                            array_layer: 0,
+                            mode,
+                            dirty: None,
+                        });
+                    }
+                    let bytes = mip_chain_bytes_rgba(w, h, levels);
+                    (tex, bytes)
+                } else {
+                    // Pre-authored mip chain (e.g. Studio ACR SurfaceAppearance KTX2) or fallback.
+                    let full_size = mip_chain_bytes_rgba(w0, h0, full_levels);
+                    let levels = if data.len() == full_size { full_levels } else { 1 };
+                    let (w, h, levels, slice) = downscale_mip_chain(w0, h0, levels, data, max_dim);
+                    let tex = device.create_texture_with_data(
+                        queue,
+                        &wgpu::TextureDescriptor {
+                            label: Some(label),
+                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            mip_level_count: levels,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        },
+                        wgpu::util::TextureDataOrder::LayerMajor,
+                        slice,
+                    );
+                    (tex, slice.len())
+                }
+            };
 
-        let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
-        let (surface_tex, surface_bytes) = upload_rgba_or_chain(
-            "SurfaceAppearance normal roughness metalness",
-            sw0.max(1),
-            sh0.max(1),
-            sp,
-            wgpu::TextureFormat::Rgba8Unorm,
-            egui_wgpu::mipgen::MipMode::Linear,
-            &mut local_jobs,
-        );
-        uploaded += surface_bytes;
-        let surface_view = surface_tex.create_view(&Default::default());
-
-        let mask_view = mask.map(|(mw, mh, px)| {
-            let (tex, bytes) = upload_rgba_or_chain(
-                "emissive mask",
-                mw.max(1),
-                mh.max(1),
-                px,
+            let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
+            let (surface_tex, surface_bytes) = upload_rgba_or_chain(
+                "SurfaceAppearance normal roughness metalness",
+                sw0.max(1),
+                sh0.max(1),
+                sp,
                 wgpu::TextureFormat::Rgba8Unorm,
                 egui_wgpu::mipgen::MipMode::Linear,
                 &mut local_jobs,
             );
-            uploaded += bytes;
-            tex.create_view(&Default::default())
-        });
+            uploaded += surface_bytes;
+            let surface_view = surface_tex.create_view(&Default::default());
 
-        let albedo_mode = if tint_mask {
-            egui_wgpu::mipgen::MipMode::Srgb
-        } else {
-            egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+            let mask_view = mask.map(|(mw, mh, px)| {
+                let (tex, bytes) = upload_rgba_or_chain(
+                    "emissive mask",
+                    mw.max(1),
+                    mh.max(1),
+                    px,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    egui_wgpu::mipgen::MipMode::Linear,
+                    &mut local_jobs,
+                );
+                uploaded += bytes;
+                tex.create_view(&Default::default())
+            });
+
+            let albedo_mode = if tint_mask {
+                egui_wgpu::mipgen::MipMode::Srgb
+            } else {
+                egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+            };
+            let (tex, albedo_bytes) = upload_rgba_or_chain(
+                "part texture",
+                width.max(1),
+                height.max(1),
+                rgba,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                albedo_mode,
+                &mut local_jobs,
+            );
+            uploaded += albedo_bytes;
+            let view = tex.create_view(&Default::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("part texture"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            mask_view.as_ref().unwrap_or(&self.black_view),
+                        ),
+                    },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
+                ],
+            });
+
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("part texture", &err.to_string());
+                if max_dim > 128 {
+                    max_dim = 128;
+                    continue;
+                }
+                return fallback_slot;
+            }
+            if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "part texture upload failed: {err}");
+                return fallback_slot;
+            }
+            break (bg, local_jobs, uploaded);
         };
-        let (tex, albedo_bytes) = upload_rgba_or_chain(
-            "part texture",
-            width.max(1),
-            height.max(1),
-            rgba,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            albedo_mode,
-            &mut local_jobs,
-        );
-        uploaded += albedo_bytes;
-        let view = tex.create_view(&Default::default());
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("part texture"),
-            layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        mask_view.as_ref().unwrap_or(&self.black_view),
-                    ),
-                },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
-            ],
-        });
-
-        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
-        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
-        if let Some(err) = oom_err {
-            crate::gpu_health::mark_oom("part texture", &err.to_string());
-            return fallback_slot;
-        }
-        if let Some(err) = val_err {
-            log::warn!(target: "rustudio::gpu", "part texture upload failed: {err}");
-            return fallback_slot;
-        }
 
         self.pending_mips.extend(local_jobs);
         self.pending_upload_bytes += uploaded;
@@ -8096,7 +8457,7 @@ impl Renderer {
         // (the sun's cascades and the lights' shadow maps hold the terrain)
         self.static_gen += 1;
         self.caster_gen += 1;
-        match terrain_chunk_buffer(device, verts) {
+        match terrain_chunk_buffer(device, &self.pool.queue, verts) {
             Some(chunk) => {
                 self.terrain_chunks.insert(key, chunk);
                 std::mem::size_of_val(verts)
@@ -8118,7 +8479,7 @@ impl Renderer {
         key: [i32; 3],
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) {
-        let chunk = if verts.is_empty() { None } else { terrain_chunk_buffer(device, verts) };
+        let chunk = if verts.is_empty() { None } else { terrain_chunk_buffer(device, &self.pool.queue, verts) };
         let changed = match chunk {
             Some(chunk) => {
                 self.terrain_lod_chunks.insert((level, key), chunk);
@@ -8157,7 +8518,7 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&rustudio_core::terrain::MaterialMesh>,
     ) -> usize {
-        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+        match mesh.and_then(|m| water_chunk_buffer(device, &self.pool.queue, m)) {
             Some(chunk) => {
                 let bytes = chunk.bytes;
                 self.terrain_water_chunks.insert(key, chunk);
@@ -8179,7 +8540,7 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&rustudio_core::terrain::MaterialMesh>,
     ) {
-        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+        match mesh.and_then(|m| water_chunk_buffer(device, &self.pool.queue, m)) {
             Some(chunk) => {
                 self.terrain_lod_water.insert((level, key), chunk);
             }
@@ -8424,22 +8785,28 @@ impl Renderer {
         } else {
             crate::matpack::LAYER_SIZE
         };
-        // Keep the existing compacted size once MaterialArrays has already grown
-        // under memory pressure so copy_layers remains valid and we never jump
-        // back up into OOM.
-        if self.materials.size > 1 && low_vram {
+        // Never upsample an already-populated array (GPU mip-shifted copy_layers
+        // only preserves or compacts resolution), and keep compacted sizes once
+        // VRAM pressure has been observed.
+        if self.materials.size > 1 {
             target_size = self.materials.size.min(target_size);
         }
-        let needs_grow = layer >= self.materials.capacity || self.materials.size != target_size;
-        if needs_grow && self.material_oom_cooldown > 0 {
+        let has_free_slot = layer < self.materials.capacity && self.materials.size > 1;
+        let needs_grow = !has_free_slot || self.materials.size != target_size;
+        let attempt_grow = if needs_grow && self.material_oom_cooldown > 0 {
             self.material_oom_cooldown -= 1;
-            return -1;
-        }
+            if !has_free_slot {
+                return -1;
+            }
+            false
+        } else {
+            needs_grow
+        };
         self.material_uploads += 1;
-        if needs_grow {
+        if attempt_grow {
             let _grow = rustudio_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
-            let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
+            let cap = if need > 16 {
                 need.div_ceil(8) * 8
             } else {
                 need.next_power_of_two().max(4)
@@ -8452,7 +8819,7 @@ impl Renderer {
                     Ok(_) => break,
                     Err(p) => p,
                 };
-                match MaterialArrays::try_with_params(device, try_size, try_cap, param_layers, params) {
+                match MaterialArrays::try_with_params(device, queue, try_size, try_cap, param_layers, params) {
                     Ok(grown) => {
                         result = Ok(grown);
                         break;
@@ -8464,34 +8831,44 @@ impl Renderer {
                     }
                 }
             }
-            let mut grown = match result {
-                Ok(grown) => grown,
+            match result {
+                Ok(mut grown) => {
+                    // Ensure any pending GPU mipmaps on existing layers are materialized
+                    // before copying (possibly mip-shifted) into the grown array textures.
+                    self.flush_pending_mips(device, queue);
+                    if grown.copy_layers(device, queue, &self.materials, layer) {
+                        grown.layers = std::mem::take(&mut self.materials.layers);
+                        grown.cpu = std::mem::take(&mut self.materials.cpu);
+                        let old = std::mem::replace(&mut self.materials, grown);
+                        if old.size > 1 {
+                            // Wait for copy_layers to finish and release the old array textures
+                            // immediately so consecutive material grows never stack 100+ MiB
+                            // arrays in VRAM.
+                            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                            old.albedo.destroy();
+                            old.surface.destroy();
+                            old.emission.destroy();
+                            old.params_buf.destroy();
+                        }
+                        drop(old);
+                        self.rebind_globals(device);
+                    } else {
+                        // Never replace valid arrays if copy_layers could not preserve existing layers.
+                        self.materials.params = grown.params;
+                        if !has_free_slot {
+                            self.material_oom_cooldown = 120;
+                            return -1;
+                        }
+                    }
+                }
                 Err(params) => {
                     self.materials.params = params;
                     self.material_oom_cooldown = 120;
-                    return -1;
+                    if !has_free_slot {
+                        return -1;
+                    }
                 }
-            };
-            grown.layers = std::mem::take(&mut self.materials.layers);
-            grown.cpu = std::mem::take(&mut self.materials.cpu);
-            // Ensure any pending GPU mipmaps on existing layers are materialized
-            // before copying them into the grown array textures.
-            self.flush_pending_mips(device, queue);
-            // The layers already there are copied on the GPU (their maps
-            // are no longer in memory).
-            grown.copy_layers(device, queue, &self.materials, layer);
-            let old = std::mem::replace(&mut self.materials, grown);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                // Wait for copy_layers to finish and release the old array textures immediately.
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                old.albedo.destroy();
-                old.surface.destroy();
-                old.emission.destroy();
-                old.params_buf.destroy();
             }
-            drop(old);
-            self.rebind_globals(device);
         }
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
@@ -9980,16 +10357,14 @@ impl Renderer {
         if samples == 2 && !supports_two_samples(rs) {
             samples = 1;
         }
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        if cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-        {
-            samples = 1;
-        }
+        samples = effective_viewport_samples(
+            samples,
+            self.caps.sampled_msaa(),
+            self.msaa_unavailable,
+            self.caps.is_low_vram(),
+            crate::gpu_health::oom_seen(),
+            cfg!(any(target_os = "ios", target_os = "android")),
+        );
         self.ensure_target(rs, size, samples);
         for p in self.highlight.iter_mut().flatten() {
             p.begin_frame();
@@ -13283,15 +13658,10 @@ impl Renderer {
     /// tools use the first range; scene batches may choose another range.
     pub fn add_mesh_prepared(&mut self, device: &wgpu::Device, p: &rustudio_core::vertex::Prepared) -> u32 {
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let mesh = Mesh::upload_prepared(&mut self.pool, device, "loaded mesh", p, usage)
-            .unwrap_or_else(|| Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None));
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            mesh
-        };
+            .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None))
+            .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &[], usage, None))
+            .unwrap_or_else(|| self.meshes[0].clone());
         self.meshes.push(mesh);
         let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
         if let [0, first_end, _, ..] = p.lods.face_offsets.as_slice() {
@@ -13316,14 +13686,10 @@ impl Renderer {
 
     /// A corner list into the pool, as a new loaded mesh.
     fn add_corners_pooled(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let mesh = Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None);
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            mesh
-        };
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let mesh = Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", verts, usage, None)
+            .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &[], usage, None))
+            .unwrap_or_else(|| self.meshes[0].clone());
         self.meshes.push(mesh);
         (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
     }
@@ -13339,18 +13705,19 @@ impl Renderer {
             return self.add_corners_pooled(device, &verts);
         }
         // (a skinning slot stays a list: the compute pass writes corners)
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("loaded mesh"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-        });
-        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None };
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            mesh
+        let mesh = match try_create_buffer_with_data(
+            device,
+            &self.pool.queue,
+            "loaded mesh",
+            bytemuck::cast_slice(&verts),
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+        ) {
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None },
+            Err(err) => {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("loaded mesh", &err);
+                self.meshes[0].clone()
+            }
         };
         if let Some(reused) = self.free_skin_slots.pop() {
             let slot = reused as usize + BUILTIN_MESHES;
@@ -13366,17 +13733,19 @@ impl Renderer {
     /// Uploads ready-made vertices (an EditableMesh's live copy,
     /// runtime/editable.rs) and returns the index for `custom_mesh`.
     pub fn add_mesh_vertices(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("live mesh"),
-            contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("live mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage: false, occluder: None }
+        let mesh = match try_create_buffer_with_data(
+            device,
+            &self.pool.queue,
+            "live mesh",
+            bytemuck::cast_slice(verts),
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        ) {
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage: false, occluder: None },
+            Err(err) => {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("live mesh", &err);
+                self.meshes[0].clone()
+            }
         };
         self.meshes.push(mesh);
         (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
@@ -13977,7 +14346,7 @@ impl Renderer {
         if self.materials.size > 1 || self.materials.capacity > 1 || !self.materials.layers.is_empty() {
             let full_mat = self.materials.param_layers == MAT_PARAM_LAYERS;
             let (param_layers, params) = MaterialArrays::default_params(full_mat);
-            if let Ok(fresh) = MaterialArrays::try_with_params(device, 1, 1, param_layers, params) {
+            if let Ok(fresh) = MaterialArrays::try_with_params(device, queue, 1, 1, param_layers, params) {
                 let old = std::mem::replace(&mut self.materials, fresh);
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 {
@@ -13993,6 +14362,7 @@ impl Renderer {
         self.material_uploads = 0;
         self.material_deferred = false;
         self.material_oom_cooldown = 0;
+        self.msaa_unavailable = false;
 
         // Release a loaded skybox cubemap (up to ~32 MiB) back to a 1x1 stub.
         if self.sky_size > 0 || self.sky_base_raw.is_some() {
@@ -14584,10 +14954,31 @@ fn slice_cube_mips(size: u32, data: &[u8], skip_mips: u32) -> Option<(u32, Vec<u
     Some((new_size, out))
 }
 
+/// Resolves the viewport MSAA sample count. On mobile, non-MSAA backends, or
+/// after an MSAA target allocation itself fails (`msaa_unavailable`), stays at
+/// 1×. Low-VRAM GPUs also drop to 1× after any OOM, whereas capable >3 GiB
+/// desktop GPUs keep MSAA unless allocating the MSAA viewport target fails.
+fn effective_viewport_samples(
+    requested: u32,
+    sampled_msaa: bool,
+    msaa_unavailable: bool,
+    low_vram: bool,
+    oom_seen: bool,
+    is_mobile: bool,
+) -> u32 {
+    if is_mobile || !sampled_msaa || msaa_unavailable || (oom_seen && low_vram) {
+        1
+    } else {
+        requested.max(1)
+    }
+}
+
 /// Ordered `(size, capacity)` attempts for growing `MaterialArrays` under
-/// memory pressure: tries the requested `(target_size, cap)` first, then
-/// tighter capacity and (on initial growth from the 1×1 placeholder) smaller
-/// mip-aligned face sizes down to 128 px.
+/// memory pressure: tries the requested `(start_size, cap)` first, then
+/// tighter capacity, then halved power-of-two face sizes down to 128 px.
+/// For already-populated arrays (`cur_size > 1`), `start_size` is clamped to
+/// `cur_size` so `copy_layers` can always preserve existing layers via
+/// mip-shifted GPU copies.
 fn material_grow_candidates(cur_size: u32, target_size: u32, need: u32, cap: u32) -> Vec<(u32, u32)> {
     let mut out = Vec::with_capacity(6);
     let mut push_unique = |pair: (u32, u32)| {
@@ -14595,20 +14986,19 @@ fn material_grow_candidates(cur_size: u32, target_size: u32, need: u32, cap: u32
             out.push(pair);
         }
     };
-    let target_size = target_size.max(1);
+    let start_size = if cur_size > 1 {
+        target_size.max(1).min(cur_size)
+    } else {
+        target_size.max(1)
+    };
     let need = need.max(1);
     let cap = cap.max(need);
-    push_unique((target_size, cap));
-    if cur_size <= 1 {
-        push_unique((target_size, need));
-        let mut s = target_size / 2;
-        while s >= 128 {
-            push_unique((s, need));
-            s /= 2;
-        }
-    } else {
-        // Existing layers are copied via `copy_layers`, which preserves `cur_size`.
-        push_unique((cur_size, need));
+    push_unique((start_size, cap));
+    push_unique((start_size, need));
+    let mut s = start_size / 2;
+    while s >= 128 {
+        push_unique((s, need));
+        s /= 2;
     }
     out
 }
