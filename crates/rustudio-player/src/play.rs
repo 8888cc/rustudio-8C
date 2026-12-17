@@ -822,6 +822,7 @@ pub(super) struct ClientSlot {
     client_touches: Vec<(Ref, Ref, bool)>,
     game: game::GameState,
     spawns: u32,
+    state_sim_gen: u64,
     clock_started: bool,
     mouse_delta: glam::Vec2,
     mouse_moved: bool,
@@ -1147,6 +1148,10 @@ pub struct PlaySession {
     pub mouse_delta: glam::Vec2,
     /// Characters spawned so far (the first one keeps the joining Backpack).
     pub spawns: u32,
+    /// Monotonic counter across all characters spawned for this client slot,
+    /// incremented on each spawn and humanoid state transition so causal
+    /// velocity fencing stays strictly monotonic across respawns.
+    pub state_sim_gen: u64,
     /// Whether this client's game clock has started: its first frame after
     /// it joined does not move it, so a client's time() runs a frame behind
     /// its server's (REE loopback/server_time "time(): client below the
@@ -1350,6 +1355,7 @@ impl PlaySession {
             game: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
             spawns: 0,
+            state_sim_gen: 0,
             clock_started: false,
             mouse_moved: false,
             mouse_move_processed: false,
@@ -1438,6 +1444,7 @@ impl PlaySession {
             client_touches: std::mem::replace(&mut self.client_touches, incoming.client_touches),
             game: std::mem::replace(&mut self.game, incoming.game),
             spawns: std::mem::replace(&mut self.spawns, incoming.spawns),
+            state_sim_gen: std::mem::replace(&mut self.state_sim_gen, incoming.state_sim_gen),
             clock_started: std::mem::replace(&mut self.clock_started, incoming.clock_started),
             mouse_delta: std::mem::replace(&mut self.mouse_delta, incoming.mouse_delta),
             mouse_moved: std::mem::replace(&mut self.mouse_moved, incoming.mouse_moved),
@@ -2971,6 +2978,7 @@ impl Game {
                 client_touches: Vec::new(),
                 game: Default::default(),
                 spawns: 0,
+                state_sim_gen: 0,
                 clock_started: false,
                 mouse_delta: glam::Vec2::ZERO,
                 mouse_moved: false,
@@ -3513,6 +3521,7 @@ impl Game {
                     client_touches: Vec::new(),
                     game: Default::default(),
                     spawns: 0,
+                    state_sim_gen: 0,
                     clock_started: false,
                     mouse_delta: glam::Vec2::ZERO,
                     mouse_moved: false,
@@ -6106,6 +6115,22 @@ impl Game {
         } else {
             model_root_above_lowest(&self.doc, m).unwrap_or(root_lift + mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER)
         };
+        let state_sim_gen = self
+            .play
+            .as_mut()
+            .map(|s| {
+                s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
+                if let Some(peer) = s
+                    .client
+                    .as_mut()
+                    .and_then(|c| c.world.as_mut())
+                    .and_then(|w| w.play_peer.as_deref_mut())
+                {
+                    peer.state_sim_gen = s.state_sim_gen;
+                }
+                s.state_sim_gen
+            })
+            .unwrap_or(0);
         let root_y = (base.y + mech::SPAWN_LIFT) + above;
         let start = Vec3::new(base.x, body_y_for_root(root_y, root_lift), base.z);
         let ch = Character {
@@ -6133,7 +6158,7 @@ impl Game {
             touch_pairs: Default::default(),
             seat_seen: HashSet::new(),
             state: State::Freefall,
-            state_sim_gen: 0,
+            state_sim_gen,
             jump_request: false,
             landed_for: 0.0,
             last_speed: -1.0,

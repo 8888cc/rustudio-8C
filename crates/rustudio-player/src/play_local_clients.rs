@@ -682,8 +682,12 @@ fn run_client_thread(
     let mut last_step = Instant::now();
     let mut next_step_at = last_step;
     let mut last_display_at: Option<Instant> = None;
+    let mut last_publish_at: Option<Instant> = None;
 
     'outer: loop {
+        let trace = super::stall_trace::enabled();
+        let wait_start = trace.then(Instant::now);
+        let mut cmds_drained = 0u32;
         // Coalesce display requests until the next allowed step. Host traffic
         // can shorten the background deadline on focus gain, but must not
         // insert a second Lua frame between two regular display requests.
@@ -725,11 +729,13 @@ fn run_client_thread(
             };
             match received {
                 Ok(ClientCmd::Wake) => {
+                    cmds_drained += 1;
                     if let Some(w) = wake.as_ref() {
                         w.clear();
                     }
                 }
                 Ok(cmd) => {
+                    cmds_drained += 1;
                     let prev_frame = game.frame_no;
                     if let ClientCmd::Input(frame) = &cmd {
                         urgent |= frame.has_urgent_input(&game.phys);
@@ -766,11 +772,13 @@ fn run_client_thread(
                 }
             }
         }
+        let wait_ms = wait_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let cmd_drain_start = trace.then(Instant::now);
         // Drain any remaining queued commands before stepping. Each `ClientCmd::Wake`
         // clears `LocalWake::pending` inside `handle_cmd` so a concurrent `notify()`
         // during the drain can never leave `pending == true` with an empty queue.
         let before_drain_frame = game.frame_no;
-        if drain_queued_cmds(
+        let (stopped, extra_cmds) = drain_queued_cmds(
             cmd_rx.try_iter().take(64),
             &mut game,
             &mut source,
@@ -779,7 +787,9 @@ fn run_client_thread(
             wake.as_deref(),
             client_id,
             &name,
-        ) {
+        );
+        cmds_drained += extra_cmds;
+        if stopped {
             break 'outer;
         }
         if game.frame_no != before_drain_frame {
@@ -790,6 +800,7 @@ fn run_client_thread(
             let edits = std::mem::take(&mut pending.queued_edits);
             game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
         }
+        let cmd_drain_ms = cmd_drain_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         let step_start = Instant::now();
         let raw_gap_ms = step_start.duration_since(last_step).as_secs_f64() * 1000.0;
@@ -813,10 +824,21 @@ fn run_client_thread(
         }
 
         let kb = pending.take_keyboard();
+        let mut poll_assets_ms = 0.0f64;
+        let mut tick_ms = 0.0f64;
         let step_result = {
             let _scope = rustudio_core::bench::scope("client_step");
+            let t_poll = trace.then(Instant::now);
             game.poll_assets();
-            guest.tick_with_keyboard(&mut game, &mut host, &kb, dt, pending.is_focused)
+            if let Some(t) = t_poll {
+                poll_assets_ms = t.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_tick = trace.then(Instant::now);
+            let res = guest.tick_with_keyboard(&mut game, &mut host, &kb, dt, pending.is_focused);
+            if let Some(t) = t_tick {
+                tick_ms = t.elapsed().as_secs_f64() * 1000.0;
+            }
+            res
         };
         match step_result {
             Ok(is_joined) => {
@@ -826,6 +848,7 @@ fn run_client_thread(
                     game.sync_view_size();
                 }
                 if joined {
+                    let t_cap = trace.then(Instant::now);
                     let queue_has_room = mailbox
                         .lock()
                         .map(|mb| mb.frames.len() < MAX_QUEUED_CLIENT_SNAPSHOTS)
@@ -835,10 +858,12 @@ fn run_client_thread(
                         let _cap = rustudio_core::bench::scope("client_capture");
                         capture_client_frame(&mut game, &mut source, client_id, &name, want_snap)
                     };
+                    let capture_ms = t_cap.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
                     let log = std::mem::take(&mut game.log);
                     let scopes = rustudio_core::bench::take_sections();
                     let terrain_lod = game.mesh_terrain_lod();
                     let step_secs = step_start.elapsed().as_secs_f32();
+                    let t_mb = trace.then(Instant::now);
                     if let Ok(mut mb) = mailbox.lock() {
                         mb.joined = true;
                         mb.published_frame = mb.published_frame.max(game.frame_no);
@@ -866,6 +891,22 @@ fn run_client_thread(
                         }
                     }
                     mailbox_ready.notify_all();
+                    if trace {
+                        let now_pub = Instant::now();
+                        let mailbox_ms = t_mb.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                        if let Some(prev_pub) = last_publish_at {
+                            let gap_ms = now_pub.saturating_duration_since(prev_pub).as_secs_f64() * 1000.0;
+                            if gap_ms > super::stall_trace::THRESHOLD_MS {
+                                let play_time_s = game.play.as_ref().map_or(0.0, |s| s.time);
+                                super::stall_trace::write_line(format_args!(
+                                    "CLIENT id={client_id} gap_ms={gap_ms:.1} wait_ms={wait_ms:.1} cmd_drain_ms={cmd_drain_ms:.1} poll_assets_ms={poll_assets_ms:.1} recv_drain_ms={:.1} tick_ms={tick_ms:.1} capture_ms={capture_ms:.1} mailbox_ms={mailbox_ms:.1} play_time_s={play_time_s:.3} cmds_drained={cmds_drained} host_msgs_drained={}",
+                                    guest.last_recv_drain_ms,
+                                    guest.last_host_msgs_drained,
+                                ));
+                            }
+                        }
+                        last_publish_at = Some(now_pub);
+                    }
                 }
             }
             Err(err) => {
@@ -906,13 +947,15 @@ fn drain_queued_cmds(
     wake: Option<&crate::play::network::LocalWake>,
     client_id: u64,
     name: &str,
-) -> bool {
+) -> (bool, u32) {
+    let mut drained = 0u32;
     for cmd in cmds {
+        drained += 1;
         if handle_cmd(cmd, game, source, pending, mailbox, wake, client_id, name) {
-            return true;
+            return (true, drained);
         }
     }
-    false
+    (false, drained)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1150,7 +1193,10 @@ mod tests {
                 assert!(wake.is_pending_for_test());
             }
         });
-        assert!(!drain_queued_cmds(cmds, &mut game, &mut source, &mut pending, &mailbox, Some(&*wake), 1, "Client"));
+        let (stopped, drained) =
+            drain_queued_cmds(cmds, &mut game, &mut source, &mut pending, &mailbox, Some(&*wake), 1, "Client");
+        assert!(!stopped);
+        assert_eq!(drained, 2);
         thread.join().unwrap();
         assert!(
             !wake.is_pending_for_test(),

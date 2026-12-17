@@ -19,6 +19,60 @@ use local_clients::{
     CLIENT_JOIN_BUDGET,
 };
 
+/// Opt-in, zero-overhead stall diagnostic gated by `RUSTUDIO_STALL_TRACE=<path>`.
+/// When the env var is unset or empty, `enabled()` is a single `LazyLock` check
+/// with zero allocations, zero syscalls, and zero clock reads on hot paths.
+pub(super) mod stall_trace {
+    use std::fmt;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::{LazyLock, Mutex};
+    use rustudio_core::time::Instant;
+
+    pub(super) const THRESHOLD_MS: f64 = 80.0;
+
+    struct Writer {
+        t0: Instant,
+        file: File,
+    }
+
+    static TRACE: LazyLock<Option<Mutex<Writer>>> = LazyLock::new(|| {
+        let path = std::env::var("RUSTUDIO_STALL_TRACE").ok()?;
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(Mutex::new(Writer {
+            t0: Instant::now(),
+            file,
+        }))
+    });
+
+    #[inline]
+    pub(super) fn enabled() -> bool {
+        TRACE.is_some()
+    }
+
+    pub(super) fn write_line(args: fmt::Arguments<'_>) {
+        let Some(lock) = TRACE.as_ref() else {
+            return;
+        };
+        if let Ok(mut w) = lock.lock() {
+            let elapsed_s = w.t0.elapsed().as_secs_f64();
+            let _ = writeln!(w.file, "t={elapsed_s:.3}s {args}");
+            let _ = w.file.flush();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_to_file(path: &std::path::Path, elapsed_s: f64, args: fmt::Arguments<'_>) -> std::io::Result<()> {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(file, "t={elapsed_s:.3}s {args}")?;
+        file.flush()
+    }
+}
+
 type Job = Box<dyn FnOnce(&mut Game, &mut WorkerHost) + Send>;
 
 pub(crate) struct PlayWorker {
@@ -977,6 +1031,25 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert!(!game.is_playing());
         assert!(!game.has_play_worker());
     }
+
+    #[test]
+    fn stall_trace_writes_compact_breakdown_line() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rustudio-stall-trace-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        stall_trace::write_to_file(
+            &path,
+            12.345,
+            format_args!(
+                "CLIENT id=1 gap_ms=112.4 wait_ms=5.0 cmd_drain_ms=0.2 poll_assets_ms=0.1 recv_drain_ms=1.5 tick_ms=102.0 capture_ms=3.1 mailbox_ms=0.5 play_time_s=9.120 cmds_drained=2 host_msgs_drained=4"
+            ),
+        )
+        .expect("write stall trace line");
+        let text = std::fs::read_to_string(&path).expect("read stall trace line");
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("t=12.345s CLIENT id=1 gap_ms=112.4 "), "{text}");
+        assert!(text.contains("tick_ms=102.0") && text.contains("host_msgs_drained=4"), "{text}");
+    }
 }
 use egui::Rect;
 use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
@@ -1122,6 +1195,10 @@ pub(crate) struct ThreadedPlay {
     skip_main_snapshot: Arc<AtomicBool>,
     /// Last `lua_prof_on()` state forwarded to the self-paced server worker.
     last_profile_lua: bool,
+    /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
+    stall_last_main_at: Option<rustudio_core::time::Instant>,
+    stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
+    stall_last_emit_at: Option<rustudio_core::time::Instant>,
 }
 
 /// Target server simulation interval for self-paced parallel Play (60 Hz).
@@ -1217,6 +1294,7 @@ struct AutoStep {
 }
 
 fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mut AutoStep) -> bool {
+    let trace = stall_trace::enabled();
     let started = rustudio_core::time::Instant::now();
     let dt = started
         .duration_since(auto.last_step)
@@ -1229,15 +1307,28 @@ fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mu
     } else {
         target
     };
+    let mut poll_assets_ms = 0.0f64;
+    let mut recv_peers_ms = 0.0f64;
+    let mut step_play_ms = 0.0f64;
+    let mut pub_peers_ms = 0.0f64;
     let updated = {
         let _tick = rustudio_core::bench::scope("gameplay_step");
+        let t_poll = trace.then(rustudio_core::time::Instant::now);
         game.poll_assets();
+        if let Some(t) = t_poll {
+            poll_assets_ms = t.elapsed().as_secs_f64() * 1000.0;
+        }
         let mut peers = std::mem::take(&mut worker_host.local_peers);
         {
             let _recv = rustudio_core::bench::scope("local_peers_recv");
+            let t_recv = trace.then(rustudio_core::time::Instant::now);
             crate::play::network::receive_local_peers(game, &mut peers, worker_host);
+            if let Some(t) = t_recv {
+                recv_peers_ms = t.elapsed().as_secs_f64() * 1000.0;
+            }
         }
         let mut published_peers = false;
+        let t_step = trace.then(rustudio_core::time::Instant::now);
         let updated = game.step_play_with_pre_physics(
             dt,
             worker_host,
@@ -1245,19 +1336,31 @@ fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mu
             true,
             |game, host| {
                 let _pub = rustudio_core::bench::scope("local_peers_pub");
+                let t_pub = trace.then(rustudio_core::time::Instant::now);
                 crate::play::network::publish_local_peers(game, &mut peers, host);
+                if let Some(t) = t_pub {
+                    pub_peers_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
                 published_peers = true;
             },
         );
+        if let Some(t) = t_step {
+            step_play_ms = (t.elapsed().as_secs_f64() * 1000.0 - pub_peers_ms).max(0.0);
+        }
         if !published_peers {
             let _pub = rustudio_core::bench::scope("local_peers_pub");
+            let t_pub = trace.then(rustudio_core::time::Instant::now);
             crate::play::network::publish_local_peers(game, &mut peers, worker_host);
+            if let Some(t) = t_pub {
+                pub_peers_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
         }
         worker_host.local_peers = peers;
         game.update_close_state();
         updated
     };
     let _capture = rustudio_core::bench::scope("gameplay_capture");
+    let t_cap = trace.then(rustudio_core::time::Instant::now);
     let queue_full = auto
         .mailbox
         .lock()
@@ -1281,9 +1384,21 @@ fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mu
             format_args!("{:.3} {dt:.6} {}", started.elapsed().as_secs_f64() * 1000.0, u8::from(updated)),
         );
     }
+    let capture_ms = t_cap.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     drop(_capture);
     if let Ok(mut mb) = auto.mailbox.lock() {
         mb.push(pub_);
+    }
+    if trace {
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if total_ms > stall_trace::THRESHOLD_MS {
+            let play_time_s = game.play.as_ref().map_or(0.0, |s| s.time);
+            stall_trace::write_line(format_args!(
+                "PLAY_WORKER total_ms={total_ms:.1} dt_ms={:.1} poll_assets_ms={poll_assets_ms:.1} recv_peers_ms={recv_peers_ms:.1} step_play_ms={step_play_ms:.1} pub_peers_ms={pub_peers_ms:.1} capture_ms={capture_ms:.1} play_time_s={play_time_s:.3} updated={}",
+                f64::from(dt) * 1000.0,
+                u8::from(updated),
+            ));
+        }
     }
     still_running
 }
@@ -2905,6 +3020,9 @@ impl Game {
             server_mailbox,
             skip_main_snapshot,
             last_profile_lua: rustudio_core::bench::lua_prof_on(),
+            stall_last_main_at: None,
+            stall_last_client_apply_at: None,
+            stall_last_emit_at: None,
         });
     }
 
@@ -3258,6 +3376,25 @@ impl ThreadedPlay {
             .then(|| main.play.as_ref().and_then(|s| s.focused_client))
             .flatten();
 
+        let trace = stall_trace::enabled();
+        let trace_now = trace.then(rustudio_core::time::Instant::now);
+        let main_dt_ms = trace_now.map_or(0.0, |now| {
+            let dt = self
+                .stall_last_main_at
+                .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+            self.stall_last_main_at = Some(now);
+            dt
+        });
+        let active_tracked_idx = if multi_window {
+            focused_multi.or((!self.local_clients.is_empty()).then_some(0))
+        } else if showing_client && viewed < self.local_clients.len() {
+            Some(viewed)
+        } else {
+            None
+        };
+        let mut tracked_frames_drained = 0usize;
+        let mut tracked_join_waited_ms = 0.0f64;
+
         // 1. Drain completed frames from the previous display tick first,
         //    using a short bounded Condvar join for the single active focused
         //    client so near-complete steps never cause 0-frame / 2-frame beats.
@@ -3275,9 +3412,14 @@ impl ThreadedPlay {
             } else {
                 rustudio_core::time::Duration::ZERO
             };
+            let t_join = (trace && active_tracked_idx == Some(idx)).then(rustudio_core::time::Instant::now);
             let Some((frames, log, scopes, terrain_lod)) = lc.drain_for_display(join_budget) else {
                 continue;
             };
+            if let Some(t) = t_join {
+                tracked_join_waited_ms = t.elapsed().as_secs_f64() * 1000.0;
+                tracked_frames_drained = frames.len();
+            }
             if !log.is_empty() {
                 main.append_play_output(log);
             }
@@ -3338,8 +3480,36 @@ impl ThreadedPlay {
                 }
             }
         }
+        let t_apply = trace.then(rustudio_core::time::Instant::now);
         for frame in main_frames {
             self.apply_main_client_frame(main, frame);
+        }
+        let apply_ms = t_apply.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        if let (Some(now), Some(_)) = (trace_now, active_tracked_idx) {
+            let play_time_s = main.play.as_ref().map_or(0.0, |s| s.time);
+            if tracked_frames_drained > 0 {
+                if let Some(prev) = self.stall_last_client_apply_at {
+                    let client_age_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+                    if client_age_ms > stall_trace::THRESHOLD_MS {
+                        stall_trace::write_line(format_args!(
+                            "MAIN event=RECOVERED main_dt_ms={main_dt_ms:.1} client_age_ms={client_age_ms:.1} frames_drained={tracked_frames_drained} join_waited_ms={tracked_join_waited_ms:.1} apply_ms={apply_ms:.1} play_time_s={play_time_s:.3}"
+                        ));
+                    }
+                }
+                self.stall_last_client_apply_at = Some(now);
+                self.stall_last_emit_at = None;
+            } else if let Some(prev) = self.stall_last_client_apply_at {
+                let client_age_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+                let due = self.stall_last_emit_at.is_none_or(|e| {
+                    now.saturating_duration_since(e) >= rustudio_core::time::Duration::from_millis(250)
+                });
+                if client_age_ms > stall_trace::THRESHOLD_MS && due {
+                    stall_trace::write_line(format_args!(
+                        "MAIN event=STALLED main_dt_ms={main_dt_ms:.1} client_age_ms={client_age_ms:.1} frames_drained=0 join_waited_ms={tracked_join_waited_ms:.1} apply_ms={apply_ms:.1} play_time_s={play_time_s:.3}"
+                    ));
+                    self.stall_last_emit_at = Some(now);
+                }
+            }
         }
         if any_leave {
             main.play = None;

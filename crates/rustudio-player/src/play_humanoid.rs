@@ -504,13 +504,14 @@ impl Game {
                     if vw.additive {
                         if let Some(base) = vw.base {
                             let mut dv = vw.vel - base;
-                            // Causal fence: ignore stale downward impulses computed under
-                            // `Running` after the host transitioned to `Jumping`/`Freefall`.
-                            if vw.observed_sim_gen < host_sim_gen
-                                && vw.observed_state == Some(State::Running)
-                                && matches!(host_state, State::Jumping | State::Freefall)
+                            // Causal fence: ignore stale downward impulses computed on the
+                            // ground after the host transitioned to `Jumping`/`Freefall`.
+                            let suppress_down_y = matches!(host_state, State::Jumping | State::Freefall)
                                 && dv.y < 0.0
-                            {
+                                && (vw.observed_state == Some(State::Running)
+                                    || (vw.observed_sim_gen < host_sim_gen
+                                        && matches!(vw.observed_state, Some(State::Running | State::Landed))));
+                            if suppress_down_y {
                                 dv.y = 0.0;
                             }
                             if dv.length_squared() > 1e-8 {
@@ -523,11 +524,12 @@ impl Game {
                     {
                         let dv = vw.vel - base;
                         // Causal fence: suppress stale downward vertical assignments computed
-                        // under `Running` after the host transitioned to `Jumping`/`Freefall`.
-                        let suppress_down_y = vw.observed_sim_gen < host_sim_gen
-                            && vw.observed_state == Some(State::Running)
-                            && matches!(host_state, State::Jumping | State::Freefall)
-                            && dv.y < 0.0;
+                        // on the ground after the host transitioned to `Jumping`/`Freefall`.
+                        let suppress_down_y = matches!(host_state, State::Jumping | State::Freefall)
+                            && dv.y < 0.0
+                            && (vw.observed_state == Some(State::Running)
+                                || (vw.observed_sim_gen < host_sim_gen
+                                    && matches!(vw.observed_state, Some(State::Running | State::Landed))));
                         // Preserve untouched axes from live host velocity; assign modified axes
                         // idempotently so repeated writes against stale guest snapshots never accumulate.
                         if dv.x.abs() > 1e-4 {
@@ -1283,7 +1285,8 @@ impl Game {
             }
             if let Some((_, to)) = change {
                 ch.state = to;
-                ch.state_sim_gen = ch.state_sim_gen.wrapping_add(1);
+                s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
+                ch.state_sim_gen = s.state_sim_gen;
                 hd.hum.state = to;
                 ch.ladder_wait = 0;
                 ch.last_speed = -1.0;
@@ -1413,7 +1416,8 @@ impl Game {
         }
         if let Some((_, to)) = change {
             ch.state = to;
-            ch.state_sim_gen = ch.state_sim_gen.wrapping_add(1);
+            s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
+            ch.state_sim_gen = s.state_sim_gen;
             ch.ladder_wait = 0;
             // A new state's first speed is always told (Studio fires
             // Running(0) in the frame Landed → Running: feel/traces/studio.log).

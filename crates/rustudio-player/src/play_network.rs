@@ -823,6 +823,11 @@ pub(crate) struct Guest {
     link_sync_accum: f32,
     /// Ensures the first post-join tick always runs `ClientLinkSync`.
     link_sync_started: bool,
+    /// Duration (ms) spent draining incoming host messages on the last tick
+    /// (populated for opt-in stall tracing).
+    pub(crate) last_recv_drain_ms: f64,
+    /// Count of host messages drained on the last tick (for opt-in stall tracing).
+    pub(crate) last_host_msgs_drained: u32,
 }
 
 impl Guest {
@@ -868,6 +873,8 @@ impl Guest {
             pose_interp: Default::default(),
             link_sync_accum: 0.0,
             link_sync_started: false,
+            last_recv_drain_ms: 0.0,
+            last_host_msgs_drained: 0,
         }
     }
 
@@ -2256,6 +2263,7 @@ impl Guest {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
         let recv_budget = game.fixed_dt.is_none().then(|| Duration::from_millis(4));
         let recv_start = Instant::now();
+        let mut host_msgs_drained = 0u32;
         for delivered in 0..recv_limit {
             if delivered > 0 && game.play.is_some() {
                 if let Some(budget) = recv_budget {
@@ -2265,11 +2273,14 @@ impl Guest {
                 }
             }
             let Some(msg) = self.link.recv()? else { break };
+            host_msgs_drained += 1;
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");
                 self.deliver_msg(game, host, msg)?;
             }
         }
+        self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
+        self.last_host_msgs_drained = host_msgs_drained;
         if game.play.is_none() {
             return Ok(false);
         }
@@ -2452,8 +2463,10 @@ impl Guest {
                 .as_mut()
                 .and_then(|c| c.world.as_mut())
                 .ok_or("missing Play client")?;
+            // Match `Humanoid:GetState()`'s `"Running"` fallback so scripts
+            // running before the first state frame still carry causal state.
             char_lin_vel_state = char_hum
-                .and_then(|h| w.humanoid_states.get(&h).copied())
+                .map(|h| w.humanoid_states.get(&h).copied().unwrap_or("Running"))
                 .and_then(State::from_name);
             if let Some(pending) = &mut w.guest_touch_interest {
                 if !pending.is_empty() {
@@ -5614,5 +5627,298 @@ mod parallel_solo_parity_tests {
             "#,
         );
         assert_eq!(check, None, "parity check failed: {check:?}");
+    }
+
+    /// Regression test: after a character respawns (either death respawn or
+    /// initial avatar reload), `state_sim_gen` must stay strictly monotonic
+    /// across characters so stale `Running` `PostSimulation` downward velocity
+    /// writes (`AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)`) under
+    /// busy/throttled CPU frames cannot bypass the causal fence and suck the
+    /// jumping character back into the ground.
+    #[test]
+    fn parallel_solo_post_respawn_high_speed_post_simulation_downward_vel_does_not_kill_jump() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let players = doc.find_child(root, "Players").expect("Players");
+            if let Some(i) = doc.dom.get_by_ref_mut(players) {
+                i.properties.insert(ustr("RespawnTime"), Variant::Float32(0.1));
+            }
+            let ws = doc.workspace().expect("Workspace");
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("LongFloor")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property(
+                        "Size",
+                        Variant::Vector3(rbx_dom_weak::types::Vector3::new(800.0, 4.0, 200.0)),
+                    )
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(200.0, -2.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Advance character #1's state_sim_gen well above 0 by jumping twice
+        // before dying and respawning.
+        for _ in 0..2 {
+            assert_eq!(
+                pair.guest_game.run_luau(
+                    Side::Client,
+                    "game.Players.LocalPlayer.Character.Humanoid.Jump = true",
+                ),
+                None
+            );
+            for _ in 0..4 {
+                pair.step(&kb);
+            }
+            assert_eq!(
+                pair.guest_game.run_luau(
+                    Side::Client,
+                    "game.Players.LocalPlayer.Character.Humanoid.Jump = false",
+                ),
+                None
+            );
+            for _ in 0..45 {
+                pair.step(&kb);
+            }
+        }
+        // Kill character #1 so the server respawns character #2.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Health = 0",
+            ),
+            None
+        );
+        for _ in 0..35 {
+            pair.step(&kb);
+        }
+        // Attach high-speed PostSimulation downward velocity script to the
+        // respawned character (mirroring NoBugJumpMobile.client.lua).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 110
+                hum.UseJumpPower = false
+                hum.JumpHeight = 7.2
+                hum:MoveTo(root.Position + Vector3.new(400, 0, 0))
+                RunService.PostSimulation:Connect(function(dt)
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                        if hum.WalkSpeed >= 50 and root.AssemblyLinearVelocity.Magnitude > 10 then
+                            root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)
+                        end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        // Run under busy/throttled host frames (50 ms = 20 Hz) with faster
+        // guest ticks (25 ms = 40 Hz) until running at high speed.
+        let host_dt = 1.0 / 20.0;
+        let guest_dt = 1.0 / 40.0;
+        for _ in 0..15 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = true",
+            ),
+            None
+        );
+        // Trigger takeoff on host without publishing yet; guest runs 2 stale
+        // `Running` PostSimulation ticks while host is mid-takeoff.
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(host_dt, &mut (), &kb, false);
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = false",
+            ),
+            None
+        );
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let mut max_y = pair.host_root_pos().y;
+        for _ in 0..18 {
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            max_y = max_y.max(pair.host_root_pos().y);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+        }
+        assert!(
+            max_y - y0 >= 5.5,
+            "post-respawn busy-CPU jump was sucked down (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
+            max_y - y0
+        );
+    }
+
+    /// Regression test: running forward at WalkSpeed=110 across stepped/depressed
+    /// keycaps (`BulkMoveTo` + `ClientLinkSync`) with `NoBugJumpMobile`-style
+    /// `PostSimulation` downward velocity and throttled host/guest `dt` (50–67 ms)
+    /// must jump cleanly to full height without getting sucked back down.
+    #[test]
+    fn parallel_solo_busy_cpu_high_dt_stepped_keycaps_jump_reaches_full_height() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().expect("Workspace");
+            let folder = doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Keycaps"));
+            for i in 0..60 {
+                let x = i as f32 * 5.0 - 10.0;
+                doc.dom.insert(
+                    folder,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("Key_{i}"))
+                        .with_property("Anchored", Variant::Bool(true))
+                        .with_property(
+                            "Size",
+                            Variant::Vector3(rbx_dom_weak::types::Vector3::new(4.8, 2.0, 24.0)),
+                        )
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                rbx_dom_weak::types::Vector3::new(x, -1.0, 0.0),
+                                rbx_dom_weak::types::Matrix3::identity(),
+                            )),
+                        ),
+                );
+            }
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 110
+                hum.UseJumpPower = false
+                hum.JumpHeight = 7.2
+                hum:MoveTo(root.Position + Vector3.new(280, 0, 0))
+                local keycaps = workspace:WaitForChild("Keycaps"):GetChildren()
+                local rest = {}
+                for _, k in ipairs(keycaps) do
+                    rest[k] = k.CFrame
+                end
+                RunService.RenderStepped:Connect(function()
+                    local rx = root.Position.X
+                    local insts, cfs = {}, {}
+                    for _, k in ipairs(keycaps) do
+                        local cf = rest[k]
+                        local d = math.abs(cf.Position.X - rx)
+                        local depress = if d < 4.5 then -1.4 else 0
+                        table.insert(insts, k)
+                        table.insert(cfs, cf * CFrame.new(0, depress, 0))
+                    end
+                    workspace:BulkMoveTo(insts, cfs)
+                end)
+                RunService.PostSimulation:Connect(function(dt)
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                        if hum.WalkSpeed >= 50 and root.AssemblyLinearVelocity.Magnitude > 10 then
+                            root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)
+                        end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        let host_dt = 1.0 / 15.0; // MAX_FRAME_DT (66.7 ms busy CPU)
+        let guest_dt = 1.0 / 30.0;
+        for _ in 0..8 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = true",
+            ),
+            None
+        );
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(host_dt, &mut (), &kb, false);
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = false",
+            ),
+            None
+        );
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let mut max_y = pair.host_root_pos().y;
+        for _ in 0..14 {
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            max_y = max_y.max(pair.host_root_pos().y);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+        }
+        assert!(
+            max_y - y0 >= 5.5,
+            "busy-CPU stepped-keycap jump was sucked down (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
+            max_y - y0
+        );
     }
 }
