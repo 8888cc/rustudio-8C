@@ -1324,6 +1324,7 @@ private final class RustudioIosBridge: NSObject {
     private var pendingInputEvents: [String] = []
     private var inputWakeCb: (@convention(c) () -> Void)?
     private var lastMemoryWarning: Date?
+    private var pendingMemoryWarningTrim: Bool = false
     private var pendingOpenPaths: [String] = []
     private var pendingLaunchURL: URL?
     private var lastHandledOpenURLPath: String?
@@ -1339,25 +1340,31 @@ private final class RustudioIosBridge: NSObject {
         // before `winit` calls `UIApplicationMain`.
         _ = RustudioAppDelegate.self
         installUncaughtExceptionHandlerIfNeeded()
+        // Create `Documents/` and `Documents/Logs/` immediately before touching
+        // UIKit, Audio, or GameController so Files.app and early crash reports
+        // always have a writable directory even if startup fails early.
+        ensureDocumentsDir()
         if Thread.isMainThread {
             let pad = UIDevice.current.userInterfaceIdiom == .pad
             lock.lock()
             cachedIsIpad = pad
             lock.unlock()
-            installAppDelegateOpenURLHookIfNeeded()
-        } else {
-            DispatchQueue.main.async {
-                self.installAppDelegateOpenURLHookIfNeeded()
-            }
         }
-        let hwKb = GCKeyboard.coalesced != nil
-        lock.lock()
-        hardwareKeyboardConnected = hwKb
-        lock.unlock()
         configureAudioSession()
         installObservers()
-        ensureDocumentsDir()
         scanInbox()
+        // Defer `UIApplication.shared` and GameController device checks until
+        // `UIApplicationMain` has initialized the main run loop and UIKit.
+        DispatchQueue.main.async {
+            self.installAppDelegateOpenURLHookIfNeeded()
+            let hwKb = GCKeyboard.coalesced != nil
+            self.lock.lock()
+            self.hardwareKeyboardConnected = hwKb
+            self.lock.unlock()
+            if let current = GCMouse.current {
+                self.attachHardwareMouse(current)
+            }
+        }
     }
 
     private func installUncaughtExceptionHandlerIfNeeded() {
@@ -1420,6 +1427,12 @@ private final class RustudioIosBridge: NSObject {
         \(stack)
         """
         try? body.write(to: path, atomically: true, encoding: .utf8)
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let logsDir = docs.appendingPathComponent("Logs", isDirectory: true)
+            try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let visiblePath = logsDir.appendingPathComponent("crash-\(stamp)-\(pid).txt")
+            try? body.write(to: visiblePath, atomically: true, encoding: .utf8)
+        }
     }
 
     func isIpad() -> Bool {
@@ -1557,6 +1570,7 @@ private final class RustudioIosBridge: NSObject {
             guard let self else { return }
             self.lock.lock()
             self.lastMemoryWarning = Date()
+            self.pendingMemoryWarningTrim = true
             self.lock.unlock()
         }
 
@@ -1623,10 +1637,6 @@ private final class RustudioIosBridge: NSObject {
             if let current = GCMouse.current {
                 self.attachHardwareMouse(current)
             }
-        }
-
-        if let current = GCMouse.current {
-            attachHardwareMouse(current)
         }
 
         nc.addObserver(
@@ -2643,11 +2653,25 @@ private final class RustudioIosBridge: NSObject {
         }
         lock.lock()
         defer { lock.unlock() }
-        // Consume each UIApplicationDidReceiveMemoryWarningNotification once
-        // instead of keeping it latched true for 15s (which triggered repeated
-        // stop-the-world GC/cache trims every 5s even with 600+ MiB free).
-        if lastMemoryWarning != nil {
+        // Keep passive low-memory queries non-consuming for a short window so
+        // VRAM caps / streaming / CoreScripts never steal a one-shot warning
+        // before the main trim handler runs.
+        if let ts = lastMemoryWarning {
+            if Date().timeIntervalSince(ts) < 5.0 {
+                return true
+            }
             lastMemoryWarning = nil
+        }
+        return false
+    }
+
+    func takeMemoryWarning() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        // Consume each UIApplicationDidReceiveMemoryWarningNotification once
+        // in the main trim handler instead of keeping it latched forever.
+        if pendingMemoryWarningTrim {
+            pendingMemoryWarningTrim = false
             return true
         }
         return false
@@ -3334,6 +3358,11 @@ public func rustudio_ios_open_url(_ url: UnsafePointer<CChar>?) {
 @_cdecl("rustudio_ios_low_memory")
 public func rustudio_ios_low_memory() -> Bool {
     RustudioIosBridge.shared.lowMemory()
+}
+
+@_cdecl("rustudio_ios_take_memory_warning")
+public func rustudio_ios_take_memory_warning() -> Bool {
+    RustudioIosBridge.shared.takeMemoryWarning()
 }
 
 @_cdecl("rustudio_ios_memory_stats")

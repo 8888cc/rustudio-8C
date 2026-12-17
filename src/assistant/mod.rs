@@ -1006,6 +1006,146 @@ impl Assistant {
         }
     }
 
+    /// Reclaims optional in-RAM thread memory under OS memory pressure (iOS
+    /// Jetsam / Android LMK): strips superseded screenshots & user photo
+    /// base64 blobs, trims inactive threads' tool results down to the compact
+    /// persisted cap, and (when `aggressive`) compacts historical active-thread
+    /// tool outputs beyond `MAX_API_TOOL_CONTEXT_CHARS` (which `to_api_messages`
+    /// already omits on the wire). Returns an estimate of reclaimed bytes.
+    pub fn trim_memory(&mut self, aggressive: bool) -> usize {
+        let active_id = self.active_thread_id.clone();
+        let mut reclaimed: usize = 0;
+
+        for t in &mut self.threads {
+            let is_active = t.id == active_id;
+
+            // Keep at most the single newest screenshot and single newest photo
+            // message in the active thread; drop all image payloads in inactive threads.
+            let latest_shot = if is_active {
+                let mut found = None;
+                for (mi, msg) in t.messages.iter().enumerate() {
+                    for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                        if tc
+                            .result_content
+                            .iter()
+                            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                        {
+                            found = Some((mi, ti));
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let latest_user_img = if is_active {
+                t.messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, m)| m.role == "user" && m.attachments.iter().any(|a| a.is_image && !a.data_b64.is_empty()))
+                    .map(|(mi, _)| mi)
+            } else {
+                None
+            };
+
+            // Under aggressive pressure, compute which active-thread tool calls
+            // still fit within `MAX_API_TOOL_CONTEXT_CHARS` so anything older
+            // can be compacted in RAM to match `to_api_messages()`.
+            let mut keep_full_active: HashSet<(usize, usize)> = HashSet::new();
+            if is_active && aggressive {
+                let mut budget_used: usize = 0;
+                let mut last_tool_msg: Option<usize> = None;
+                for (mi, msg) in t.messages.iter().enumerate().rev() {
+                    if msg.role != "assistant" || msg.tool_calls.is_empty() {
+                        continue;
+                    }
+                    let is_latest = last_tool_msg.is_none();
+                    if is_latest {
+                        last_tool_msg = Some(mi);
+                    }
+                    for (ti, tc) in msg.tool_calls.iter().enumerate().rev() {
+                        if !matches!(
+                            tc.status,
+                            ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                        ) {
+                            continue;
+                        }
+                        let est_bytes: usize = tc
+                            .result_content
+                            .iter()
+                            .filter_map(|b| {
+                                (b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                                    .then(|| b.get("text").and_then(|v| v.as_str()).map_or(0, |s| s.len().min(MAX_TOOL_RESULT_CHARS)))
+                            })
+                            .sum();
+                        if is_latest || budget_used.saturating_add(est_bytes) <= MAX_API_TOOL_CONTEXT_CHARS {
+                            keep_full_active.insert((mi, ti));
+                            budget_used = budget_used.saturating_add(est_bytes);
+                        }
+                    }
+                }
+            }
+
+            for (mi, msg) in t.messages.iter_mut().enumerate() {
+                if latest_user_img != Some(mi) {
+                    for att in &mut msg.attachments {
+                        if !att.data_b64.is_empty() {
+                            reclaimed = reclaimed.saturating_add(att.data_b64.capacity());
+                            att.data_b64 = String::new();
+                        }
+                    }
+                }
+                for (ti, tc) in msg.tool_calls.iter_mut().enumerate() {
+                    let keep_img = latest_shot == Some((mi, ti));
+                    if !keep_img {
+                        let before: usize = tc
+                            .result_content
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                            .map(json_estimated_bytes)
+                            .sum();
+                        if before > 0 {
+                            tc.result_content
+                                .retain(|b| b.get("type").and_then(|v| v.as_str()) != Some("image"));
+                            tc.result_content.shrink_to_fit();
+                            reclaimed = reclaimed.saturating_add(before);
+                        }
+                    }
+                    if !is_active {
+                        let before: usize = tc.result_content.iter().map(json_estimated_bytes).sum();
+                        let (capped, changed) = cap_tool_content_for_memory(
+                            std::mem::take(&mut tc.result_content),
+                            MAX_PERSISTED_INACTIVE_TOOL_CHARS,
+                        );
+                        tc.result_content = capped;
+                        if changed {
+                            tc.result_content.shrink_to_fit();
+                            let after: usize = tc.result_content.iter().map(json_estimated_bytes).sum();
+                            reclaimed = reclaimed.saturating_add(before.saturating_sub(after));
+                        }
+                    } else if aggressive
+                        && matches!(
+                            tc.status,
+                            ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                        )
+                        && !keep_full_active.contains(&(mi, ti))
+                        && !keep_img
+                    {
+                        let before: usize = tc.result_content.iter().map(json_estimated_bytes).sum();
+                        let compacted = compact_historical_tool_result(tc);
+                        let after = json_estimated_bytes(&compacted);
+                        if before > after {
+                            tc.result_content = vec![compacted];
+                            reclaimed = reclaimed.saturating_add(before - after);
+                        }
+                    }
+                }
+            }
+        }
+        reclaimed
+    }
+
     fn save_store(&self) {
         // Stream compact JSON directly from borrowed threads without cloning
         // history or allocating a multi-megabyte pretty-printed String on the
@@ -1667,7 +1807,7 @@ impl Editor {
                         let res = byok::stream_turn_native(
                             &cfg,
                             &system,
-                            &api_messages,
+                            api_messages,
                             &tool_defs,
                             &cancel,
                             |ev| {
@@ -2540,6 +2680,23 @@ impl Editor {
             } else {
                 format!("Captured viewport screenshot ({dimensions}).")
             };
+            // Drop superseded screenshot image blocks from this thread in RAM;
+            // `to_api_messages` only ever sends the newest screenshot anyway.
+            if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == active.thread_id) {
+                for m in &mut t.messages {
+                    for tc in &mut m.tool_calls {
+                        if tc
+                            .result_content
+                            .iter()
+                            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                        {
+                            tc.result_content
+                                .retain(|b| b.get("type").and_then(|v| v.as_str()) != Some("image"));
+                            tc.result_content.shrink_to_fit();
+                        }
+                    }
+                }
+            }
             self.assistant_complete_tool(
                 &active.thread_id,
                 active.msg_index,
@@ -4781,6 +4938,158 @@ mod tests {
 
         // Passing an assistant index or out-of-bounds index returns None.
         assert!(truncate_thread_for_user_prompt(&mut t, 5, None, AssistantMode::Agent, 300).is_none());
+    }
+
+    #[test]
+    fn trim_memory_reclaims_superseded_images_and_overbudget_tool_history() {
+        let mut assistant = Assistant::default();
+        let mut active = Thread::new(AssistantMode::Agent);
+        active.id = "active".into();
+        let big_img = "A".repeat(120_000);
+        let big_text = "x".repeat(MAX_TOOL_RESULT_CHARS);
+
+        // Two user messages with photo attachments; only the newer one should stay.
+        active.messages.push(ChatMessage {
+            id: "u0".into(),
+            role: "user".into(),
+            text: "old photo".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            attachment_labels: vec!["old.jpg".into()],
+            attachments: vec![ComposerAttachment {
+                name: "old.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                is_image: true,
+                data_b64: big_img.clone(),
+                text_content: None,
+            }],
+            thinking_expanded: false,
+        });
+        active.messages.push(ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            text: "new photo".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            attachment_labels: vec!["new.jpg".into()],
+            attachments: vec![ComposerAttachment {
+                name: "new.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                is_image: true,
+                data_b64: big_img.clone(),
+                text_content: None,
+            }],
+            thinking_expanded: false,
+        });
+
+        // Enough tool turns to exceed `MAX_API_TOOL_CONTEXT_CHARS`, plus two screenshots.
+        let turns = (MAX_API_TOOL_CONTEXT_CHARS / MAX_TOOL_RESULT_CHARS) + 3;
+        for i in 0..turns {
+            let mut rc = vec![json!({ "type": "text", "text": big_text.clone() })];
+            if i == 0 || i == turns - 1 {
+                rc.push(json!({ "type": "image", "mimeType": "image/jpeg", "data": big_img.clone() }));
+            }
+            active.messages.push(ChatMessage {
+                id: format!("a{i}"),
+                role: "assistant".into(),
+                text: String::new(),
+                thinking: String::new(),
+                thinking_signature: None,
+                thinking_blocks: Vec::new(),
+                tool_calls: vec![ToolCallRecord {
+                    id: format!("tc{i}"),
+                    name: "script_read".into(),
+                    input: json!({}),
+                    thought_signature: None,
+                    status: ToolCallStatus::Done,
+                    output_preview: format!("preview {i}"),
+                    result_content: rc,
+                    is_error: false,
+                    expanded: false,
+                }],
+                model_name: None,
+                context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
+                thinking_expanded: false,
+            });
+        }
+
+        // Inactive thread with an image and oversized text.
+        let mut inactive = Thread::new(AssistantMode::Agent);
+        inactive.id = "inactive".into();
+        inactive.messages.push(ChatMessage {
+            id: "ia0".into(),
+            role: "assistant".into(),
+            text: String::new(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: vec![ToolCallRecord {
+                id: "itc0".into(),
+                name: "script_read".into(),
+                input: json!({}),
+                thought_signature: None,
+                status: ToolCallStatus::Done,
+                output_preview: "inactive".into(),
+                result_content: vec![
+                    json!({ "type": "image", "mimeType": "image/jpeg", "data": big_img.clone() }),
+                    json!({ "type": "text", "text": "y".repeat(MAX_PERSISTED_INACTIVE_TOOL_CHARS + 5_000) }),
+                ],
+                is_error: false,
+                expanded: false,
+            }],
+            model_name: None,
+            context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
+            thinking_expanded: false,
+        });
+
+        assistant.active_thread_id = "active".into();
+        assistant.threads = vec![active, inactive];
+
+        let reclaimed = assistant.trim_memory(true);
+        assert!(reclaimed > 300_000, "expected substantial reclaim, got {reclaimed}");
+
+        let active_t = &assistant.threads[0];
+        assert!(active_t.messages[0].attachments[0].data_b64.is_empty());
+        assert!(!active_t.messages[1].attachments[0].data_b64.is_empty());
+        // Oldest tool turn compacted & screenshot stripped; latest tool turn keeps full text + screenshot.
+        let oldest_tc = &active_t.messages[2].tool_calls[0];
+        assert!(oldest_tc
+            .result_content
+            .iter()
+            .all(|b| b.get("type").and_then(|v| v.as_str()) != Some("image")));
+        assert!(oldest_tc.result_content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("compacted to save context"));
+        let newest_tc = &active_t.messages.last().unwrap().tool_calls[0];
+        assert!(newest_tc
+            .result_content
+            .iter()
+            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image")));
+        assert_eq!(
+            newest_tc.result_content[0]["text"].as_str().unwrap().len(),
+            MAX_TOOL_RESULT_CHARS
+        );
+
+        // Inactive thread has no image and text capped.
+        let inactive_tc = &assistant.threads[1].messages[0].tool_calls[0];
+        assert_eq!(inactive_tc.result_content.len(), 1);
+        assert!(inactive_tc.result_content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("truncated 5000 chars"));
     }
 }
 

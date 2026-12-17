@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn rustudio_ios_open_url(url: *const c_char);
 
     fn rustudio_ios_low_memory() -> bool;
+    fn rustudio_ios_take_memory_warning() -> bool;
     fn rustudio_ios_memory_stats(out_footprint_mb: *mut u64, out_avail_mb: *mut u64);
     fn rustudio_ios_memory_breakdown(
         out_heap_used_mb: *mut u64,
@@ -137,6 +138,13 @@ pub fn open_url(url: &str) {
 
 pub fn low_memory() -> bool {
     unsafe { rustudio_ios_low_memory() }
+}
+
+/// Consumes a pending `UIApplicationDidReceiveMemoryWarningNotification` once.
+/// Used exclusively by the frame-level trim handler so passive `low_memory()`
+/// readers (VRAM caps, streaming, CoreScripts) never swallow an OS warning.
+pub fn take_memory_warning() -> bool {
+    unsafe { rustudio_ios_take_memory_warning() }
 }
 
 pub fn memory_stats_mb() -> (u64, u64) {

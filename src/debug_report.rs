@@ -226,6 +226,7 @@ fn read_diag_file_tail(path: &std::path::Path, verbose: bool) -> String {
                 || l.contains(" ERROR ")
                 || l.contains("rustudio::crash")
                 || l.contains("rustudio::gpu")
+                || l.contains("rustudio::mem")
         })
         .collect();
     let start = filtered.len().saturating_sub(limit);
@@ -246,27 +247,56 @@ fn read_previous_session_diag_tail_in(
     crash_name: Option<&str>,
     verbose: bool,
 ) -> String {
-    let Some(pid) = crash_name.and_then(crash_pid_from_name) else {
-        return String::new();
-    };
-    let suffix = format!("-{pid}.log");
-    let chosen = std::fs::read_dir(diag_dir)
+    let entries = std::fs::read_dir(diag_dir)
         .ok()
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            current_log != Some(p.as_path())
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("rustudio-") && n.ends_with(&suffix))
-        })
-        .max();
+        .map(|e| e.path());
+
+    let chosen = if let Some(name) = crash_name {
+        let Some(pid) = crash_pid_from_name(name) else {
+            return String::new();
+        };
+        let suffix = format!("-{pid}.log");
+        entries
+            .filter(|p| {
+                current_log != Some(p.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rustudio-") && n.ends_with(&suffix))
+            })
+            .max()
+    } else {
+        // OS OOM kills (e.g. iOS Jetsam / Android LMK SIGKILL) terminate the
+        // process before a crash `.txt` can be written. Fall back to the most
+        // recent prior session log when it contains warnings, errors, or memory
+        // telemetry so Jetsam kills remain diagnosable.
+        entries
+            .filter(|p| {
+                current_log != Some(p.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rustudio-") && n.ends_with(".log"))
+            })
+            .max()
+    };
     let Some(path) = chosen else {
         return String::new();
     };
-    read_diag_file_tail(&path, verbose)
+    let tail = read_diag_file_tail(&path, verbose);
+    if crash_name.is_none()
+        && !verbose
+        && !tail.lines().any(|l| {
+            l.contains(" WARN ")
+                || l.contains(" ERROR ")
+                || l.contains("rustudio::crash")
+                || l.contains("rustudio::mem")
+        })
+    {
+        return String::new();
+    }
+    tail
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1083,9 +1113,34 @@ mod tests {
         assert!(tail.contains("PowerVR Rogue GE8320"));
         assert!(tail.contains("In Device::create_buffer"));
 
-        for name in [None, Some("unknown.txt"), Some("crash-123.txt"), Some("crash-27000.txt")] {
+        // Without a crash file (e.g. iOS Jetsam SIGKILL), fall back to the
+        // newest prior session log when it contains errors, warnings, or mem telemetry.
+        let jetsam_tail = read_previous_session_diag_tail_in(&dir, Some(&cur), None, false);
+        assert!(jetsam_tail.contains("In Device::create_buffer"));
+
+        for name in [Some("unknown.txt"), Some("crash-123.txt"), Some("crash-27000.txt")] {
             assert!(read_previous_session_diag_tail_in(&dir, Some(&cur), name, false).is_empty());
         }
+
+        // A clean prior session with only GPU boot INFO should not pollute `prev_diag`
+        // when there is no crash file.
+        let clean = dir.join("rustudio-20261214-085310-000-26999.log");
+        std::fs::write(
+            &clean,
+            "2026-12-14T08:53:10Z INFO rustudio::gpu \"GPU: Apple A13 GPU\"\n",
+        )
+        .unwrap();
+        assert!(read_previous_session_diag_tail_in(&dir, Some(&cur), None, false).is_empty());
+
+        // Memory telemetry (`rustudio::mem`) is retained in non-verbose tails.
+        let mem = dir.join("rustudio-20261214-085315-000-26998.log");
+        std::fs::write(
+            &mem,
+            "2026-12-14T08:53:15Z INFO rustudio::mem \"[mem] heartbeat: footprint=950 MiB, avail=210 MiB\"\n",
+        )
+        .unwrap();
+        let mem_tail = read_previous_session_diag_tail_in(&dir, Some(&cur), None, false);
+        assert!(mem_tail.contains("footprint=950 MiB"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

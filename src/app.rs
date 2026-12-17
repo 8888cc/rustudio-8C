@@ -6265,6 +6265,7 @@ impl RustudioApp {
                         ed.game.memory_detail()
                     );
                     ed.game.trim_play_memory();
+                    ed.assistant.trim_memory(true);
                     ed.game.assets.trim_memory();
                     ed.game.textures.evict_all_loose();
                     rustudio_core::assets::clear_mesh_triangles_cache();
@@ -6316,7 +6317,7 @@ impl RustudioApp {
                 ineffective_streak: 0,
             });
             let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
-            let os_warning = rustudio_core::platform::low_memory();
+            let os_warning = rustudio_core::ios_ffi::take_memory_warning();
             let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
             if !os_warning && avail_mb.is_some_and(|avail| avail >= 650) {
                 rustudio_render::gpu_health::clear_memory_pressure();
@@ -6337,6 +6338,14 @@ impl RustudioApp {
                         ed.game.memory_detail()
                     ));
                     ed.game.trim_play_memory();
+                    let assistant_reclaimed = ed.assistant.trim_memory(tight);
+                    if assistant_reclaimed > 0 {
+                        log::info!(
+                            target: "rustudio::mem",
+                            "[mem] {label}: reclaimed {} KiB from AI Assistant thread cache",
+                            assistant_reclaimed >> 10,
+                        );
+                    }
                     if tight {
                         ed.game.assets.trim_memory();
                         rustudio_engine::bytecode_cache::clear_memory();
