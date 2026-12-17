@@ -3359,6 +3359,49 @@ impl Editor {
         if live.sync_failed {
             self.fail_live_save(&mut live, "Save blocked because some local edits have not synchronized; retain a local copy and reopen the live place");
         }
+        if !live.read_only
+            && !live.sync_failed
+            && live.publish_service.is_some()
+            && live
+                .save_pending
+                .as_ref()
+                .is_some_and(|s| s.sent.is_none() && self.check_beta_publish(s.vt).is_ok())
+        {
+            let repairs = crate::live_sync::plan_legacy_union_repairs(&self.game.doc, &live.model);
+            if !repairs.is_empty() {
+                let md2_key = rbx_dom_weak::ustr("MeshData2");
+                let mut sent_count = 0usize;
+                let mut repair_err = None;
+                for op in repairs {
+                    if let crate::live_sync::LiveOp::Property { reference, id, class, name, value } = op {
+                        let bytes = match &value {
+                            rustudio_net::replicator::PropValue::SharedString(b) => Some(b.clone()),
+                            _ => None,
+                        };
+                        match live.session.send_property(id, class, name, value) {
+                            Ok(()) => {
+                                if let (Some(bytes), Some(inst)) = (bytes, self.game.doc.dom.get_by_ref_mut(reference)) {
+                                    inst.properties.insert(
+                                        md2_key,
+                                        rbx_types::Variant::SharedString(rbx_types::SharedString::new(bytes)),
+                                    );
+                                }
+                                sent_count += 1;
+                            }
+                            Err(error) => {
+                                repair_err = Some(format!("Could not upgrade legacy union before publish: {error}"));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = repair_err {
+                    self.fail_live_save(&mut live, error);
+                } else if sent_count > 0 {
+                    log::info!("Team Create: upgraded {sent_count} legacy union(s) before publishing");
+                }
+            }
+        }
         if let Some(save) = live.save_pending.as_mut() {
             if live.read_only {
                 self.fail_live_save(&mut live, "Team Create is in Read-Only mode; use File > Save As to save a local copy instead.");

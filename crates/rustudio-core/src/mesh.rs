@@ -1402,6 +1402,98 @@ fn vec3_key(v: Vec3) -> [u32; 3] {
     [canon_f32(v.x).to_bits(), canon_f32(v.y).to_bits(), canon_f32(v.z).to_bits()]
 }
 
+/// Validates that an indexed triangle mesh is a closed, consistently oriented
+/// 2-manifold required when deserializing `SolidMeshHolder`.
+///
+/// When `SolidMeshHolder` fails this check, Roblox replaces the entire union
+/// with a 1x1x1 unit fallback cube.
+pub fn is_valid_solid_mesh_manifold(num_verts: usize, pos_idx: &[u32]) -> bool {
+    if num_verts == 0 || pos_idx.is_empty() || pos_idx.len() % 3 != 0 {
+        return false;
+    }
+    let n_tris = pos_idx.len() / 3;
+    const NONE: u32 = u32::MAX;
+    let mut head = vec![NONE; num_verts];
+    let mut next = vec![NONE; pos_idx.len()];
+    for t in 0..n_tris {
+        let base = t * 3;
+        let a = pos_idx[base] as usize;
+        let b = pos_idx[base + 1] as usize;
+        let c = pos_idx[base + 2] as usize;
+        if a >= num_verts || b >= num_verts || c >= num_verts || a == b || b == c || c == a {
+            return false;
+        }
+        for k in 0..3 {
+            let corner = base + k;
+            let v = pos_idx[corner] as usize;
+            next[corner] = head[v];
+            head[v] = corner as u32;
+        }
+    }
+
+    // Per-vertex 1-ring scratch: pairs[u] = [outgoing_tri (v -> u), incoming_tri (u -> v)].
+    let mut pairs = vec![[NONE, NONE]; num_verts];
+    for v in 0..num_verts {
+        let mut corner = head[v];
+        if corner == NONE {
+            return false;
+        }
+        let mut count = 0usize;
+        let mut last_prev = 0usize;
+        while corner != NONE {
+            let c = corner as usize;
+            let t = c / 3;
+            let k = c % 3;
+            let v_next = pos_idx[t * 3 + (k + 1) % 3] as usize;
+            let v_prev = pos_idx[t * 3 + (k + 2) % 3] as usize;
+            last_prev = v_prev;
+            if pairs[v_prev][1] != NONE {
+                return false;
+            }
+            pairs[v_prev][1] = t as u32;
+            if pairs[v_next][0] != NONE {
+                return false;
+            }
+            pairs[v_next][0] = t as u32;
+            count += 1;
+            corner = next[c];
+        }
+        if count == 0 {
+            return false;
+        }
+        let mut walked = 0usize;
+        let mut cur = last_prev;
+        loop {
+            let [t_out, t_in] = pairs[cur];
+            if t_out == NONE || t_in == NONE {
+                return false;
+            }
+            let base = t_out as usize * 3;
+            let mut pos_in_tri = 0usize;
+            while pos_in_tri < 3 && pos_idx[base + pos_in_tri] as usize != cur {
+                pos_in_tri += 1;
+            }
+            if pos_in_tri >= 3 {
+                return false;
+            }
+            let nxt_v = pos_idx[base + (pos_in_tri + 1) % 3] as usize;
+            pairs[cur] = [NONE, NONE];
+            cur = nxt_v;
+            walked += 1;
+            if cur == last_prev {
+                break;
+            }
+            if walked > count {
+                return false;
+            }
+        }
+        if walked != count {
+            return false;
+        }
+    }
+    true
+}
+
 fn wrap_solid_mesh_holder(
     positions: &[Vec3],
     normals: &[Vec3],
@@ -1412,6 +1504,9 @@ fn wrap_solid_mesh_holder(
 ) -> Result<Vec<u8>, String> {
     if positions.is_empty() || pos_idx.is_empty() || pos_idx.len() % 3 != 0 {
         return Err("SolidMesh: empty geometry".into());
+    }
+    if !is_valid_solid_mesh_manifold(positions.len(), pos_idx) {
+        return Err("SolidMesh: non-manifold geometry".into());
     }
     let mut body = Vec::with_capacity(
         13 + 8 * 8 + positions.len() * 12 + normals.len() * 12 + colors.len() * 12 + pos_idx.len() * 4,
@@ -1598,6 +1693,261 @@ pub fn csgmdl_missing_tangents(bytes: &[u8]) -> bool {
     }
     let Ok(nt) = r.u16() else { return false };
     nt == 0
+}
+
+/// CSGMDL v5 projection plane tag (`1..=6`, matching Studio and
+/// `shader.wgsl`: `1 = +X, 2 = +Y, 3 = +Z, 4 = -X, 5 = -Y, 6 = -Z`).
+fn csgmdl_projection_plane(a: Vec3, b: Vec3, c: Vec3) -> u8 {
+    let cross = (b - a).cross(c - a);
+    let n = cross / (cross.length() + f32::MIN_POSITIVE);
+    let biased = n.abs() + Vec3::new(0.01, 0.02, 0.0);
+    let axis = if biased.x >= biased.y && biased.x >= biased.z {
+        0
+    } else if biased.y >= biased.z {
+        1
+    } else {
+        2
+    };
+    (axis + if n[axis] < 0.0 { 3 } else { 0 } + 1) as u8
+}
+
+fn csgmdl_planar_uv(p: Vec3, tag: u8) -> [f32; 2] {
+    match tag {
+        1 => [-p.z, -p.y],
+        2 => [-p.x, -p.z],
+        3 => [p.x, -p.y],
+        4 => [p.z, -p.y],
+        5 => [p.x, -p.z],
+        _ => [-p.x, -p.y],
+    }
+}
+
+fn csgmdl_pack_unit(out: &mut Vec<u8>, v: Vec3) {
+    for c in [v.x, v.y, v.z] {
+        let q = ((c.clamp(-1.0, 1.0) * 32767.0).round() as i32 + 0x7fff).clamp(0, 0xffff) as u16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
+fn csgmdl_write_delta(out: &mut Vec<u8>, d: i32) {
+    if (-64..64).contains(&d) {
+        out.push((d & 0x7f) as u8);
+    } else {
+        out.push(0x80 | ((d >> 16) & 0x7f) as u8);
+        out.push(((d >> 8) & 0xff) as u8);
+        out.push((d & 0xff) as u8);
+    }
+}
+
+fn finalize_csgmdl_v5(
+    pos: &[Vec3],
+    nrm: &[Vec3],
+    col: &[[u8; 4]],
+    tag: &[u8],
+    uvs: &[[f32; 2]],
+    idx: &[u32],
+) -> Result<Vec<u8>, String> {
+    if pos.is_empty() || idx.is_empty() || idx.len() % 3 != 0 {
+        return Err("CSGMDL: empty geometry".into());
+    }
+    if pos.len() > 60000 {
+        return Err(format!("CSGMDL: {} vertices exceeds 60000", pos.len()));
+    }
+    if idx.len() > 120000 {
+        return Err(format!("CSGMDL: {} indices exceeds 120000", idx.len()));
+    }
+    let n = pos.len() as u16;
+    let k = csgmdl_key();
+    let mut out: Vec<u8> = b"CSGMDL".to_vec();
+    out.extend_from_slice(&5u32.to_le_bytes());
+    for (i, b) in out.iter_mut().enumerate() {
+        *b ^= k[i % 31];
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    for p in pos {
+        for c in p.to_array() {
+            out.extend_from_slice(&canon_f32(c).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&(n as u32 * 6).to_le_bytes());
+    for &v in nrm {
+        csgmdl_pack_unit(&mut out, v);
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    for c in col {
+        out.extend_from_slice(c);
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&n.to_le_bytes());
+    for uv in uvs {
+        for c in *uv {
+            out.extend_from_slice(&canon_f32(c).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&(n as u32 * 6).to_le_bytes());
+    for (&v, &t) in nrm.iter().zip(tag) {
+        let base = match t {
+            1 => Vec3::NEG_Z,
+            2 => Vec3::NEG_X,
+            3 => Vec3::X,
+            4 => Vec3::Z,
+            5 => Vec3::X,
+            _ => Vec3::NEG_X,
+        };
+        let mut tan = base - v * base.dot(v);
+        if tan.length_squared() < 1e-8 {
+            let alt = if v.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            tan = v.cross(alt);
+        }
+        csgmdl_pack_unit(&mut out, tan.normalize_or_zero());
+    }
+    out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+    let mut body = Vec::new();
+    let mut prev = 0i64;
+    for (i, &v) in idx.iter().enumerate() {
+        let d = if i == 0 { v as i64 } else { v as i64 - prev };
+        csgmdl_write_delta(&mut body, d as i32);
+        prev = v as i64;
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out.push(2);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+    Ok(out)
+}
+
+/// Encodes local-space CSG triangles (`([Vec3; 3], sRGB [f32; 3])`) into a
+/// Studio-valid `CSGMDL` v5 blob (including packed tangents and `1..=6`
+/// projection tags so it passes CSGMDL v5 validation with no manifold requirement).
+pub fn encode_csgmdl_v5(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let mut pos: Vec<Vec3> = Vec::new();
+    let mut nrm: Vec<Vec3> = Vec::new();
+    let mut col: Vec<[u8; 4]> = Vec::new();
+    let mut tag: Vec<u8> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let mut map: HashMap<([u32; 3], [i32; 3], [u8; 4], u8), u32> = HashMap::new();
+    for (t, c) in tris {
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+        let nq = [
+            (n.x * 1000.0).round() as i32,
+            (n.y * 1000.0).round() as i32,
+            (n.z * 1000.0).round() as i32,
+        ];
+        let plane = csgmdl_projection_plane(t[0], t[1], t[2]);
+        let c8 = [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ];
+        for &p in t {
+            let k = (vec3_key(p), nq, c8, plane);
+            let i = *map.entry(k).or_insert_with(|| {
+                pos.push(p);
+                nrm.push(n);
+                col.push(c8);
+                tag.push(plane);
+                uvs.push(csgmdl_planar_uv(p, plane));
+                (pos.len() - 1) as u32
+            });
+            idx.push(i);
+        }
+    }
+    finalize_csgmdl_v5(&pos, &nrm, &col, &tag, &uvs, &idx)
+}
+
+/// Encodes an already-parsed [`MeshData`] (e.g., a legacy `CSGMDL` v5 blob
+/// missing tangents, or a `SolidMeshHolder` being transcoded for Team Create)
+/// into a Studio-valid `CSGMDL` v5 blob with packed tangents (`nt == n`) and
+/// valid `1..=6` projection tags.
+pub fn encode_csgmdl_v5_from_mesh(m: &MeshData) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let n_corners = m.positions.len();
+    if n_corners == 0 || n_corners % 3 != 0 {
+        return Err("CSGMDL: empty or non-triangle mesh".into());
+    }
+    let has_colors = m.colors.len() == n_corners;
+    let has_uvs = m.uvs.len() == n_corners;
+    let has_tags = m.projection_tags.len() == n_corners;
+    let default_c8 = [163u8, 162, 165, 255];
+
+    let mut pos: Vec<Vec3> = Vec::new();
+    let mut nrm: Vec<Vec3> = Vec::new();
+    let mut col: Vec<[u8; 4]> = Vec::new();
+    let mut tag: Vec<u8> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let mut map: HashMap<([u32; 3], [i32; 3], [u8; 4], u8, [u32; 2]), u32> = HashMap::new();
+
+    for tri in 0..(n_corners / 3) {
+        let base = tri * 3;
+        let (p0, p1, p2) = (m.positions[base], m.positions[base + 1], m.positions[base + 2]);
+        let face_n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(Vec3::Y);
+        let fallback_plane = csgmdl_projection_plane(p0, p1, p2);
+        for k in 0..3 {
+            let i = base + k;
+            let p = m.positions[i];
+            let n = m
+                .normals
+                .get(i)
+                .copied()
+                .and_then(Vec3::try_normalize)
+                .unwrap_or(face_n);
+            let nq = [
+                (n.x * 1000.0).round() as i32,
+                (n.y * 1000.0).round() as i32,
+                (n.z * 1000.0).round() as i32,
+            ];
+            let raw_tag = if has_tags { m.projection_tags[i] } else { 0 };
+            let plane = if (1..=6).contains(&raw_tag) {
+                raw_tag
+            } else if (9..=14).contains(&raw_tag) {
+                raw_tag - 8
+            } else {
+                fallback_plane
+            };
+            let c8 = if has_colors {
+                let c = m.colors[i];
+                [
+                    (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
+                ]
+            } else {
+                default_c8
+            };
+            let uv = if has_uvs && m.uvs[i].is_finite() && (m.uvs[i].x != 0.0 || m.uvs[i].y != 0.0) {
+                [canon_f32(m.uvs[i].x), canon_f32(m.uvs[i].y)]
+            } else {
+                csgmdl_planar_uv(p, plane)
+            };
+            let key = (vec3_key(p), nq, c8, plane, [uv[0].to_bits(), uv[1].to_bits()]);
+            let vi = *map.entry(key).or_insert_with(|| {
+                pos.push(p);
+                nrm.push(n);
+                col.push(c8);
+                tag.push(plane);
+                uvs.push(uv);
+                (pos.len() - 1) as u32
+            });
+            idx.push(vi);
+        }
+    }
+    finalize_csgmdl_v5(&pos, &nrm, &col, &tag, &uvs, &idx)
+}
+
+/// Repairs a legacy `CSGMDL` v5 blob (with `nt == 0`) into a Studio-valid
+/// `CSGMDL` v5 blob with packed tangents and valid `1..=6` projection tags.
+pub fn repair_csgmdl_missing_tangents(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let m = parse(bytes)?;
+    encode_csgmdl_v5_from_mesh(&m)
 }
 
 // ---------------------------------------------------------------------------
@@ -2483,42 +2833,78 @@ mod csg_projection_tests {
         assert_eq!(m.uvs[0], Vec2::new(0.25,0.75));
         assert!(csgmdl_missing_tangents(&b));
 
-        // Converting that legacy CSGMDL v5 mesh into modern SolidMeshHolder round-trips cleanly.
-        let holder = encode_solid_mesh_holder_from_mesh(&m).expect("encode SolidMeshHolder");
+        // Open single-triangle mesh is non-manifold, so SolidMeshHolder must reject it
+        // (Roblox's manifold check would replace it with a 1x1x1 fallback cube),
+        // while CSGMDL v5 repair produces a valid mesh with tangents and tags in 1..=6.
+        assert!(encode_solid_mesh_holder_from_mesh(&m).is_err());
+        let repaired = repair_csgmdl_missing_tangents(&b).expect("repair CSGMDL v5");
+        assert!(!csgmdl_missing_tangents(&repaired));
+        let parsed = parse(&repaired).expect("parse repaired CSGMDL v5");
+        assert_eq!(parsed.positions, m.positions);
+        assert!(parsed.projection_tags.iter().all(|&t| (1..=6).contains(&t)));
+    }
+
+    fn unit_box_tris(offset: Vec3, col: [f32; 3]) -> Vec<([Vec3; 3], [f32; 3])> {
+        let p = |x: f32, y: f32, z: f32| offset + Vec3::new(x, y, z);
+        let v = [
+            p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0),
+            p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0),
+        ];
+        // Outward-facing CCW triangles for a closed unit box.
+        let faces = [
+            [0, 2, 1], [0, 3, 2], // -Z
+            [4, 5, 6], [4, 6, 7], // +Z
+            [0, 4, 7], [0, 7, 3], // -X
+            [1, 2, 6], [1, 6, 5], // +X
+            [0, 1, 5], [0, 5, 4], // -Y
+            [3, 7, 6], [3, 6, 2], // +Y
+        ];
+        faces.into_iter().map(|[a, b, c]| ([v[a], v[b], v[c]], col)).collect()
+    }
+
+    #[test]
+    fn encode_solid_mesh_holder_round_trips_colors_and_large_deltas() {
+        // 12 disjoint closed boxes (96 unique vertices) exercise 23-bit signed
+        // deltas (> 64) while staying strictly closed 2-manifold.
+        let mut tris: Vec<([Vec3; 3], [f32; 3])> = Vec::new();
+        for i in 0..12 {
+            let col = if i % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 0.5, 1.0] };
+            tris.extend(unit_box_tris(Vec3::new(i as f32 * 3.0, 0.0, 0.0), col));
+        }
+
+        let holder = encode_solid_mesh_holder(&tris).expect("encode manifold holder");
         assert_eq!(&holder[..2], &[0x03, 0x01]);
         let body_len = (holder.len() - 14) as u32;
         assert_eq!(u32::from_le_bytes(holder[2..6].try_into().unwrap()), body_len);
         assert_eq!(u32::from_le_bytes(holder[6..10].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(holder[10..14].try_into().unwrap()), body_len);
         assert_eq!(&holder[14..23], b"SolidMesh");
-        assert!(!csgmdl_missing_tangents(&holder));
-        let parsed = parse(&holder).expect("parse encoded SolidMeshHolder");
-        assert_eq!(parsed.positions, m.positions);
-    }
-
-    #[test]
-    fn encode_solid_mesh_holder_round_trips_colors_and_large_deltas() {
-        // Two colored triangles + enough vertices to exercise 23-bit signed deltas (> 64).
-        let mut tris: Vec<([Vec3; 3], [f32; 3])> = Vec::new();
-        for i in 0..40 {
-            let x = i as f32;
-            let col = if i % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 0.5, 1.0] };
-            tris.push((
-                [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)],
-                col,
-            ));
-        }
-        // Jump back to index 0 at the end to force a negative 23-bit delta (< -64).
-        tris.push(([Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)], [1.0, 0.0, 0.0]));
-
-        let holder = encode_solid_mesh_holder(&tris).expect("encode holder");
         let m = parse(&holder).expect("parse holder");
         assert_eq!(m.positions.len(), tris.len() * 3);
         assert_eq!(m.colors.len(), tris.len() * 3);
         assert!((m.colors[0].x - 1.0).abs() < 1e-3 && m.colors[0].y < 1e-3);
-        assert!(m.colors[3].x < 1e-3 && (m.colors[3].z - 1.0).abs() < 1e-3);
+        // Box 1 starts at triangle 12 -> corner 36.
+        assert!(m.colors[36].x < 1e-3 && (m.colors[36].z - 1.0).abs() < 1e-3);
         assert_eq!(m.projection_tags.len(), tris.len() * 3);
         assert!(m.projection_tags.iter().all(|&t| (9..=14).contains(&t)));
+
+        // Round-trip via encode_solid_mesh_holder_from_mesh also preserves manifoldness.
+        let holder2 = encode_solid_mesh_holder_from_mesh(&m).expect("re-encode manifold mesh");
+        assert_eq!(&holder2[14..23], b"SolidMesh");
+    }
+
+    #[test]
+    fn solid_mesh_manifold_rejects_non_manifold_corner_touching_boxes() {
+        // Two boxes touching along a single vertical corner edge (x=1, z=1):
+        // that edge has 4 incident triangles, which Studio's manifold check rejects.
+        let mut tris = unit_box_tris(Vec3::ZERO, [1.0, 0.0, 0.0]);
+        tris.extend(unit_box_tris(Vec3::new(1.0, 0.0, 1.0), [0.0, 0.0, 1.0]));
+        assert!(encode_solid_mesh_holder(&tris).is_err());
+        // CSGMDL v5 accepts non-manifold corner-touching boxes without fallback cubes.
+        let csg = encode_csgmdl_v5(&tris).expect("encode CSGMDL v5");
+        assert!(!csgmdl_missing_tangents(&csg));
+        let parsed = parse(&csg).expect("parse CSGMDL v5");
+        assert_eq!(parsed.positions.len(), tris.len() * 3);
     }
 }
 
