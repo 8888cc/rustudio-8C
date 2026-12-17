@@ -483,3 +483,62 @@ fn actor_destroy_joins_its_worker() {
     });
 }
 
+/// EditableMesh (an `LObj` non-Instance Object) and `Content.fromObject(em)`
+/// cross `Actor:SendMessage` intact, allow ThreadSafety=Safe reads in parallel,
+/// reject unsafe mutations (including fast-path `SetColor`) in parallel, and
+/// apply mutations to the shared mesh once synchronized.
+#[test]
+fn actor_transfers_editable_mesh_and_enforces_parallel_writes() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let worker = actor_script(&mut d, "OceanWorker", r#"
+            local actor = script:GetActor()
+            actor:BindToMessage("Compute", function(em, content, vid, cid)
+                assert(typeof(em) == "Object", "expected Object, got " .. typeof(em))
+                assert(em.ClassName == "EditableMesh", "expected EditableMesh, got " .. tostring(em.ClassName))
+                assert(typeof(content) == "Content" and content.Object == em, "Content.fromObject must keep target")
+                task.desynchronize()
+                local pos = em:GetPosition(vid)
+                assert(math.abs(pos.X - 1) < 1e-4 and math.abs(pos.Y - 2) < 1e-4 and math.abs(pos.Z - 3) < 1e-4)
+                local ok_color = pcall(function() em:SetColor(cid, Color3.new(1, 0, 0)) end)
+                assert(not ok_color, "SetColor must require the serial Actor phase")
+                local ok_pos = pcall(function() em:SetPosition(vid, Vector3.new(9, 9, 9)) end)
+                assert(not ok_pos, "SetPosition must require the serial Actor phase")
+                task.synchronize()
+                em:SetPosition(vid, Vector3.new(4, 5, 6))
+                em:SetColor(cid, Color3.new(0.2, 0.4, 0.6))
+                workspace:SetAttribute("done", true)
+            end)
+        "#);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(worker);
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            local AS = game:GetService("AssetService")
+            local em = AS:CreateEditableMesh()
+            local v1 = em:AddVertex(Vector3.new(1, 2, 3))
+            local v2 = em:AddVertex(Vector3.new(2, 2, 3))
+            local v3 = em:AddVertex(Vector3.new(1, 3, 3))
+            em:AddTriangle(v1, v2, v3)
+            local cid = em:GetColors()[1]
+            _G.test_em = em
+            _G.test_v1 = v1
+            _G.test_cid = cid
+            local actor = game:GetService("ServerScriptService"):FindFirstChild("OceanWorker")
+            actor:SendMessage("Compute", em, Content.fromObject(em), v1, cid)
+        "#).exec().unwrap();
+        for _ in 0..8 { rt.step(1.0 / 60.0); }
+        rt.lua.load(r#"
+            assert(workspace:GetAttribute("done") == true, "worker must finish Compute")
+            local p = _G.test_em:GetPosition(_G.test_v1)
+            assert(math.abs(p.X - 4) < 1e-4 and math.abs(p.Y - 5) < 1e-4 and math.abs(p.Z - 6) < 1e-4, tostring(p))
+            local c = _G.test_em:GetColor(_G.test_cid)
+            assert(math.abs(c.R - 0.2) < 1e-3 and math.abs(c.G - 0.4) < 1e-3 and math.abs(c.B - 0.6) < 1e-3, tostring(c))
+        "#).exec().unwrap();
+        check_output(rt, "", 0);
+    });
+}
+
+

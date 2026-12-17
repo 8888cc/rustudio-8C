@@ -2971,7 +2971,7 @@ fn new_inst_ud(lua: &Lua, r: Ref) -> mlua::Result<AnyUserData> {
 fn class_for_ud(lua: &Lua, r: Ref) -> (rbx_dom_weak::Ustr, bool) {
     lua.app_data_ref::<World>()
         .and_then(|w| {
-            let d = w.doc.as_ref()?;
+            let d = w.doc.as_ref().or(w.read_view.as_deref())?;
             let class = d.class_any(r).unwrap_or_default();
             let protected = instance_access_denial(d, r).is_some();
             Some((class, protected))
