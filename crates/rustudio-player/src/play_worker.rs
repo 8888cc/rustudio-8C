@@ -16,6 +16,7 @@ use crate::game::Game;
 mod local_clients;
 use local_clients::{
     ClientCmd, ClientInitCfg, ClientInputFrame, ClientPublishedFrame, LocalClientWorker,
+    CLIENT_JOIN_BUDGET,
 };
 
 type Job = Box<dyn FnOnce(&mut Game, &mut WorkerHost) + Send>;
@@ -3239,9 +3240,10 @@ impl ThreadedPlay {
         }
     }
 
-    /// Routes UI input and Explorer edits to each `LocalClientWorker` thread
-    /// and drains their latest published frames, logs, and bench scopes
-    /// without blocking on any client or on the server.
+    /// Drains published frames (with a bounded join on the active focused
+    /// client so frame `N-1` lands cleanly before presenting), then routes UI
+    /// input and Explorer edits for frame `N` so each `LocalClientWorker`
+    /// simulates frame `N` in parallel with `Main`'s render pass.
     fn dispatch_and_drain_local_clients(
         &mut self,
         main: &mut Game,
@@ -3250,14 +3252,109 @@ impl ThreadedPlay {
     ) {
         let multi_window = main.is_multi_window();
         let profile_lua = rustudio_core::bench::lua_prof_on();
+        let viewed = self.local_viewed;
+        let showing_client = self.local_showing == Side::Client;
+        let focused_multi = multi_window
+            .then(|| main.play.as_ref().and_then(|s| s.focused_client))
+            .flatten();
+
+        // 1. Drain completed frames from the previous display tick first,
+        //    using a short bounded Condvar join for the single active focused
+        //    client so near-complete steps never cause 0-frame / 2-frame beats.
+        let mut main_frames: Vec<ClientPublishedFrame> = Vec::new();
+        let mut any_leave = false;
+        for (idx, lc) in self.local_clients.iter_mut().enumerate() {
+            let join_budget = if multi_window {
+                if focused_multi == Some(idx) {
+                    CLIENT_JOIN_BUDGET
+                } else {
+                    rustudio_core::time::Duration::ZERO
+                }
+            } else if showing_client && idx == viewed {
+                CLIENT_JOIN_BUDGET
+            } else {
+                rustudio_core::time::Duration::ZERO
+            };
+            let Some((frames, log, scopes, terrain_lod)) = lc.drain_for_display(join_budget) else {
+                continue;
+            };
+            if !log.is_empty() {
+                main.append_play_output(log);
+            }
+            if !terrain_lod.is_empty() {
+                main.terrain_lod_meshes.extend(terrain_lod);
+            }
+            for (name, amount, calls) in scopes {
+                rustudio_core::bench::add(name, amount, calls);
+            }
+            for frame in frames {
+                if frame.leave_requested {
+                    any_leave = true;
+                }
+                if multi_window {
+                    if let Some(s) = main.play.as_mut() {
+                        let win = match s.client_windows.iter_mut().find(|w| w.client_id == frame.client_id) {
+                            Some(w) => w,
+                            None => {
+                                let mut w = crate::play::ClientWindowState::new(frame.client_id, frame.name.clone());
+                                w.full_quality = s.default_full_quality;
+                                s.client_windows.push(w);
+                                s.client_windows.last_mut().unwrap()
+                            }
+                        };
+                        win.name = frame.name;
+                        if let Some(snap) = frame.snapshot {
+                            let src_doc_id = snap.source_document_id();
+                            if let Ok(Some((old_win_doc, _))) =
+                                snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
+                            {
+                                egui_wgpu::prewarm::drop_later(old_win_doc);
+                            }
+                            let _ = win.doc.marks_for(Reader::RenderSnapshot);
+                            rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                        }
+                        win.mouse_behavior = frame.mouse_behavior;
+                        win.mouse_icon = frame.mouse_icon;
+                        win.cursor_image = frame.cursor_image;
+                        win.clickable = frame.clickable;
+                        win.kicked = frame.kicked;
+                        win.core_scripts_active = frame.core_scripts_active;
+                        win.chat_on = frame.chat_on;
+                        win.topbar_inset = frame.topbar_inset;
+                        win.flashes = frame.flashes;
+                        win.has_character = frame.has_character;
+                        win.view = Some(frame.view.clone());
+                        if s.focused_client == Some(idx) || (!s.multi_client && idx == 0) {
+                            let mut mirrored = frame.view;
+                            if let Some(prev) = s.presentation.as_ref() {
+                                mirrored.skip = prev.skip.clone();
+                                mirrored.status = prev.status.clone();
+                            }
+                            s.presentation = Some(mirrored);
+                        }
+                    }
+                } else if showing_client && idx == viewed {
+                    main_frames.push(frame);
+                }
+            }
+        }
+        for frame in main_frames {
+            self.apply_main_client_frame(main, frame);
+        }
+        if any_leave {
+            main.play = None;
+            return;
+        }
+
+        // 2. Dispatch UI input and Explorer edits for the new display frame.
         let mut client_edits_by_id: rustc_hash::FxHashMap<u64, Vec<EditorEdit>> = Default::default();
         for (cid, ops) in std::mem::take(&mut taken_edits.client_edits) {
             client_edits_by_id.entry(cid).or_default().extend(ops);
         }
         // In single-window mode while viewing a Client, main-doc Explorer edits
         // belong to that client thread, not the server.
-        if !multi_window && self.local_showing == Side::Client && !taken_edits.edits.is_empty() {
-            if let Some(lc) = self.local_clients.get(self.local_viewed) {
+        if !multi_window && showing_client && !taken_edits.edits.is_empty() {
+            if let Some(lc) = self.local_clients.get(viewed) {
                 client_edits_by_id
                     .entry(lc.client_id)
                     .or_default()
@@ -3287,7 +3384,7 @@ impl ThreadedPlay {
                 })
                 .unwrap_or_default();
             let mut menu_bundle = Some((menu_open, menu_events, settings, reset, leave, touch_input));
-            for (idx, lc) in self.local_clients.iter().enumerate() {
+            for (idx, lc) in self.local_clients.iter_mut().enumerate() {
                 let is_focused = focused == Some(idx);
                 let audible = is_solo || is_focused;
                 let edits = client_edits_by_id.remove(&lc.client_id).unwrap_or_default();
@@ -3410,13 +3507,14 @@ impl ThreadedPlay {
                     None
                 };
                 if let Some(frame) = input {
+                    if is_focused {
+                        lc.note_sent_frame(frame.frame_no);
+                    }
                     lc.send(ClientCmd::Input(Box::new(frame)));
                 }
             }
         } else {
-            let viewed = self.local_viewed;
-            let showing_client = self.local_showing == Side::Client;
-            for (idx, lc) in self.local_clients.iter().enumerate() {
+            for (idx, lc) in self.local_clients.iter_mut().enumerate() {
                 let edits = client_edits_by_id.remove(&lc.client_id).unwrap_or_default();
                 let audible = is_solo || (showing_client && idx == viewed);
                 if showing_client && idx == viewed {
@@ -3458,6 +3556,7 @@ impl ThreadedPlay {
                         full_quality: true,
                         audible,
                     };
+                    lc.note_sent_frame(frame.frame_no);
                     lc.send(ClientCmd::Input(Box::new(frame)));
                 } else {
                     if !edits.is_empty() {
@@ -3473,88 +3572,6 @@ impl ThreadedPlay {
                     });
                 }
             }
-        }
-
-        // Drain published frames, logs, and bench scopes from every client thread.
-        let mut main_frames: Vec<ClientPublishedFrame> = Vec::new();
-        let mut any_leave = false;
-        let viewed = self.local_viewed;
-        let showing_client = self.local_showing == Side::Client;
-        for (idx, lc) in self.local_clients.iter().enumerate() {
-            let (frames, log, scopes, terrain_lod) = match lc.mailbox.lock() {
-                Ok(mut mb) => (
-                    std::mem::take(&mut mb.frames),
-                    std::mem::take(&mut mb.log),
-                    std::mem::take(&mut mb.scopes),
-                    std::mem::take(&mut mb.terrain_lod),
-                ),
-                Err(_) => continue,
-            };
-            if !log.is_empty() {
-                main.append_play_output(log);
-            }
-            if !terrain_lod.is_empty() {
-                main.terrain_lod_meshes.extend(terrain_lod);
-            }
-            for (name, amount, calls) in scopes {
-                rustudio_core::bench::add(name, amount, calls);
-            }
-            for frame in frames {
-                if frame.leave_requested {
-                    any_leave = true;
-                }
-                if multi_window {
-                    if let Some(s) = main.play.as_mut() {
-                        let win = match s.client_windows.iter_mut().find(|w| w.client_id == frame.client_id) {
-                            Some(w) => w,
-                            None => {
-                                let mut w = crate::play::ClientWindowState::new(frame.client_id, frame.name.clone());
-                                w.full_quality = s.default_full_quality;
-                                s.client_windows.push(w);
-                                s.client_windows.last_mut().unwrap()
-                            }
-                        };
-                        win.name = frame.name;
-                        if let Some(snap) = frame.snapshot {
-                            let src_doc_id = snap.source_document_id();
-                            if let Ok(Some((old_win_doc, _))) =
-                                snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
-                            {
-                                egui_wgpu::prewarm::drop_later(old_win_doc);
-                            }
-                            let _ = win.doc.marks_for(Reader::RenderSnapshot);
-                            rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
-                        }
-                        win.mouse_behavior = frame.mouse_behavior;
-                        win.mouse_icon = frame.mouse_icon;
-                        win.cursor_image = frame.cursor_image;
-                        win.clickable = frame.clickable;
-                        win.kicked = frame.kicked;
-                        win.core_scripts_active = frame.core_scripts_active;
-                        win.chat_on = frame.chat_on;
-                        win.topbar_inset = frame.topbar_inset;
-                        win.flashes = frame.flashes;
-                        win.has_character = frame.has_character;
-                        win.view = Some(frame.view.clone());
-                        if s.focused_client == Some(idx) || (!s.multi_client && idx == 0) {
-                            let mut mirrored = frame.view;
-                            if let Some(prev) = s.presentation.as_ref() {
-                                mirrored.skip = prev.skip.clone();
-                                mirrored.status = prev.status.clone();
-                            }
-                            s.presentation = Some(mirrored);
-                        }
-                    }
-                } else if showing_client && idx == viewed {
-                    main_frames.push(frame);
-                }
-            }
-        }
-        for frame in main_frames {
-            self.apply_main_client_frame(main, frame);
-        }
-        if any_leave {
-            main.play = None;
         }
     }
 

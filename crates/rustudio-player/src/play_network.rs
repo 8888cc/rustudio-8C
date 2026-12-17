@@ -420,77 +420,350 @@ impl Peer {
     }
 }
 
-/// Smooth sub-tick pose interpolation state for one replicated unanchored root
-/// (local/remote character root or dynamic server body) between 60 Hz host
-/// updates, so >60 Hz displays render smooth motion and camera tracking.
+/// Maps local monotonic time onto the host's simulation timeline using a
+/// minimum-latency (upper-envelope) offset follower so dequeue or network
+/// jitter never pulls the playout clock back or forward.
+struct HostClockSync {
+    origin: Instant,
+    /// Estimated `host_time - local_s` (seconds).
+    offset_s: f64,
+    /// Playout delay behind estimated host time (seconds).
+    interp_delay_s: f64,
+    /// Minimum playout delay floor (seconds).
+    min_delay_s: f64,
+    /// Maximum adaptive playout delay ceiling (seconds).
+    max_delay_s: f64,
+    /// Smoothed arrival jitter above the built-in headroom (seconds).
+    jitter_s: f64,
+    /// Highest host timestamp observed so far (seconds).
+    last_host_time: Option<f64>,
+    /// Last monotonic playout timestamp returned by `render_time`.
+    last_render_t: Option<f64>,
+    synced: bool,
+}
+
+impl HostClockSync {
+    /// Local in-process playout floor: 1.25 host ticks (~20.8 ms) provides one
+    /// full 60 Hz interval plus ~4 ms of scheduling headroom.
+    const LOCAL_MIN_DELAY_S: f64 = 1.25 / 60.0;
+    /// Network playout floor: 1.5 host ticks (25 ms), adapting up to 50 ms on jitter.
+    const NET_MIN_DELAY_S: f64 = 1.5 / 60.0;
+    const MAX_DELAY_S: f64 = 0.050;
+    const RESYNC_ERR_S: f64 = 0.15;
+
+    fn new(is_local: bool) -> Self {
+        Self::new_at(Instant::now(), is_local)
+    }
+
+    fn new_at(origin: Instant, is_local: bool) -> Self {
+        let min_delay_s = if is_local {
+            Self::LOCAL_MIN_DELAY_S
+        } else {
+            Self::NET_MIN_DELAY_S
+        };
+        Self {
+            origin,
+            offset_s: 0.0,
+            interp_delay_s: min_delay_s,
+            min_delay_s,
+            max_delay_s: Self::MAX_DELAY_S,
+            jitter_s: 0.0,
+            last_host_time: None,
+            last_render_t: None,
+            synced: false,
+        }
+    }
+
+    fn local_s(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.origin).as_secs_f64()
+    }
+
+    fn observe(&mut self, host_time: f64, now: Instant) {
+        if !host_time.is_finite() {
+            return;
+        }
+        let local_s = self.local_s(now);
+        let observed_offset = host_time - local_s;
+        if !self.synced || (observed_offset - self.offset_s).abs() > Self::RESYNC_ERR_S {
+            self.offset_s = observed_offset;
+            self.interp_delay_s = self.min_delay_s;
+            self.jitter_s = 0.0;
+            self.last_host_time = Some(host_time);
+            self.last_render_t = Some(host_time - self.interp_delay_s);
+            self.synced = true;
+            return;
+        }
+        if self.last_host_time.is_some_and(|prev| host_time <= prev) {
+            return;
+        }
+        self.last_host_time = Some(host_time);
+        // Upper-envelope tracking: fresher (lower-latency) arrivals have a
+        // larger `host_time - local_s`, so follow upward promptly and drift
+        // downward slowly to ignore late dequeue spikes.
+        let err = observed_offset - self.offset_s;
+        let gain = if err > 0.0 { 0.25 } else { 0.01 };
+        self.offset_s += err * gain;
+
+        let delay_err = (-err).max(0.0);
+        let excess_jitter = (delay_err - (1.0 / 240.0)).max(0.0);
+        let j_gain = if excess_jitter > self.jitter_s { 0.25 } else { 0.01 };
+        self.jitter_s += (excess_jitter - self.jitter_s) * j_gain;
+        let target_delay = (self.min_delay_s + self.jitter_s * 1.25).clamp(self.min_delay_s, self.max_delay_s);
+        self.interp_delay_s += (target_delay - self.interp_delay_s) * 0.05;
+    }
+
+    fn render_time(&mut self, now: Instant) -> Option<f64> {
+        if !self.synced {
+            return None;
+        }
+        let raw = self.local_s(now) + self.offset_s - self.interp_delay_s;
+        let out = match self.last_render_t {
+            Some(prev) if (raw - prev).abs() <= Self::RESYNC_ERR_S => raw.max(prev),
+            _ => raw,
+        };
+        self.last_render_t = Some(out);
+        Some(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PoseSample {
+    host_time: f64,
+    xf: Xform,
+}
+
+impl Default for PoseSample {
+    fn default() -> Self {
+        Self {
+            host_time: 0.0,
+            xf: Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            },
+        }
+    }
+}
+
+/// Host-timestamped playout-buffer pose interpolation state for one replicated
+/// unanchored root (local/remote character root or dynamic server body), so
+/// >60 Hz displays render smooth motion without receipt-jitter stalls or surges.
 #[derive(Clone, Copy)]
 struct PoseInterpEntry {
-    prev: Xform,
-    curr: Xform,
+    samples: [PoseSample; Self::CAP],
+    len: u8,
     last_written: Xform,
-    received_at: Instant,
-    interval_s: f32,
-    settled: bool,
+    last_host_received_at: Instant,
 }
 
 impl PoseInterpEntry {
+    const CAP: usize = 6;
     /// Squared displacement threshold (studs^2) above which a single-tick move
     /// is treated as a teleport/respawn and snapped immediately.
     const TELEPORT_DIST_SQ: f32 = 144.0;
     /// Idle gap (s) after which the next move snaps immediately instead of
     /// interpolating across a stale previous pose.
-    const STALE_GAP_S: f32 = 0.12;
+    const STALE_GAP_S: f64 = 0.12;
     /// Idle retention window (s) before a settled entry is evicted.
     const EVICT_IDLE_S: f32 = 0.25;
 
-    fn sample_at(&self, now: Instant) -> (Xform, f32) {
-        if self.settled || self.interval_s <= 1e-6 {
-            return (self.curr, 1.0);
-        }
-        let alpha = (now.duration_since(self.received_at).as_secs_f32() / self.interval_s).clamp(0.0, 1.0);
-        let pos = self.prev.pos.lerp(self.curr.pos, alpha);
-        let q0 = glam::Quat::from_mat3(&self.prev.rot);
-        let q1 = glam::Quat::from_mat3(&self.curr.rot);
-        let rot = glam::Mat3::from_quat(q0.slerp(q1, alpha));
-        (Xform { pos, rot }, alpha)
+    fn latest(&self) -> PoseSample {
+        self.samples[(self.len as usize).saturating_sub(1)]
     }
 
-    fn push_host_pose(prev_entry: Option<&Self>, fallback_prev: Xform, new_curr: Xform, now: Instant) -> Self {
-        let Some(prev) = prev_entry else {
-            return Self {
-                prev: new_curr,
-                curr: new_curr,
-                last_written: new_curr,
-                received_at: now,
-                interval_s: 1.0 / 60.0,
-                settled: true,
+    /// Creates a new entry from a part's pre-move pose and its newly received
+    /// host sample. Returns `(entry, snapped)`.
+    fn new_with_prev(
+        prev_xf: Xform,
+        prev_time: f64,
+        new_xf: Xform,
+        host_time: f64,
+        now: Instant,
+    ) -> (Self, bool) {
+        let mut samples = [PoseSample::default(); Self::CAP];
+        let moved_sq = (new_xf.pos - prev_xf.pos).length_squared();
+        let can_interp = prev_time < host_time
+            && host_time - prev_time <= Self::STALE_GAP_S
+            && moved_sq <= Self::TELEPORT_DIST_SQ
+            && (moved_sq > 1e-10 || !new_xf.rot.abs_diff_eq(prev_xf.rot, 1e-6));
+        if can_interp {
+            samples[0] = PoseSample {
+                host_time: prev_time,
+                xf: prev_xf,
             };
-        };
-        let elapsed = now.duration_since(prev.received_at).as_secs_f32();
-        let (displayed_now, _) = prev.sample_at(now);
-        let start = if prev.settled { fallback_prev } else { displayed_now };
-        if elapsed > Self::STALE_GAP_S
-            || (new_curr.pos - start.pos).length_squared() > Self::TELEPORT_DIST_SQ
-        {
-            return Self {
-                prev: new_curr,
-                curr: new_curr,
-                last_written: new_curr,
-                received_at: now,
-                interval_s: 1.0 / 60.0,
-                settled: true,
+            samples[1] = PoseSample {
+                host_time,
+                xf: new_xf,
             };
-        }
-        let interval_s = (prev.interval_s * 0.7 + elapsed * 0.3).clamp(1.0 / 120.0, 1.0 / 20.0);
-        Self {
-            prev: start,
-            curr: new_curr,
-            last_written: new_curr,
-            received_at: now,
-            interval_s,
-            settled: false,
+            (
+                Self {
+                    samples,
+                    len: 2,
+                    last_written: prev_xf,
+                    last_host_received_at: now,
+                },
+                false,
+            )
+        } else {
+            samples[0] = PoseSample {
+                host_time,
+                xf: new_xf,
+            };
+            (
+                Self {
+                    samples,
+                    len: 1,
+                    last_written: new_xf,
+                    last_host_received_at: now,
+                },
+                true,
+            )
         }
     }
+
+    /// Appends a new host-timestamped sample. Returns `true` if the entry
+    /// snapped (teleport or stale gap), `false` if smoothly appended.
+    fn push(&mut self, host_time: f64, new_xf: Xform, now: Instant) -> bool {
+        self.last_host_received_at = now;
+        let last = self.latest();
+        if host_time <= last.host_time + 1e-6 {
+            let idx = (self.len as usize).saturating_sub(1);
+            let snapped = (new_xf.pos - last.xf.pos).length_squared() > Self::TELEPORT_DIST_SQ;
+            if snapped {
+                self.samples[0] = PoseSample { host_time, xf: new_xf };
+                self.len = 1;
+                self.last_written = new_xf;
+            } else {
+                self.samples[idx] = PoseSample { host_time, xf: new_xf };
+            }
+            return snapped;
+        }
+        if host_time - last.host_time > Self::STALE_GAP_S
+            || (new_xf.pos - last.xf.pos).length_squared() > Self::TELEPORT_DIST_SQ
+        {
+            self.samples[0] = PoseSample { host_time, xf: new_xf };
+            self.len = 1;
+            self.last_written = new_xf;
+            return true;
+        }
+        let len = self.len as usize;
+        if len >= Self::CAP {
+            self.samples.copy_within(1..Self::CAP, 0);
+            self.samples[Self::CAP - 1] = PoseSample { host_time, xf: new_xf };
+        } else {
+            self.samples[len] = PoseSample { host_time, xf: new_xf };
+            self.len = (len + 1) as u8;
+        }
+        false
+    }
+
+    fn sample_at(&self, render_t: f64) -> Xform {
+        let n = self.len as usize;
+        if n <= 1 || render_t <= self.samples[0].host_time {
+            return self.samples[0].xf;
+        }
+        if render_t >= self.samples[n - 1].host_time {
+            return self.samples[n - 1].xf;
+        }
+        for i in 0..n - 1 {
+            let s0 = self.samples[i];
+            let s1 = self.samples[i + 1];
+            if render_t <= s1.host_time {
+                let span = s1.host_time - s0.host_time;
+                if span <= 1e-6 {
+                    return s1.xf;
+                }
+                let alpha = ((render_t - s0.host_time) / span).clamp(0.0, 1.0) as f32;
+                let pos = s0.xf.pos.lerp(s1.xf.pos, alpha);
+                let q0 = glam::Quat::from_mat3(&s0.xf.rot);
+                let q1 = glam::Quat::from_mat3(&s1.xf.rot);
+                let rot = glam::Mat3::from_quat(q0.slerp(q1, alpha));
+                return Xform { pos, rot };
+            }
+        }
+        self.samples[n - 1].xf
+    }
+}
+
+/// Rotates the guest's local character root in `cd` to match `cam_yaw` when
+/// `CameraRelative` (shift-lock / first-person) is active, without recording a
+/// script teleport in `guest_writes`. When `client_joints` is provided, solves
+/// character joints and any external client-only welded assemblies immediately.
+pub(super) fn apply_guest_camera_yaw_in_doc(
+    cd: &mut Document,
+    local_player: Ref,
+    humanoid_states: &HashMap<Ref, &'static str>,
+    cam_yaw: f32,
+    client_joints: Option<(&mut rustudio_physics::client_joints::ClientJoints, &rustudio_core::RefMap)>,
+) -> bool {
+    if !cam_yaw.is_finite() {
+        return false;
+    }
+    let Some(Variant::Ref(model)) = cd.prop(local_player, "Character") else {
+        return false;
+    };
+    if model.is_none() || !cd.exists(model) {
+        return false;
+    }
+    let Some(hum) = cd.find_child(model, "Humanoid") else {
+        return false;
+    };
+    let Some(root) = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
+        Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let health = rustudio_render::scene::f32_of(cd.prop(hum, "Health")).unwrap_or(100.0);
+    if health <= 0.0 {
+        return false;
+    }
+    if matches!(cd.prop(hum, "SeatPart"), Some(Variant::Ref(r)) if r.is_some() && cd.exists(r)) {
+        return false;
+    }
+    if matches!(cd.prop(hum, "Sit"), Some(Variant::Bool(true)))
+        || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+        || matches!(cd.prop(hum, "AutoRotate"), Some(Variant::Bool(false)))
+        || matches!(cd.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+    {
+        return false;
+    }
+    let state = humanoid_states.get(&hum).copied();
+    if matches!(state, Some("Dead" | "Seated" | "PlatformStanding")) {
+        return false;
+    }
+    if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))
+        || rustudio_engine::runtime::domains::world::part::with_graph(cd, |g| g.grounded(cd, root))
+    {
+        return false;
+    }
+    let Some(root_xf) = rustudio_render::scene::xform_of(cd, root) else {
+        return false;
+    };
+    if state == Some("Swimming") && root_xf.rot.y_axis.y < 0.7 {
+        return false;
+    }
+    let facing = -root_xf.rot.z_axis;
+    if facing.x.abs() + facing.z.abs() < 1e-4 {
+        return false;
+    }
+    let delta = rustudio_physics::humanoid::wrap(cam_yaw - rustudio_physics::humanoid::yaw_of_look(facing));
+    if delta.abs() < 1e-5 {
+        return false;
+    }
+    let new_xf = Xform {
+        pos: root_xf.pos,
+        rot: glam::Mat3::from_rotation_y(delta) * root_xf.rot,
+    };
+    let cframe_key = rustudio_core::ukey!("CFrame");
+    if let Some(inst) = cd.dom.get_by_ref_mut(root) {
+        inst.properties.insert(cframe_key, Variant::CFrame(new_xf.to_cframe()));
+    }
+    cd.mark_prop(root, cframe_key);
+    if let Some((cj, c2s)) = client_joints {
+        cj.set_own_root(Some(root));
+        cj.solve(cd, c2s);
+    }
+    true
 }
 
 pub(crate) struct Guest {
@@ -541,13 +814,15 @@ pub(crate) struct Guest {
     latest_server_input_depth: Option<u8>,
     /// Whether this guest has synced its `FixedSim` clock to the host.
     clock_synced: bool,
+    /// Host-clock offset & playout delay tracker for sub-tick pose interpolation.
+    host_clock: HostClockSync,
     /// Sub-tick interpolation state for replicated moving unanchored roots.
     pose_interp: rustc_hash::FxHashMap<Ref, PoseInterpEntry>,
-    /// 60 Hz accumulator for pacing client-side `ClientSim` / `ClientLinkSync`
+    /// 60 Hz accumulator for pacing host-bound `ClientLinkSync` messages
     /// when `LocalClientWorker` runs at >60 Hz display refresh rates.
-    sim_phys_accum: f32,
-    /// Ensures the first post-join tick always runs client physics & link sync.
-    sim_phys_started: bool,
+    link_sync_accum: f32,
+    /// Ensures the first post-join tick always runs `ClientLinkSync`.
+    link_sync_started: bool,
 }
 
 impl Guest {
@@ -562,6 +837,7 @@ impl Guest {
     }
 
     fn new(link: GuestLink, client_tag: Option<String>) -> Self {
+        let is_local = matches!(link, GuestLink::Local { .. });
         Self {
             simulation: Default::default(),
             link,
@@ -588,9 +864,10 @@ impl Guest {
             latest_server_frame: None,
             latest_server_input_depth: None,
             clock_synced: false,
+            host_clock: HostClockSync::new(is_local),
             pose_interp: Default::default(),
-            sim_phys_accum: 0.0,
-            sim_phys_started: false,
+            link_sync_accum: 0.0,
+            link_sync_started: false,
         }
     }
 
@@ -1015,6 +1292,7 @@ impl Peer {
             welcome_more: false,
             server_frame,
             server_input_depth,
+            host_time: s.time,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             self.link.send_welcome_doc(welcome_doc, player, update)
@@ -1660,19 +1938,50 @@ impl Guest {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
                 rt.settle_tool_arrivals();
             }
+            let recv_now = Instant::now();
+            let sample_host_time = if frame.host_time > 0.0 && frame.host_time.is_finite() {
+                frame.host_time
+            } else {
+                self.host_clock.local_s(recv_now)
+            };
+            if game_realtime_interp && !joining {
+                self.host_clock.observe(sample_host_time, recv_now);
+            }
             if !interp_prevs.is_empty() {
-                let now = Instant::now();
-                if let Some(w) = rt.world_mut() {
-                    let cd = w.d();
+                let cframe_key = rustudio_core::ukey!("CFrame");
+                let prev_time = (sample_host_time - 1.0 / 60.0).max(0.0);
+                if let Some(mut w) = rt.world_mut() {
+                    let cd = w.dm();
                     for (cr, prev_xf) in interp_prevs {
-                        if let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) {
-                            let entry = PoseInterpEntry::push_host_pose(
-                                self.pose_interp.get(&cr),
-                                prev_xf,
-                                new_curr,
-                                now,
-                            );
-                            self.pose_interp.insert(cr, entry);
+                        let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) else {
+                            continue;
+                        };
+                        let restore_xf = match self.pose_interp.get_mut(&cr) {
+                            Some(entry) => {
+                                let snapped = entry.push(sample_host_time, new_curr, recv_now);
+                                (!snapped).then_some(entry.last_written)
+                            }
+                            None => {
+                                let (entry, snapped) = PoseInterpEntry::new_with_prev(
+                                    prev_xf,
+                                    prev_time,
+                                    new_curr,
+                                    sample_host_time,
+                                    recv_now,
+                                );
+                                let restore = (!snapped).then_some(entry.last_written);
+                                self.pose_interp.insert(cr, entry);
+                                restore
+                            }
+                        };
+                        // Keep the last smoothly displayed pose in `cd` until
+                        // `apply_pose_interpolation` samples at the playout
+                        // timestamp, preventing callbacks dispatched in
+                        // `finish_deliver` from seeing an un-interpolated jump.
+                        if let Some(xf) = restore_xf {
+                            if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                                inst.properties.insert(cframe_key, Variant::CFrame(xf.to_cframe()));
+                            }
                         }
                     }
                 }
@@ -2056,17 +2365,18 @@ impl Guest {
             server_out: Default::default(),
             sim_frames,
         };
-        const CLIENT_PHYS_STEP: f32 = 1.0 / 60.0;
-        let run_client_phys = if game.fixed_dt.is_some() || !self.sim_phys_started {
-            self.sim_phys_started = true;
-            self.sim_phys_accum = 0.0;
-            Some(dt)
+        const LINK_SYNC_STEP: f32 = 1.0 / 60.0;
+        let run_link_sync = if game.fixed_dt.is_some() || !self.link_sync_started {
+            self.link_sync_started = true;
+            self.link_sync_accum = 0.0;
+            true
         } else {
-            self.sim_phys_accum = (self.sim_phys_accum + dt).min(rustudio_core::mech::MAX_FRAME_DT);
-            if self.sim_phys_accum >= CLIENT_PHYS_STEP {
-                Some(std::mem::replace(&mut self.sim_phys_accum, 0.0))
+            self.link_sync_accum = (self.link_sync_accum + dt).min(rustudio_core::mech::MAX_FRAME_DT);
+            if self.link_sync_accum >= LINK_SYNC_STEP {
+                self.link_sync_accum = 0.0;
+                true
             } else {
-                None
+                false
             }
         };
         self.simulation.prepare(&mut phase);
@@ -2074,7 +2384,6 @@ impl Guest {
             host,
             &phase,
             dt,
-            run_client_phys,
             0,
             is_focused,
             &mut keys,
@@ -2383,7 +2692,7 @@ impl Guest {
                 self.last_char_state = Some(state);
             }
             // Diff-gated ClientLinkSync (paced to 60 Hz host cadence on >60 Hz displays).
-            if run_client_phys.is_some() && studio_path() && !rustudio_physics::physics::client_link::off() {
+            if run_link_sync && studio_path() && !rustudio_physics::physics::client_link::off() {
                 let sync = {
                     let _s = rustudio_core::bench::scope("guest_client_link_sync");
                     self.collect_client_link_sync(game, char_root)
@@ -2433,6 +2742,9 @@ impl Guest {
         if self.pose_interp.is_empty() {
             return;
         }
+        let Some(render_t) = self.host_clock.render_time(now) else {
+            return;
+        };
         let Some(s) = game.play.as_mut() else { return };
         let Some(cd) = s.other_doc.as_mut() else { return };
         let cframe_key = rustudio_core::ukey!("CFrame");
@@ -2444,24 +2756,31 @@ impl Guest {
             let Some(cur_xf) = rustudio_render::scene::xform_of(cd, cr) else {
                 return false;
             };
+            let latest = entry.latest();
             // If a local script moved this part's position away from both our
             // last interpolated write and the latest host pose, yield to it.
             if (cur_xf.pos - entry.last_written.pos).length_squared() > 1e-4
-                && (cur_xf.pos - entry.curr.pos).length_squared() > 1e-4
+                && (cur_xf.pos - latest.xf.pos).length_squared() > 1e-4
             {
                 return false;
             }
-            if entry.settled {
-                return now.duration_since(entry.received_at).as_secs_f32() <= PoseInterpEntry::EVICT_IDLE_S;
+            let interp = entry.sample_at(render_t);
+            let moved = (cur_xf.pos - interp.pos).length_squared() > 1e-10
+                || !cur_xf.rot.abs_diff_eq(interp.rot, 1e-6);
+            if moved {
+                if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                    inst.properties.insert(cframe_key, Variant::CFrame(interp.to_cframe()));
+                }
+                cd.mark_prop(cr, cframe_key);
             }
-            let (interp, alpha) = entry.sample_at(now);
-            if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
-                inst.properties.insert(cframe_key, Variant::CFrame(interp.to_cframe()));
-            }
-            cd.mark_prop(cr, cframe_key);
             entry.last_written = interp;
-            if alpha >= 1.0 {
-                entry.settled = true;
+            if render_t >= latest.host_time
+                && now
+                    .saturating_duration_since(entry.last_host_received_at)
+                    .as_secs_f32()
+                    > PoseInterpEntry::EVICT_IDLE_S
+            {
+                return false;
             }
             true
         });
@@ -2482,70 +2801,14 @@ impl Guest {
             }
             let Some(cd) = s.other_doc.as_mut() else { return };
             let Some(&local) = s.map.s2c.get(&s.player) else { return };
-            let Some(Variant::Ref(model)) = cd.prop(local, "Character") else { return };
-            if model.is_none() || !cd.exists(model) {
-                return;
-            }
-            let Some(hum) = cd.find_child(model, "Humanoid") else { return };
-            let Some(root) = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
-                Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
-                _ => None,
-            }) else {
-                return;
-            };
-            let health = rustudio_render::scene::f32_of(cd.prop(hum, "Health")).unwrap_or(100.0);
-            if health <= 0.0 {
-                return;
-            }
-            if matches!(cd.prop(hum, "SeatPart"), Some(Variant::Ref(r)) if r.is_some() && cd.exists(r)) {
-                return;
-            }
-            if matches!(cd.prop(hum, "Sit"), Some(Variant::Bool(true)))
-                || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
-                || matches!(cd.prop(hum, "AutoRotate"), Some(Variant::Bool(false)))
-                || matches!(cd.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
-            {
-                return;
-            }
-            let state = s
+            let states = s
                 .client
                 .as_ref()
                 .and_then(|c| c.world.as_ref())
-                .and_then(|w| w.humanoid_states.get(&hum).copied());
-            if matches!(state, Some("Dead" | "Seated" | "PlatformStanding")) {
-                return;
-            }
-            if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))
-                || rustudio_engine::runtime::domains::world::part::with_graph(cd, |g| g.grounded(cd, root))
-            {
-                return;
-            }
-            let Some(root_xf) = rustudio_render::scene::xform_of(cd, root) else { return };
-            if state == Some("Swimming") && root_xf.rot.y_axis.y < 0.7 {
-                return;
-            }
-            let facing = -root_xf.rot.z_axis;
-            if facing.x.abs() + facing.z.abs() < 1e-4 {
-                return;
-            }
-            let delta = rustudio_physics::humanoid::wrap(cam_yaw - rustudio_physics::humanoid::yaw_of_look(facing));
-            if delta.abs() < 1e-5 {
-                return;
-            }
-            let new_xf = Xform {
-                pos: root_xf.pos,
-                rot: glam::Mat3::from_rotation_y(delta) * root_xf.rot,
-            };
-            let cframe_key = rustudio_core::ukey!("CFrame");
-            if let Some(inst) = cd.dom.get_by_ref_mut(root) {
-                inst.properties.insert(cframe_key, Variant::CFrame(new_xf.to_cframe()));
-            }
-            cd.mark_prop(root, cframe_key);
-            if solve_joints {
-                s.client_joints.set_own_root(Some(root));
-                s.client_joints.solve(cd, &s.map.c2s);
-            }
-            true
+                .map(|w| &w.humanoid_states);
+            let empty_states = HashMap::new();
+            let joints = solve_joints.then_some((&mut s.client_joints, &s.map.c2s));
+            apply_guest_camera_yaw_in_doc(cd, local, states.unwrap_or(&empty_states), cam_yaw, joints)
         };
         if turned && solve_joints {
             game.pose_client_rejoined();
@@ -5118,37 +5381,238 @@ mod parallel_solo_parity_tests {
     }
 
     #[test]
-    fn pose_interp_lerps_smoothly_and_snaps_on_teleport() {
-        let t0 = Instant::now();
+    fn pose_interp_constant_velocity_smooth_across_refresh_rates_with_jitter() {
+        let speed = 16.0_f32; // studs/sec
+        let host_dt = 1.0_f64 / 60.0;
+        // Deterministic ±5 ms receipt jitter pattern (seconds).
+        let jitters_s: [f64; 8] = [0.000, 0.0045, -0.0035, 0.0050, -0.0048, 0.0025, -0.0015, 0.0048];
+        for fps in [60.0_f64, 109.0, 120.0, 144.0, 240.0] {
+            let origin = Instant::now();
+            let mut clock = HostClockSync::new_at(origin, false);
+            let mut entry: Option<PoseInterpEntry> = None;
+            let disp_dt = 1.0 / fps;
+            let total_s = 1.2_f64;
+
+            // Pre-build 60 Hz host updates with simulated ±5 ms receipt jitter.
+            let mut host_events: Vec<(f64, f64, Xform)> = Vec::new();
+            for tick in 1..=((total_s / host_dt) as usize + 4) {
+                let host_t = tick as f64 * host_dt;
+                let recv_t = (host_t + jitters_s[tick % jitters_s.len()]).max(0.001);
+                let xf = Xform {
+                    pos: Vec3::new((host_t as f32) * speed, 5.0, 0.0),
+                    rot: Mat3::IDENTITY,
+                };
+                host_events.push((recv_t, host_t, xf));
+            }
+            host_events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut next_ev = 0usize;
+            let mut prev_pos: Option<Vec3> = None;
+            let mut max_err = 0.0_f32;
+            let mut measured = 0usize;
+            let mut cur_s = 0.0_f64;
+            while cur_s < total_s {
+                let now = origin + Duration::from_secs_f64(cur_s);
+                while next_ev < host_events.len() && host_events[next_ev].0 <= cur_s {
+                    let (recv_t, host_t, xf) = host_events[next_ev];
+                    next_ev += 1;
+                    let ev_now = origin + Duration::from_secs_f64(recv_t);
+                    clock.observe(host_t, ev_now);
+                    match entry.as_mut() {
+                        Some(e) => {
+                            let snapped = e.push(host_t, xf, ev_now);
+                            assert!(!snapped, "constant-velocity tick must not snap at {fps} Hz");
+                        }
+                        None => {
+                            let prev_xf = Xform {
+                                pos: Vec3::new(((host_t - host_dt).max(0.0) as f32) * speed, 5.0, 0.0),
+                                rot: Mat3::IDENTITY,
+                            };
+                            let (e, snapped) = PoseInterpEntry::new_with_prev(
+                                prev_xf,
+                                (host_t - host_dt).max(0.0),
+                                xf,
+                                host_t,
+                                ev_now,
+                            );
+                            assert!(!snapped);
+                            entry = Some(e);
+                        }
+                    }
+                }
+                if let (Some(e), Some(render_t)) = (entry.as_ref(), clock.render_time(now)) {
+                    let pos = e.sample_at(render_t).pos;
+                    // After clock/delay warm-up (~0.35 s), every display frame must advance
+                    // smoothly at `speed * disp_dt` with no stalls or lurches.
+                    if cur_s >= 0.35 {
+                        if let Some(p) = prev_pos {
+                            let expected = speed * disp_dt as f32;
+                            let delta = pos.x - p.x;
+                            assert!(
+                                delta > expected * 0.75 && delta < expected * 1.25,
+                                "{fps} Hz stutter at t={cur_s:.4}: delta={delta:.5}, expected={expected:.5}"
+                            );
+                            max_err = max_err.max((delta - expected).abs());
+                            measured += 1;
+                        }
+                        prev_pos = Some(pos);
+                    }
+                }
+                cur_s += disp_dt;
+            }
+            assert!(measured > 20, "insufficient samples at {fps} Hz");
+            assert!(
+                max_err < speed * disp_dt as f32 * 0.25,
+                "{fps} Hz max velocity error too high: {max_err:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn pose_interp_burst_arrival_has_no_velocity_surge_and_teleports_snap() {
+        let origin = Instant::now();
+        let host_dt = 1.0_f64 / 60.0;
+        let p = |tick: usize| Xform {
+            pos: Vec3::new(tick as f32, 5.0, 0.0),
+            rot: Mat3::IDENTITY,
+        };
+        let t_now = origin + Duration::from_secs_f64(4.0 * host_dt);
+        let (mut entry, snapped0) =
+            PoseInterpEntry::new_with_prev(p(0), 0.0, p(1), host_dt, t_now);
+        assert!(!snapped0);
+        // Deliver ticks 2, 3, and 4 in one burst at the exact same receipt instant.
+        assert!(!entry.push(2.0 * host_dt, p(2), t_now));
+        assert!(!entry.push(3.0 * host_dt, p(3), t_now));
+        assert!(!entry.push(4.0 * host_dt, p(4), t_now));
+
+        // Sampling along the host timeline yields exact 1.0 stud/tick linear motion.
+        let s_15 = entry.sample_at(1.5 * host_dt).pos.x;
+        let s_25 = entry.sample_at(2.5 * host_dt).pos.x;
+        let s_35 = entry.sample_at(3.5 * host_dt).pos.x;
+        assert!((s_15 - 1.5).abs() < 1e-4, "s_15={s_15}");
+        assert!((s_25 - 2.5).abs() < 1e-4, "s_25={s_25}");
+        assert!((s_35 - 3.5).abs() < 1e-4, "s_35={s_35}");
+
+        // Teleport (> 12 studs) snaps immediately to the new pose.
+        let tp = Xform { pos: Vec3::new(50.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        assert!(entry.push(5.0 * host_dt, tp, t_now));
+        assert!((entry.sample_at(4.5 * host_dt).pos - tp.pos).length() < 1e-5);
+    }
+
+    #[test]
+    fn pose_interp_authored_cframe_snaps_and_script_write_yields() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_property("Anchored", false)
+                .with_property(
+                    "CFrame",
+                    rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(0.0, 5.0, 0.0),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    ),
+                ),
+        );
+        let origin = Instant::now();
+        let host_dt = 1.0 / 60.0;
         let p0 = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
         let p1 = Xform { pos: Vec3::new(1.0, 5.0, 0.0), rot: Mat3::IDENTITY };
-        let p2 = Xform { pos: Vec3::new(2.0, 5.0, 0.0), rot: Mat3::IDENTITY };
-        let tp = Xform { pos: Vec3::new(50.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let (mut entry, _) = PoseInterpEntry::new_with_prev(p0, 0.0, p1, host_dt, origin);
+        entry.last_written = p0;
 
-        // First sample snaps immediately (no startup lag).
-        let e0 = PoseInterpEntry::push_host_pose(None, p0, p0, t0);
-        assert!(e0.settled);
-        assert!((e0.sample_at(t0).0.pos - p0.pos).length() < 1e-5);
+        // If a local script moves the part away from both `last_written` and
+        // `latest`, interpolation yields and evicts the entry.
+        let script_xf = Xform { pos: Vec3::new(25.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        d.dom
+            .get_by_ref_mut(part)
+            .unwrap()
+            .properties
+            .insert(ustr("CFrame"), Variant::CFrame(script_xf.to_cframe()));
+        let cur_xf = rustudio_render::scene::xform_of(&d, part).unwrap();
+        let latest = entry.latest();
+        let yielded = (cur_xf.pos - entry.last_written.pos).length_squared() > 1e-4
+            && (cur_xf.pos - latest.xf.pos).length_squared() > 1e-4;
+        assert!(yielded, "local script position override must yield interpolation");
 
-        // Next 60 Hz sample starts interpolating smoothly from p0 -> p1.
-        let t1 = t0 + Duration::from_nanos(16_666_667);
-        let e1 = PoseInterpEntry::push_host_pose(Some(&e0), p0, p1, t1);
-        assert!(!e1.settled);
-        let (mid, alpha) = e1.sample_at(t1 + Duration::from_nanos(8_333_333));
-        assert!((alpha - 0.5).abs() < 0.02, "alpha={alpha}");
-        assert!((mid.pos.x - 0.5).abs() < 0.02, "mid={:?}", mid.pos);
+        // Authored CFrame replication removes the entry so the new CFrame snaps.
+        let mut map: rustc_hash::FxHashMap<Ref, PoseInterpEntry> = Default::default();
+        map.insert(part, entry);
+        map.remove(&part);
+        assert!(!map.contains_key(&part));
+    }
 
-        // Following 60 Hz sample continues seamlessly from p1 -> p2 with zero jump.
-        let t2 = t1 + Duration::from_nanos(16_666_667);
-        let e2 = PoseInterpEntry::push_host_pose(Some(&e1), p1, p2, t2);
-        assert!(!e2.settled);
-        assert!((e2.sample_at(t2).0.pos.x - 1.0).abs() < 0.02);
-        assert!((e2.sample_at(t2 + Duration::from_nanos(8_333_333)).0.pos.x - 1.5).abs() < 0.02);
+    #[test]
+    fn guest_camera_relative_yaw_and_external_weld_update_before_character_plus_1() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let err = pair.guest_game.run_luau(
+            Side::Client,
+            r#"
+                local Players = game:GetService("Players")
+                local RunService = game:GetService("RunService")
+                local ugs = UserSettings():GetService("UserGameSettings")
+                ugs.RotationType = Enum.RotationType.CameraRelative
 
-        // Large single-tick displacement (> 12 studs) snaps immediately (teleport/respawn).
-        let t3 = t2 + Duration::from_nanos(16_666_667);
-        let e3 = PoseInterpEntry::push_host_pose(Some(&e2), p2, tp, t3);
-        assert!(e3.settled);
-        assert!((e3.sample_at(t3).0.pos - tp.pos).length() < 1e-5);
+                local ch = Players.LocalPlayer.Character
+                local root = ch:WaitForChild("HumanoidRootPart")
+                local torso = ch:FindFirstChild("UpperTorso") or ch:FindFirstChild("Torso")
+                assert(root and torso, "missing character root or torso")
+
+                local folder = Instance.new("Folder")
+                folder.Name = "ExternalVisuals"
+                folder.Parent = workspace
+                local handle = Instance.new("Part")
+                handle.Name = "Necklace"
+                handle.Anchored = false
+                handle.CanCollide = false
+                handle.Massless = true
+                local localOffset = CFrame.new(0, 0.5, -0.8)
+                handle.CFrame = torso.CFrame * localOffset
+                handle.Parent = folder
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0 = torso
+                weld.Part1 = handle
+                weld.Parent = handle
+
+                _G.targetDir = Vector3.new(1, 0, 0) -- face +X
+                _G.seenLookX = nil
+                _G.seenWeldErr = nil
+
+                RunService:BindToRenderStep("TestCam", Enum.RenderPriority.Camera.Value, function()
+                    local cam = workspace.CurrentCamera
+                    local focus = root.Position + _G.targetDir * 10
+                    cam.Focus = CFrame.new(focus)
+                    cam.CFrame = CFrame.lookAt(root.Position, focus)
+                end)
+
+                RunService:BindToRenderStep("TestCharPlus1", Enum.RenderPriority.Character.Value + 1, function()
+                    _G.seenLookX = root.CFrame.LookVector.X
+                    local expected = (torso.CFrame * localOffset).Position
+                    _G.seenWeldErr = (handle.Position - expected).Magnitude
+                end)
+            "#,
+        );
+        assert_eq!(err, None, "guest setup failed: {err:?}");
+
+        let kb = PlayKeyboard::unfocused();
+        pair.step(&kb);
+        // Now turn the camera 180 degrees to -X and verify Character + 1 sees
+        // the NEW yaw and external weld pose on the VERY SAME frame.
+        assert_eq!(
+            pair.guest_game.run_luau(Side::Client, "_G.targetDir = Vector3.new(-1, 0, 0)"),
+            None
+        );
+        pair.step(&kb);
+        let check = pair.guest_game.run_luau(
+            Side::Client,
+            r#"
+                assert(_G.seenLookX ~= nil, "Character+1 callback did not run")
+                assert(_G.seenLookX < -0.99, "Character+1 saw stale yaw: LookVector.X=" .. tostring(_G.seenLookX))
+                assert(_G.seenWeldErr < 1e-3, "External weld lagged behind Character+1: err=" .. tostring(_G.seenWeldErr))
+            "#,
+        );
+        assert_eq!(check, None, "parity check failed: {check:?}");
     }
 }

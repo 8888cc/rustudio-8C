@@ -2372,6 +2372,49 @@ impl Game {
         self.with_side_physics(side, |rt, peer, map, _| f(rt, peer, map))
     }
 
+    /// Runs `f` with the client runtime entered and direct mutable access to
+    /// `ClientJoints` plus `(player, is_guest_classic)` so the pre-`Character + 1`
+    /// render-step hook can apply `CameraRelative` yaw and re-pose welded
+    /// assemblies without leaving the client runtime.
+    fn with_client_and_joints<R>(
+        &mut self,
+        f: impl FnOnce(
+            &Runtime,
+            Option<&Document>,
+            &mut RepMap,
+            &mut rustudio_physics::client_joints::ClientJoints,
+            Ref,
+            bool,
+        ) -> R,
+    ) -> Option<R> {
+        let s = self.play.as_mut()?;
+        let guest_yaw_sync = s.server.is_none() && !s.authority.server;
+        let player = s.player;
+        let c = s.client.as_mut()?;
+        let mut w = c.world.take()?;
+        w.doc = Some(s.other_doc.take()?);
+        c.runtime.enter(w);
+        let r = f(&c.runtime, Some(&self.doc), &mut s.map, &mut s.client_joints, player, guest_yaw_sync);
+        let mut w = c.runtime.leave();
+        s.other_doc = w.doc.take();
+        let out = std::mem::take(&mut w.output);
+        c.world = Some(w);
+        let tag = self
+            .play
+            .as_ref()
+            .map(|s| s.client_tag.clone())
+            .unwrap_or_else(|| "Client".to_string());
+        let in_session = self.play.is_some();
+        for (level, text) in out {
+            if in_session {
+                self.push_log(level, format!("[{tag}] {text}"));
+            } else {
+                self.push_log(level, text);
+            }
+        }
+        Some(r)
+    }
+
     fn with_side_physics<R>(
         &mut self,
         side: Side,
@@ -9163,7 +9206,6 @@ impl Game {
                     host,
                     &phase,
                     client_dt,
-                    Some(client_dt),
                     idx,
                     is_focused,
                     keys_for_client,
@@ -9420,7 +9462,6 @@ impl Game {
         host: &mut dyn GameHost,
         phase: &ServerPhase,
         client_dt: f32,
-        client_phys_dt: Option<f32>,
         client_idx: usize,
         is_focused: bool,
         display_keys: &mut PlayKeys,
@@ -9807,7 +9848,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             s.vehicle_keys = keys_now;
         }
-        self.with_side(Side::Client, |rt, _, map| {
+        self.with_client_and_joints(|rt, _, map, client_joints, player, guest_yaw_sync| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
                 let (cur_t, cur_tf, cur_s, cur_sf) = rt
@@ -10190,7 +10231,68 @@ impl Game {
                     t
                 });
                 if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
-                    let _ = run_bound.call::<()>(d_val());
+                    if guest_yaw_sync {
+                        let _ = rt.lua.scope(|scope| {
+                            let hook = scope.create_function_mut(|lua, ()| {
+                                let cam_rel = lua
+                                    .globals()
+                                    .get::<mlua::Table>("__rs_user_game_settings")
+                                    .ok()
+                                    .and_then(|t| t.get::<Value>("RotationType").ok())
+                                    .and_then(|v| match v {
+                                        Value::UserData(ud) => ud.borrow::<LEnumItem>().ok().map(|e| e.name.clone()),
+                                        _ => None,
+                                    })
+                                    .as_deref()
+                                    == Some("CameraRelative");
+                                if !cam_rel {
+                                    return Ok(());
+                                }
+                                let Some(&local_player) = map.s2c.get(&player) else {
+                                    return Ok(());
+                                };
+                                if let Some(mut w) = rt.world_mut() {
+                                    let heading = {
+                                        let d = w.d();
+                                        d.workspace()
+                                            .and_then(|ws| match d.prop(ws, "CurrentCamera") {
+                                                Some(Variant::Ref(c)) if c.is_some() && d.exists(c) => Some(c),
+                                                _ => None,
+                                            })
+                                            .and_then(|cam| {
+                                                let cf = rustudio_render::scene::xform_of(d, cam)?;
+                                                let focus = match d.prop(cam, "Focus") {
+                                                    Some(Variant::CFrame(f)) => Some(Xform::from_cframe(&f)),
+                                                    _ => None,
+                                                };
+                                                let diff = focus
+                                                    .map(|f| f.pos - cf.pos)
+                                                    .filter(|v| v.x.abs() + v.z.abs() > 1e-4);
+                                                Some(diff.unwrap_or(-cf.rot.z_axis))
+                                            })
+                                            .filter(|l| l.x.abs() + l.z.abs() >= 1e-4)
+                                    };
+                                    if let Some(look) = heading {
+                                        let yaw = rustudio_physics::humanoid::yaw_of_look(look);
+                                        let world = &mut *w;
+                                        if let Some(cd) = world.doc.as_mut() {
+                                            network::apply_guest_camera_yaw_in_doc(
+                                                cd,
+                                                local_player,
+                                                &world.humanoid_states,
+                                                yaw,
+                                                Some((client_joints, &map.c2s)),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                            run_bound.call::<()>((d_val(), hook))
+                        });
+                    } else {
+                        let _ = run_bound.call::<()>(d_val());
+                    }
                 }
                 if let Some(mut w) = rt.world_mut() {
                     w.hold_events = true;
@@ -10328,23 +10430,21 @@ impl Game {
                 let bodies = s.physics.link_bodies();
                 s.client_sim.kick(&kicks, &bodies);
             }
-            if let Some(phys_dt) = client_phys_dt {
-                if let Some(cd) = s.other_doc.as_mut() {
-                    let out = s.client_sim.step(&s.physics, &self.doc, cd, &s.map.s2c, &s.map.c2s, &vel, phys_dt);
-                    if linked {
-                        let motion = s.client_sim.link_motion();
-                        s.physics.link_note_motion(&motion, phys_dt);
-                    }
-                    let can_touch = |r: Ref| !matches!(cd.prop(r, "CanTouch"), Some(Variant::Bool(false)));
-                    s.client_touches
-                        .extend(out.touches.into_iter().filter(|(a, b, _)| can_touch(*a) && can_touch(*b)));
-                    let (c_sigs, _) = unparent_fallen_parts(cd, &out.fallen);
-                    client_fallen_signals.extend(c_sigs);
-                    if s.client_sim.has_bodies() {
-                        rustudio_physics::physics::live::mirror(server_doc_id, cd.id, &s.map.s2c);
-                        let own = s.client_sim.own_motion(&s.map.c2s);
-                        rustudio_physics::physics::live::overlay_spins(cd.id, own.into_iter().map(|(r, m)| (r, (m.1, m.2))));
-                    }
+            if let Some(cd) = s.other_doc.as_mut() {
+                let out = s.client_sim.step(&s.physics, &self.doc, cd, &s.map.s2c, &s.map.c2s, &vel, dt);
+                if linked {
+                    let motion = s.client_sim.link_motion();
+                    s.physics.link_note_motion(&motion, dt);
+                }
+                let can_touch = |r: Ref| !matches!(cd.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+                s.client_touches
+                    .extend(out.touches.into_iter().filter(|(a, b, _)| can_touch(*a) && can_touch(*b)));
+                let (c_sigs, _) = unparent_fallen_parts(cd, &out.fallen);
+                client_fallen_signals.extend(c_sigs);
+                if s.client_sim.has_bodies() {
+                    rustudio_physics::physics::live::mirror(server_doc_id, cd.id, &s.map.s2c);
+                    let own = s.client_sim.own_motion(&s.map.c2s);
+                    rustudio_physics::physics::live::overlay_spins(cd.id, own.into_iter().map(|(r, m)| (r, (m.1, m.2))));
                 }
             }
         }

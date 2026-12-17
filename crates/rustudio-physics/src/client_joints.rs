@@ -64,6 +64,10 @@ struct RigPoseScratch {
     /// The rigs a frame's marks reached (`rig_marks`).
     hit: Vec<Ref>,
     writes: Vec<(Ref, Xform)>,
+    /// Rig limbs whose `CFrame` changed during `pose_rigs_with`, fed into
+    /// `solve_rest` so client-only assemblies welded to a limb update in the
+    /// same pass even when only the rig root or a joint `Transform` was marked.
+    rig_written: Vec<Ref>,
     /// Per write: from a rig kept as posed (RUSTUDIO_CJ_CHECK only).
     kept: Vec<bool>,
 }
@@ -599,7 +603,9 @@ impl ClientJoints {
         }
         {
             let _s = rustudio_core::bench::scope("cj_solve_rest");
-            self.solve_rest(cd, c2s, marks);
+            let rig_written = std::mem::take(&mut self.pose_scratch.rig_written);
+            self.solve_rest(cd, c2s, marks, &rig_written);
+            self.pose_scratch.rig_written = rig_written;
         }
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
@@ -692,7 +698,7 @@ impl ClientJoints {
         posed.get(&model).is_some_and(|p| p.pose == pose)
     }
 
-    fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks) {
+    fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks, rig_written: &[Ref]) {
         let ws = cd.find_child(cd.dom.root_ref(), "Workspace");
         // Under Workspace, or under a WorldModel (a ViewportFrame's world:
         // Studio solves joints and plays animations there, not elsewhere
@@ -773,6 +779,19 @@ impl ClientJoints {
                     .map(|i| i.referent())
                     .filter(|r| wanted(cd, *r))
                     .collect();
+            }
+        }
+        if !structure && !rig_written.is_empty() {
+            if let Some(st) = self.rest_static.as_ref() {
+                for &r in rig_written {
+                    if !self.rest_reads.contains(&r) {
+                        continue;
+                    }
+                    match st.part_piece.get(&r) {
+                        Some(&p) => pieces.push(p),
+                        None => rest_dirty = true,
+                    }
+                }
             }
         }
         if structure {
@@ -1286,6 +1305,7 @@ impl ClientJoints {
         drop(lists);
         self.frame += 1;
         let mut scratch = std::mem::take(&mut self.pose_scratch);
+        scratch.rig_written.clear();
         let rigs = std::mem::take(&mut self.rigs);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
         let check = check_kept();
@@ -1499,6 +1519,7 @@ impl ClientJoints {
                 inst.properties.insert(cframe, Variant::CFrame(xf.to_cframe()));
             }
             cd.mark_prop(p, cframe);
+            scratch.rig_written.push(p);
         }
         self.pose_scratch = scratch;
         self.rigs = rigs;
@@ -2165,6 +2186,107 @@ mod tests {
         };
         assert_eq!(posed_frames(false), 4);
         assert_eq!(posed_frames(true), 16);
+    }
+
+    /// A client-only accessory parented outside the character (in a Workspace
+    /// Folder) and attached to a character limb via WeldConstraint must update
+    /// in the same `solve()` call when only `HumanoidRootPart.CFrame` (e.g.
+    /// sub-tick interpolation or shift-lock rotation) or a `Motor6D.Transform`
+    /// is marked — even when the limb itself was not marked beforehand.
+    #[test]
+    fn external_weld_follows_rig_root_and_transform_changes() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hum = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(0.0, 5.0, 0.0)),
+        );
+        let torso = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("UpperTorso")
+                .with_property("CFrame", at(0.0, 6.0, 0.0)),
+        );
+        let waist = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("C0", at(0.0, 1.0, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0))
+                .with_property("Transform", at(0.0, 0.0, 0.0)),
+        );
+        // Client-only folder & accessory outside the character model.
+        let visuals = d.dom.insert(ws, InstanceBuilder::new("Folder").with_name("EquippedItemVisuals"));
+        let acc_model = d.dom.insert(visuals, InstanceBuilder::new("Model").with_name("Necklace"));
+        let handle = d.dom.insert(
+            acc_model,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", at(0.0, 6.5, -0.5)),
+        );
+        d.dom.insert(
+            acc_model,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", torso)
+                .with_property("Part1", handle),
+        );
+        let replicated: rustudio_core::RefMap =
+            [character, hum, root, torso, waist].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &replicated);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(0.0, 6.0, 0.0)).length() < 1e-4);
+        assert!((pos(&d, handle) - Vec3::new(0.0, 6.5, -0.5)).length() < 1e-4);
+
+        // 1) Move ONLY HumanoidRootPart (UpperTorso is NOT marked).
+        d.dom
+            .get_by_ref_mut(root)
+            .unwrap()
+            .properties
+            .insert(ustr("CFrame"), Variant::CFrame(at(10.0, 5.0, -3.0)));
+        d.mark_prop(root, ustr("CFrame"));
+        cj.solve(&mut d, &replicated);
+        assert!(
+            (pos(&d, torso) - Vec3::new(10.0, 6.0, -3.0)).length() < 1e-4,
+            "torso did not follow root: {:?}",
+            pos(&d, torso)
+        );
+        assert!(
+            (pos(&d, handle) - Vec3::new(10.0, 6.5, -3.5)).length() < 1e-4,
+            "external welded accessory trailed behind root move: {:?}",
+            pos(&d, handle)
+        );
+
+        // 2) Rotate ONLY Waist.Transform by 90° around Y (neither root nor torso is marked).
+        let rot_y90 = CFrame::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Matrix3 {
+                x: Vector3::new(0.0, 0.0, -1.0),
+                y: Vector3::new(0.0, 1.0, 0.0),
+                z: Vector3::new(1.0, 0.0, 0.0),
+            },
+        );
+        d.dom
+            .get_by_ref_mut(waist)
+            .unwrap()
+            .properties
+            .insert(ustr("Transform"), Variant::CFrame(rot_y90));
+        d.mark_prop(waist, ustr("Transform"));
+        cj.solve(&mut d, &replicated);
+        // Matrix3 rows [(0,0,-1), (0,1,0), (1,0,0)] rotate local (0, +0.5, -0.5) to (+0.5, +0.5, 0) from torso (10, 6, -3).
+        assert!(
+            (pos(&d, handle) - Vec3::new(10.5, 6.5, -3.0)).length() < 1e-4,
+            "external welded accessory did not follow Motor6D.Transform: {:?}",
+            pos(&d, handle)
+        );
     }
 
     /// Timing of 200 characters' poses with every limb's Transform changing

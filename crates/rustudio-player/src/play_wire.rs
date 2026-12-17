@@ -222,6 +222,9 @@ pub(super) struct Update {
     /// Server's queued input count for this peer (input latency feedback).
     #[serde(default)]
     pub server_input_depth: Option<u8>,
+    /// Host simulation clock (`PlaySession::time`, seconds) when this update was published.
+    #[serde(default)]
+    pub host_time: f64,
 }
 
 impl Update {
@@ -243,6 +246,7 @@ impl Update {
             welcome_more: false,
             server_frame: None,
             server_input_depth: None,
+            host_time: 0.0,
         }
     }
 
