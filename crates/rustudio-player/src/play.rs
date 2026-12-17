@@ -603,6 +603,10 @@ pub(crate) struct ServerPhase {
     hum_events: Vec<HumPhaseEvents>,
     server_out: (Vec<Ref>, Vec<Ref>),
     sim_frames: Option<u32>,
+    /// Optional override for classic guest `PostSimulation`: `Some(Some(sim_dt))`
+    /// fires `PostSimulation(sim_dt)`, `Some(None)` skips it on intermediate
+    /// >60 Hz display ticks, and `None` uses `post_simulation_dt(sim_frames, dt)`.
+    guest_sim_dt: Option<Option<f32>>,
 }
 
 impl ServerPhase {
@@ -9054,6 +9058,7 @@ impl Game {
         let mut phase = ServerPhase {
             mode, dt, realtime, part_touches, client_only, velocities,
             state_names, npc_events, hum_events, server_out: Default::default(), sim_frames,
+            guest_sim_dt: None,
         };
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
@@ -10017,7 +10022,11 @@ impl Game {
             }
             rt.advance_distributed_game_time();
             if let Some(rs) = crs {
-                if let Some(sim_dt) = post_simulation_dt(phase.sim_frames, dt) {
+                let post_sim_dt = match phase.guest_sim_dt {
+                    Some(opt) => opt.map(f64::from),
+                    None => post_simulation_dt(phase.sim_frames, dt),
+                };
+                if let Some(sim_dt) = post_sim_dt {
                     rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
                 }
                 if let Some(mut w) = rt.world_mut() {

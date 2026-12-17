@@ -2622,15 +2622,19 @@ function M.Move(self, dir_arg, rel_arg)
         h = ch and ch:FindFirstChildOfClass("Humanoid")
         if not h then
             if not ch then
-                if not player_move_warned[self] then
-                    player_move_warned[self] = true
+                if player_move_warned[self] ~= "char" then
+                    player_move_warned[self] = "char"
                     warn("Player:Move called, but player currently has no character.")
                 end
             else
-                warn("Player:Move called, but player currently has no humanoid.")
+                if player_move_warned[self] ~= "hum" then
+                    player_move_warned[self] = "hum"
+                    warn("Player:Move called, but player currently has no humanoid.")
+                end
             end
             return
         end
+        player_move_warned[self] = nil
     end
     if not h:IsDescendantOf(game) then return end
     if relative then

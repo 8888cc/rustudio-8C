@@ -741,6 +741,18 @@ pub(crate) struct Guest {
     link_sync_accum: f32,
     /// Ensures the first post-join tick always runs `ClientLinkSync`.
     link_sync_started: bool,
+    /// Accumulated display `dt` since the previous classic guest simulation
+    /// step (`Stepped` / `PreSimulation` / `PostSimulation`).
+    sim_accum: f32,
+    /// Highest `Update.host_time` already observed by a guest simulation step.
+    sim_host_time: f64,
+    /// Set when a fresh host simulation update arrived and is ready for the
+    /// next guest `Stepped` / `PreSimulation` / `PostSimulation` step.
+    sim_host_pending: bool,
+    /// Wall-clock time when the last fresh host simulation update arrived.
+    last_host_sim_at: Option<Instant>,
+    /// Ensures the first post-join tick always runs the simulation callbacks.
+    sim_started: bool,
     /// Duration (ms) spent draining incoming host messages on the last tick
     /// (populated for opt-in stall tracing).
     pub(crate) last_recv_drain_ms: f64,
@@ -791,6 +803,11 @@ impl Guest {
             pose_interp: Default::default(),
             link_sync_accum: 0.0,
             link_sync_started: false,
+            sim_accum: 0.0,
+            sim_host_time: 0.0,
+            sim_host_pending: false,
+            last_host_sim_at: None,
+            sim_started: false,
             last_recv_drain_ms: 0.0,
             last_host_msgs_drained: 0,
         }
@@ -1864,6 +1881,11 @@ impl Guest {
                 rt.settle_tool_arrivals();
             }
             let recv_now = Instant::now();
+            if frame.host_time > self.sim_host_time && frame.host_time.is_finite() {
+                self.sim_host_time = frame.host_time;
+                self.sim_host_pending = true;
+                self.last_host_sim_at = Some(recv_now);
+            }
             let sample_host_time = if frame.host_time > 0.0 && frame.host_time.is_finite() {
                 frame.host_time
             } else {
@@ -2243,6 +2265,7 @@ impl Guest {
             }
         }
         self.ensure_physics(game);
+        self.simulation.publish_pre_sim(game);
         let Some(s) = game.play.as_mut() else { return Ok(false) };
         self.simulation.publish_motion(game.doc.id);
         self.bodies.prepare(s, &mut game.doc);
@@ -2270,12 +2293,45 @@ impl Guest {
         let sim_frames = input::step_synced(game, dt, sim_rate, self.clock_synced, |frame| {
             self.link.send(ToHost::Input(frame), false)
         })?;
+        const GUEST_SIM_IDLE_STEP: f32 = 1.0 / 60.0;
+        const GUEST_SIM_ACTIVE_FALLBACK: f32 = 1.0 / 45.0;
+        const GUEST_HOST_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+        let guest_sim_dt: Option<f32> = if sim_frames.is_some() {
+            None
+        } else if game.fixed_dt.is_some() || !self.sim_started {
+            self.sim_started = true;
+            self.sim_accum = 0.0;
+            self.sim_host_pending = false;
+            Some(dt)
+        } else {
+            self.sim_accum = (self.sim_accum + dt).min(rustudio_core::mech::MAX_FRAME_DT);
+            let host_active = self
+                .last_host_sim_at
+                .is_some_and(|t| Instant::now().saturating_duration_since(t) < GUEST_HOST_ACTIVE_WINDOW);
+            let fallback = if host_active {
+                GUEST_SIM_ACTIVE_FALLBACK
+            } else {
+                GUEST_SIM_IDLE_STEP
+            };
+            if self.sim_host_pending || self.sim_accum >= fallback {
+                let sim_dt = self.sim_accum;
+                self.sim_accum = 0.0;
+                self.sim_host_pending = false;
+                Some(sim_dt)
+            } else {
+                None
+            }
+        };
         if sim_frames.is_none() {
             // Classic guests have no host simulation phase of their own.
-            // Run the same PreAnimation, Animator and PreSimulation work as
-            // the local client before Heartbeat and RenderStepped.
-            game.lua_pre_physics(RunMode::Play, dt, 0);
-            game.lua_pre_physics(RunMode::Play, dt, 1);
+            // Advance client time, PreAnimation, and Animator every display
+            // frame, but pace Stepped / PreSimulation / PostSimulation to the
+            // 60 Hz host physics cadence so >60 Hz display ticks never
+            // re-integrate stale host AssemblyLinearVelocity into movers.
+            game.lua_pre_physics_client_anim(RunMode::Play, dt);
+            if let Some(sim_dt) = guest_sim_dt {
+                game.lua_pre_physics_client_sim(RunMode::Play, sim_dt);
+            }
         }
         let is_server_auth = game.play.as_ref().is_some_and(|s| s.authority.server);
         if is_server_auth && sim_frames.is_some_and(|n| n > 0) {
@@ -2293,6 +2349,7 @@ impl Guest {
             hum_events: vec![],
             server_out: Default::default(),
             sim_frames,
+            guest_sim_dt: sim_frames.is_none().then_some(guest_sim_dt),
         };
         const LINK_SYNC_STEP: f32 = 1.0 / 60.0;
         let run_link_sync = if game.fixed_dt.is_some() || !self.link_sync_started {
@@ -5829,6 +5886,123 @@ mod parallel_solo_parity_tests {
             max_y - y0 >= 5.5,
             "busy-CPU stepped-keycap jump was sucked down (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
             max_y - y0
+        );
+    }
+
+    /// Regression test for >60 Hz display-paced LocalClientWorker with a
+    /// `PreSimulation(dt)` + `LinearVelocity` movement controller: when the
+    /// guest ticks at 144 Hz while the host physics solver steps at 60 Hz,
+    /// `PreSimulation` must pace to the host physics step and read fresh host
+    /// `AssemblyLinearVelocity` instead of re-reading stale velocity with
+    /// 1/144 s `dt` (which diluted friction and acceleration by ~2.4x).
+    #[test]
+    fn parallel_solo_high_refresh_presim_linear_velocity_friction_not_diluted() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        // Switch guest to realtime display-paced mode (as LocalClientWorker runs).
+        pair.guest_game.fixed_dt = None;
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 0
+                local att = Instance.new("Attachment")
+                att.Parent = root
+                local lv = Instance.new("LinearVelocity")
+                lv.Attachment0 = att
+                lv.RelativeTo = Enum.ActuatorRelativeTo.World
+                lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+                lv.PrimaryTangentAxis = Vector3.xAxis
+                lv.SecondaryTangentAxis = Vector3.zAxis
+                lv.ForceLimitsEnabled = false
+                lv.PlaneVelocity = Vector2.new(24, 0)
+                lv.Parent = root
+                _G.presim_count = 0
+                _G.render_count = 0
+                _G.phase = "launch"
+                RunService.RenderStepped:Connect(function()
+                    _G.render_count += 1
+                end)
+                RunService.PreSimulation:Connect(function(dt)
+                    _G.presim_count += 1
+                    if _G.phase == "launch" then
+                        lv.PlaneVelocity = Vector2.new(24, 0)
+                    else
+                        local v = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+                        local speed = v.Magnitude
+                        local drop = math.max(speed, 4.0) * 5.5 * dt
+                        local ns = math.max(speed - drop, 0)
+                        local nv = if speed > 1e-4 then v * (ns / speed) else Vector3.zero
+                        lv.PlaneVelocity = Vector2.new(nv.X, nv.Z)
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        let host_dt = 1.0 / 60.0;
+        let guest_dt = 1.0 / 144.0;
+        // Launch up to 24 studs/s at 144 Hz guest / 60 Hz host.
+        let mut accum = 0.0_f32;
+        for _ in 0..24 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            accum += guest_dt;
+            if accum >= host_dt {
+                accum -= host_dt;
+                receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+                pair.host.step_play(host_dt, &mut (), &kb, false);
+                publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            }
+        }
+        let vx_launch = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(vx_launch > 20.0, "expected launch velocity near 24 studs/s, got {vx_launch:.2}");
+
+        // Release movement and coast for 0.40s (58 guest frames at 144 Hz, 24 host steps at 60 Hz).
+        assert_eq!(
+            pair.guest_game
+                .run_luau(Side::Client, "_G.phase = 'coast'; _G.presim_count = 0; _G.render_count = 0"),
+            None
+        );
+        for _ in 0..58 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            accum += guest_dt;
+            if accum >= host_dt {
+                accum -= host_dt;
+                receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+                pair.host.step_play(host_dt, &mut (), &kb, false);
+                publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            }
+        }
+        let vx_after = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        // Analytical friction drop: 24 * exp(-5.5 * 0.40) ≈ 2.66 studs/s (even faster with
+        // stopspeed floor 4.0 -> reaches 0 around ~0.35s). Before the fix (diluted 2.4x),
+        // vx_after stayed > 8.5 studs/s!
+        assert!(
+            vx_after < 2.5,
+            "144 Hz guest PreSimulation friction was diluted (sliding on ice): vx_after={vx_after:.2}"
+        );
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                assert(_G.render_count == 58, "RenderStepped must keep running at 144 Hz, got " .. tostring(_G.render_count))
+                assert(_G.presim_count >= 20 and _G.presim_count <= 28, "PreSimulation must pace to ~60 Hz host cadence, got " .. tostring(_G.presim_count))
+                "#,
+            ),
+            None
         );
     }
 }

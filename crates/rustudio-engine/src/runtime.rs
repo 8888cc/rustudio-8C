@@ -23638,6 +23638,10 @@ mod legacy_tests {
             local p = game:GetService('Players'):GetPlayers()[1]\n\
             p:Move(Vector3.new(1, 0, 0))\n\
             p:Move(Vector3.new(1, 0, 0))\n\
+            local m = Instance.new('Model')\n\
+            p.Character = m\n\
+            p:Move(Vector3.new(1, 0, 0))\n\
+            p:Move(Vector3.new(1, 0, 0))\n\
             local f = Instance.new('Folder')\n\
             local l = Instance.new('PointLight', f)\n\
             f:Destroy()\n\
@@ -23652,6 +23656,11 @@ mod legacy_tests {
         );
         assert_eq!(
             warns.iter().filter(|t| t.starts_with("Player:Move called, but player currently has no character.")).count(),
+            1,
+            "{warns:?}"
+        );
+        assert_eq!(
+            warns.iter().filter(|t| t.starts_with("Player:Move called, but player currently has no humanoid.")).count(),
             1,
             "{warns:?}"
         );
