@@ -2371,7 +2371,9 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
     let lua = &rt.lua;
     for ev in queue {
         match ev {
-            In::Gui(evs) => crate::play::game::fire_gui_events(rt, evs, gui_service),
+            In::Gui(evs) => {
+                let _ = crate::play::game::fire_gui_events(rt, evs, gui_service);
+            }
             In::Uis {
                 state,
                 uit,

@@ -143,6 +143,7 @@ pub(super) struct ClientPublishedFrame {
     pub flashes: Vec<Flash>,
     pub has_character: bool,
     pub leave_requested: bool,
+    pub tb_ack_seq: u64,
 }
 
 /// Maximum queued delta snapshots waiting for the UI thread; once full, the
@@ -328,6 +329,7 @@ fn capture_client_frame(
     let kicked = s.game.kicked.clone();
     let core_scripts_active = s.game.core_scripts_active;
     let flashes = s.game.flashes.clone();
+    let tb_ack_seq = s.game.tb_ack_seq;
     let leave_requested = s.game.leave_request
         || s.client
             .as_ref()
@@ -355,6 +357,7 @@ fn capture_client_frame(
         flashes,
         has_character,
         leave_requested,
+        tb_ack_seq,
     })
 }
 

@@ -2414,7 +2414,14 @@ impl Walk<'_, '_> {
     /// its height the rows that fit in `clip` (`shown_rows`).
     fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32, clip: f32) -> egui::Vec2 {
         let d = self.input.doc;
-        let mut text = text_prop(d, r, "Text");
+        let mut text = self
+            .gui
+            .cache_with
+            .focus
+            .as_ref()
+            .filter(|f| f.r == r)
+            .and_then(|f| f.pending_text.clone())
+            .unwrap_or_else(|| text_prop(d, r, "Text"));
         let is_tb = d.class_of(r).is_some_and(|c| c == "TextBox");
         let is_placeholder = text.is_empty() && is_tb;
         if is_placeholder {
@@ -5082,11 +5089,13 @@ impl Walk<'_, '_> {
     ) -> (Option<[f32; 2]>, bool) {
         let d = self.input.doc;
         let _text = rustudio_core::bench::scope("gui_text");
-        let raw_text = text_prop(d, r, "Text");
+        let edit = self.gui.cache_with.focus.as_ref().filter(|f| f.r == r);
+        let raw_text = edit
+            .and_then(|f| f.pending_text.clone())
+            .unwrap_or_else(|| text_prop(d, r, "Text"));
         let text_col = color(d, r, "TextColor3", [0.0, 0.0, 0.0]);
         let mut col = text_col;
         let tt = num(d, r, "TextTransparency", 0.0);
-        let edit = self.gui.cache_with.focus.as_ref().filter(|f| f.r == r);
         let focused = edit.is_some();
         let (tb_cur, tb_sel) = edit.map_or((-1, -1), |f| (f.cursor, f.selection));
         let blink_on = edit.is_some_and(|f| f.caret_visible);

@@ -9738,6 +9738,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             s.vehicle_keys = keys_now;
         }
+        let mut max_tb_seq = 0u64;
         self.with_side(Side::Client, |rt, _, map| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -9992,7 +9993,7 @@ impl Game {
                 }
                 mouse_buttons(true);
                 if !g_began.is_empty() {
-                    game::fire_gui_events(rt, g_began, gui_service);
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_began, gui_service));
                 }
                 if multi_phase && (!t_began.is_empty()) {
                     rt.dispatch();
@@ -10001,20 +10002,20 @@ impl Game {
                     fire_touch_event(rt, e, *gpe);
                 }
                 if !g_moved.is_empty() {
-                    game::fire_gui_events(rt, g_moved, gui_service);
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_moved, gui_service));
                 }
                 if multi_phase && !t_moved.is_empty() && !t_ended.is_empty() {
                     rt.dispatch();
                 }
                 if !g_ended.is_empty() {
-                    game::fire_gui_events(rt, g_ended, gui_service);
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_ended, gui_service));
                 }
                 for (e, gpe) in &t_ended {
                     fire_touch_event(rt, e, *gpe);
                 }
             } else {
                 mouse_buttons(true);
-                game::fire_gui_events(rt, gui_events, gui_service);
+                max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, gui_events, gui_service));
             }
             game::step_smooth_scrolls(rt, dt);
             if let Some(on) = window_focus_change {
@@ -10172,6 +10173,11 @@ impl Game {
                 w.realtime = realtime;
             }
         });
+        if max_tb_seq > 0 {
+            if let Some(s) = self.play.as_mut() {
+                s.game.tb_ack_seq = s.game.tb_ack_seq.max(max_tb_seq);
+            }
+        }
         drop(lua_sc);
         if let Some((seat, cseat)) = vehicle_seat {
             self.replicate_vehicle_seat(seat, cseat);

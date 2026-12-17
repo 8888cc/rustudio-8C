@@ -864,6 +864,7 @@ struct ClientWindowFrame {
     topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     flashes: Vec<Flash>,
     has_character: bool,
+    tb_ack_seq: u64,
 }
 
 #[derive(Default)]
@@ -903,6 +904,7 @@ struct Presentation {
     /// Roblox's CoreScripts started on the worker's client (Escape and the
     /// Play chrome then belong to them, not rustudio's own menu).
     core_scripts_active: bool,
+    tb_ack_seq: u64,
 }
 
 enum PublishedFrame {
@@ -1610,6 +1612,7 @@ impl Publication {
                 close_done,
                 core_scripts_active,
                 flashes,
+                tb_ack_seq,
                 view,
                 snapshot,
             ) = {
@@ -1692,6 +1695,7 @@ impl Publication {
                     s.close_done,
                     s.game.core_scripts_active,
                     s.game.flashes.clone(),
+                    s.game.tb_ack_seq,
                     view,
                     snapshot,
                 )
@@ -1726,6 +1730,7 @@ impl Publication {
                                 .and_then(|c| c.world.as_ref())
                                 .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset));
                             let fl = s.game.flashes.clone();
+                            let win_tb_ack_seq = s.game.tb_ack_seq;
                             let src = sources.clients.entry(client_id).or_default();
                             let needs_snapshot = s.bg_stepped || !src.has_captured();
                             let map_ref = &s.map.s2c;
@@ -1755,6 +1760,7 @@ impl Publication {
                                     topbar_inset,
                                     flashes: fl,
                                     has_character,
+                                    tb_ack_seq: win_tb_ack_seq,
                                 });
                             }
                         }
@@ -1786,6 +1792,7 @@ impl Publication {
                 close_done,
                 core_scripts_active,
                 flashes,
+                tb_ack_seq,
             })
         };
         Self {
@@ -1837,6 +1844,7 @@ impl Publication {
                 game.cam = camera;
             }
             let _ = game.doc.marks_for(Reader::RenderSnapshot);
+            game.gui.ack_textbox_edit(frame.tb_ack_seq, &game.doc);
             replaced
         } else {
             None
@@ -1885,6 +1893,7 @@ impl Publication {
                         }
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
                         rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                        win.gui.ack_textbox_edit(cf.tb_ack_seq, &win.doc);
                     }
                     win.mouse_behavior = cf.mouse_behavior;
                     win.mouse_icon = cf.mouse_icon;
@@ -2821,6 +2830,7 @@ impl ThreadedPlay {
                 .expect("client publications arrive in order");
             rustudio_engine::gui::alias_styled_doc(main.doc.id, src_doc_id);
             let _ = main.doc.marks_for(Reader::RenderSnapshot);
+            main.gui.ack_textbox_edit(frame.tb_ack_seq, &main.doc);
             if let Some((old_doc, _)) = replaced {
                 egui_wgpu::prewarm::drop_later(old_doc);
             }
@@ -3124,6 +3134,7 @@ impl ThreadedPlay {
                             }
                             let _ = win.doc.marks_for(Reader::RenderSnapshot);
                             rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                            win.gui.ack_textbox_edit(frame.tb_ack_seq, &win.doc);
                         }
                         win.mouse_behavior = frame.mouse_behavior;
                         win.mouse_icon = frame.mouse_icon;

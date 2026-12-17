@@ -691,6 +691,7 @@ pub enum GuiEvent {
         text: Option<String>,
         cursor: Option<i32>,
         selection: Option<i32>,
+        seq: u64,
     },
     /// GuiService.SelectedObject moved by keyboard navigation.
     Select(Option<Ref>),
@@ -702,6 +703,13 @@ pub enum GuiEvent {
     Scroll(Ref, [f32; 2]),
     /// ScrollingFrame.CanvasPosition dragged directly by a touch finger (pixels).
     TouchScroll(Ref, [f32; 2]),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTextBoxEdit {
+    pub(crate) r: Ref,
+    pub(crate) base_doc_text: String,
+    pub(crate) sent: std::collections::VecDeque<(u64, String)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1080,6 +1088,12 @@ pub struct Gui {
     /// Live editing cursor (1-based UTF-8 byte offset, or -1 unfocused) & selection anchor.
     tb_cursor: i32,
     tb_sel: i32,
+    /// Monotonic counter for `GuiEvent::TextBoxUpdate` text edits emitted by this `Gui`.
+    tb_edit_seq: u64,
+    /// Optimistic local text for the focused `TextBox` while `TextBoxUpdate` edits are
+    /// in flight to the play/client worker, so a lagging mirrored `Document` never clamps
+    /// `tb_cursor` behind newly typed characters or overwrites rapid keystrokes.
+    tb_pending: Option<PendingTextBoxEdit>,
     /// Horizontal scroll offset (canvas px) per unwrapped TextBox.
     tb_scroll: HashMap<Ref, f32>,
     /// Last laid-out glyph geometry per drawn TextBox (for mouse click/drag hit-testing).
