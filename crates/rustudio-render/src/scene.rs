@@ -510,6 +510,7 @@ fn pose_prop(doc: &Document, r: Ref, name: &str) -> bool {
     name == "CFrame"
         || doc.class_any(r).is_some_and(|c| match c.as_str() {
             "Bone" | "Attachment" => matches!(name, "Transform" | "Position" | "Orientation" | "Axis" | "SecondaryAxis"),
+            "Model" | "Actor" => matches!(name, "WorldPivotData" | "WorldPivot" | "PrimaryPart"),
             "FaceControls" => true,
             _ => false,
         })
