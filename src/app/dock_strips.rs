@@ -646,7 +646,7 @@ mod tests {
         }
         let (_, changed) =
             app.dock_size_tracker
-                .sync_after_dock_ui(&mut app.dock, &mut app.panels, 4.0, 175.0, 1.0);
+                .sync_after_dock_ui(&mut app.dock, &mut app.panels, 4.0, 175.0, 1.0, true);
         assert!(changed);
         assert_eq!(app.panels.saved_size(Tab::Properties, Spot::Right), Some(0.31));
 

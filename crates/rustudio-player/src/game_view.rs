@@ -6422,6 +6422,70 @@ impl Game {
         let touch_mode = self.touch_mode();
         let native_touch = self.native_touch_mode();
         let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
+        let vm_holding_lmb = vm_active && ctx.input(|i| i.pointer.primary_down());
+        let client_id = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client_windows.get(idx))
+            .map(|w| w.client_id);
+        // If another client window held active touches when focus moved away
+        // (or this window just lost focus), cancel those fingers on the owning
+        // client before clearing shared touch state so Lua CameraInput /
+        // thumbstick never keep a ghost finger held down.
+        let stale_owner = self.touch_window_owner.filter(|&owner| {
+            let has_held = self.multi_touch.has_active() || !self.touch.fingers().is_empty();
+            has_held && ((!focused && Some(owner) == client_id) || (focused && Some(owner) != client_id))
+        });
+        if let Some(owner_id) = stale_owner {
+            let t = ctx.input(|i| i.time);
+            let mut canceled: Vec<(crate::touch::TouchEvent, bool)> = Vec::new();
+            let active_mt = self.multi_touch.active_fingers();
+            for (_, eid, gpos) in active_mt {
+                let gpe = self.touch_gpe.remove(&eid).unwrap_or(false);
+                canceled.push((crate::touch::TouchEvent::Ended { id: eid, pos: gpos }, gpe));
+            }
+            if !self.touch.fingers().is_empty() {
+                let screen = Rect::from_min_size(Pos2::new(0.0, -mech::GUI_TOP_INSET), rect.size());
+                let flush = self.touch.step(crate::touch::PointerSample {
+                    t,
+                    pos: None,
+                    down: false,
+                    alt: false,
+                    shift: false,
+                    centre: screen.center(),
+                    screen,
+                });
+                for e in flush {
+                    let gpe = match &e {
+                        crate::touch::TouchEvent::Ended { id, .. } => {
+                            self.touch_gpe.remove(id).unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    canceled.push((e, gpe));
+                }
+            }
+            self.multi_touch.clear();
+            self.touch = Default::default();
+            self.touch_gpe.clear();
+            self.hotbar_touch_slot.clear();
+            self.touch_window_owner = None;
+            if let Some(prev_win) = self
+                .play
+                .as_mut()
+                .and_then(|s| s.client_windows.iter_mut().find(|w| w.client_id == owner_id))
+            {
+                if !canceled.is_empty() {
+                    prev_win.pending_touch_input.extend(canceled);
+                    prev_win.pending_active = true;
+                }
+                if prev_win.touch_tool_latched {
+                    prev_win.touch_tool_latched = false;
+                    prev_win.pending_input.buttons.push((1, false));
+                    prev_win.pending_active = true;
+                }
+            }
+        }
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode && focused {
             coalesce_touch_moves(ctx.input(|i| {
                 i.events
@@ -6913,6 +6977,11 @@ impl Game {
                     self.touch = Default::default();
                 }
                 touch_events.extend(client_touch_events);
+                let mut tool_latched = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_windows.get(idx))
+                    .is_some_and(|w| w.touch_tool_latched);
                 if !menu {
                     let make_touch_ptr = |gpos: egui::Pos2| -> crate::play::game::Pointer {
                         let win_pos = egui::pos2(rect.left() + gpos.x, rect.top() + gpos.y + mech::GUI_TOP_INSET);
@@ -6929,6 +6998,19 @@ impl Game {
                     };
                     for (ev, gpe) in &touch_events {
                         if *gpe {
+                            // Even if an End arrives over GUI, release a latched touch tool hold
+                            // (without injecting spurious Button1Up on ordinary GUI/hotbar taps).
+                            if (tool_latched || touch_buttons.iter().any(|(b, down)| *b == 1 && *down))
+                                && !vm_holding_lmb
+                                && matches!(
+                                    ev,
+                                    crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
+                                        | crate::touch::TouchEvent::Ended { .. }
+                                )
+                            {
+                                touch_buttons.push((1, false));
+                                tool_latched = false;
+                            }
                             continue;
                         }
                         match ev {
@@ -6940,6 +7022,7 @@ impl Game {
                                 }
                                 touch_buttons.push((1, true));
                                 touch_buttons.push((1, false));
+                                tool_latched = false;
                             }
                             crate::touch::TouchEvent::LongPress { positions, state } => match state {
                                 crate::touch::GestureState::Begin => {
@@ -6947,15 +7030,29 @@ impl Game {
                                         pointer = Some(make_touch_ptr(gpos));
                                     }
                                     touch_buttons.push((1, true));
+                                    tool_latched = true;
                                 }
                                 crate::touch::GestureState::End => {
                                     touch_buttons.push((1, false));
+                                    tool_latched = false;
                                 }
                                 crate::touch::GestureState::Change => {}
                             },
                             _ => {}
                         }
                     }
+                }
+                // Safety valve: if no fingers are active (or menu opened), release any latched
+                // tool activation so a dropped touchcancel never locks tools pressed.
+                if (menu || (!self.multi_touch.has_active() && !vm_holding_lmb))
+                    && tool_latched
+                    && !touch_buttons.iter().any(|(b, down)| *b == 1 && !*down)
+                {
+                    touch_buttons.push((1, false));
+                    tool_latched = false;
+                }
+                if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                    win.touch_tool_latched = tool_latched;
                 }
             } else if vm_active {
                 if !self.touch.fingers().is_empty() {
@@ -7011,11 +7108,17 @@ impl Game {
                     touch_events.push((e, gpe));
                 }
             }
+            if self.multi_touch.has_active() || !self.touch.fingers().is_empty() {
+                self.touch_window_owner = client_id;
+            } else if self.touch_window_owner == client_id {
+                self.touch_window_owner = None;
+            }
         } else if !touch_mode && (!self.touch.fingers().is_empty() || self.multi_touch.has_active()) {
             self.touch = Default::default();
             self.multi_touch.clear();
             self.touch_gpe.clear();
             self.hotbar_touch_slot.clear();
+            self.touch_window_owner = None;
         }
         if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
             if focused {

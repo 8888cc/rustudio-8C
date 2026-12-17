@@ -6880,6 +6880,7 @@ impl RustudioApp {
                 dock_sep_w,
                 dock_sep_extra,
                 ctx.pixels_per_point(),
+                egui_dock::is_dragging_separator(&ctx),
             );
             if dock_resized {
                 ctx.request_repaint();

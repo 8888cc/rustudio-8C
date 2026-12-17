@@ -955,6 +955,7 @@ pub fn edge_occupied(edges: [bool; 4], spot: Spot) -> bool {
 pub struct DockSizeTracker {
     topology: String,
     leaves: Vec<(NodeIndex, Spot, Tab, f32)>,
+    was_dragging_separator: bool,
 }
 
 impl DockSizeTracker {
@@ -982,6 +983,9 @@ impl DockSizeTracker {
     }
 
     /// Synchronizes per-panel remembered sizes immediately after `DockArea::show_inside`.
+    /// Only persists leaf size changes when `dragging_separator` is active (or on
+    /// the frame immediately following a separator drag) so OS window resizes or
+    /// clamping never overwrite remembered panel fractions.
     /// Returns `(dock_resized, sizes_changed)`.
     pub fn sync_after_dock_ui(
         &mut self,
@@ -990,11 +994,13 @@ impl DockSizeTracker {
         sep_w: f32,
         extra: f32,
         pixels_per_point: f32,
+        dragging_separator: bool,
     ) -> (bool, bool) {
         let cur_topo = topology(dock);
         let cur_leaves = Self::snapshot(dock);
         let mut dock_resized = false;
         let mut sizes_changed = false;
+        let allow_persist = dragging_separator || self.was_dragging_separator;
 
         if self.leaves.is_empty() && !cur_leaves.is_empty() {
             for &(_, spot, tab, frac) in &cur_leaves {
@@ -1018,7 +1024,7 @@ impl DockSizeTracker {
                         dock_resized = true;
                     }
                 }
-            } else {
+            } else if allow_persist {
                 for (&(pn, ps, pt, pf), &(cn, cs, ct, cf)) in
                     self.leaves.iter().zip(cur_leaves.iter())
                 {
@@ -1030,6 +1036,7 @@ impl DockSizeTracker {
             }
         }
 
+        self.was_dragging_separator = dragging_separator;
         self.refresh(dock);
         (dock_resized, sizes_changed)
     }
@@ -1979,16 +1986,26 @@ fn dock_size_tracker_retains_size_when_switching_tabs_in_same_leaf() {
     let mut tracker = DockSizeTracker::default();
 
     // First frame seeds Toolbox at 0.20.
-    tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0);
+    tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, false);
     assert_eq!(panels.saved_size(Tab::Toolbox, Spot::Left), Some(0.20));
     assert_eq!(panels.saved_size(Tab::TerrainEditor, Spot::Left), None);
 
-    // User resizes Toolbox to 0.18.
+    // Passive fraction fluctuation without separator drag (e.g. OS window resize)
+    // must NOT overwrite remembered sizes.
+    if let Node::Horizontal(s) = &mut dock.main_surface_mut()[NodeIndex::root()] {
+        s.fraction = 0.23;
+    }
+    let (resized, changed) =
+        tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, false);
+    assert!(!resized && !changed);
+    assert_eq!(panels.saved_size(Tab::Toolbox, Spot::Left), Some(0.20));
+
+    // User resizes Toolbox to 0.18 via separator drag.
     if let Node::Horizontal(s) = &mut dock.main_surface_mut()[NodeIndex::root()] {
         s.fraction = 0.18;
     }
     let (resized, changed) =
-        tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0);
+        tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, true);
     assert!(!resized && changed);
     assert_eq!(panels.saved_size(Tab::Toolbox, Spot::Left), Some(0.18));
 
@@ -1998,16 +2015,16 @@ fn dock_size_tracker_retains_size_when_switching_tabs_in_same_leaf() {
         node: left,
         tab: egui_dock::TabIndex(1),
     });
-    let (resized, _) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0);
+    let (resized, _) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, false);
     assert!(resized);
     let (_, te_frac) = measure_panel_edge_size(&dock, Tab::TerrainEditor).unwrap();
     assert!((te_frac - 0.29).abs() < 1e-3, "got {te_frac}");
 
-    // User resizes TerrainEditor to 0.35.
+    // User resizes TerrainEditor to 0.35 via separator drag.
     if let Node::Horizontal(s) = &mut dock.main_surface_mut()[NodeIndex::root()] {
         s.fraction = 0.35;
     }
-    let (_, changed) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0);
+    let (_, changed) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, true);
     assert!(changed);
     assert_eq!(panels.saved_size(Tab::TerrainEditor, Spot::Left), Some(0.35));
 
@@ -2017,7 +2034,7 @@ fn dock_size_tracker_retains_size_when_switching_tabs_in_same_leaf() {
         node: left,
         tab: egui_dock::TabIndex(0),
     });
-    let (resized, _) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0);
+    let (resized, _) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, false);
     assert!(resized);
     let (_, tb_frac) = measure_panel_edge_size(&dock, Tab::Toolbox).unwrap();
     assert!((tb_frac - 0.18).abs() < 1e-3, "got {tb_frac}");
@@ -2028,7 +2045,7 @@ fn dock_size_tracker_retains_size_when_switching_tabs_in_same_leaf() {
         node: left,
         tab: egui_dock::TabIndex(1),
     });
-    let (resized, _) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0);
+    let (resized, _) = tracker.sync_after_dock_ui(&mut dock, &mut panels, 1.0, 175.0, 1.0, false);
     assert!(resized);
     let (_, te_frac2) = measure_panel_edge_size(&dock, Tab::TerrainEditor).unwrap();
     assert!((te_frac2 - 0.35).abs() < 1e-3, "got {te_frac2}");

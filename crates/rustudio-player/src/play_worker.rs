@@ -1357,6 +1357,7 @@ impl Input {
                 s.mouse_moved |= self.mouse_moved;
                 s.mouse_move_processed |= self.mouse_move_processed;
                 p.uis_mouse.extend(self.mouse_buttons);
+                p.touch_input.extend(self.touch_input);
                 s.wheel.extend(self.wheel);
                 s.wheel_processed |= self.wheel_processed;
                 p.menu_open = self.menu_open;

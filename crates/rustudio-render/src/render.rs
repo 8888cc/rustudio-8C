@@ -8092,12 +8092,13 @@ impl Renderer {
             let old = std::mem::replace(&mut self.materials, grown);
             #[cfg(any(target_os = "ios", target_os = "android"))]
             {
-                // Wait for copy_layers to finish and release the old array textures immediately.
-                Self::poll_bounded_drain(device, "material array grow");
-                old.albedo.destroy();
-                old.surface.destroy();
-                old.emission.destroy();
-                old.params_buf.destroy();
+                // Wait for copy_layers to finish before eagerly destroying the old array textures.
+                if Self::poll_bounded_drain(device, "material array grow") {
+                    old.albedo.destroy();
+                    old.surface.destroy();
+                    old.emission.destroy();
+                    old.params_buf.destroy();
+                }
             }
             drop(old);
             self.rebind_globals(device);
@@ -13483,13 +13484,18 @@ impl Renderer {
 
     /// Waits for submitted GPU work to drain with a bounded timeout so a wedged
     /// mobile Vulkan/Metal driver cannot hang the UI thread indefinitely.
-    fn poll_bounded_drain(device: &wgpu::Device, context: &str) {
+    /// Returns `true` if the drain completed cleanly (safe for eager `.destroy()`).
+    fn poll_bounded_drain(device: &wgpu::Device, context: &str) -> bool {
         let wait = wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(std::time::Duration::from_secs(2)),
         };
-        if let Err(err) = device.poll(wait) {
-            log::warn!(target: "rustudio::gpu", "GPU drain timed out or failed during {context}: {err:?}");
+        match device.poll(wait) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!(target: "rustudio::gpu", "GPU drain timed out or failed during {context}: {err:?}");
+                false
+            }
         }
     }
 

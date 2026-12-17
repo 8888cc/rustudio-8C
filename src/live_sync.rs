@@ -247,6 +247,19 @@ pub fn plan(
                 }
             }
             if target_name == "MeshData2" {
+                // If MeshData2 was cleared while SolidMeshHolder carries the live
+                // union geometry (regardless of mark order in this batch), do not
+                // emit an empty MeshData2 or block SolidMeshHolder transcoding.
+                let is_empty_md2 = matches!(&value, Some(Variant::SharedString(s)) if s.data().is_empty());
+                if is_empty_md2
+                    && matches!(
+                        doc.prop(r, "SolidMeshHolder"),
+                        Some(Variant::NetAssetRef(net)) if !net.data().is_empty()
+                    )
+                {
+                    props_seen.remove(&(r, prop_ustr));
+                    continue;
+                }
                 if let Some(fixed) = value.as_ref().and_then(repair_legacy_mesh_data2_variant) {
                     out.ops.push(LiveOp::Property {
                         reference: r,

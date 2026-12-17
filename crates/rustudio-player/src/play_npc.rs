@@ -1013,26 +1013,8 @@ impl Game {
                     view.applied_freefall = Some((body, freefall));
                 }
             }
-            let disabled_rig_joint = self.doc.dom.descendants_of(model).any(|inst| {
-                if !matches!(inst.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint") {
-                    return false;
-                }
-                if !matches!(inst.properties.get(&rustudio_core::ukey!("Enabled")), Some(Variant::Bool(false))) {
-                    return false;
-                }
-                if inst.class == "AnimationConstraint" {
-                    return true;
-                }
-                let p0 = match inst.properties.get(&rustudio_core::ukey!("Part0")) {
-                    Some(Variant::Ref(r)) => Some(*r),
-                    _ => None,
-                };
-                let p1 = match inst.properties.get(&rustudio_core::ukey!("Part1")) {
-                    Some(Variant::Ref(r)) => Some(*r),
-                    _ => None,
-                };
-                p0 != Some(root) && p1 != Some(root)
-            });
+            let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
+                && super::hum_glue::has_disabled_rig_joint_in_doc(&self.doc, model, root);
             let want_art = matches!(state_after, State::Ragdoll | State::Physics)
                 || (state_after == State::PlatformStanding && disabled_rig_joint);
             let is_art = s.physics.is_humanoid_articulated(model);

@@ -1873,7 +1873,8 @@ pub fn encode_csgmdl_v5_from_mesh(m: &MeshData) -> Result<Vec<u8>, String> {
         return Err("CSGMDL: empty or non-triangle mesh".into());
     }
     let has_colors = m.colors.len() == n_corners;
-    let has_uvs = m.uvs.len() == n_corners;
+    let has_uvs = m.uvs.len() == n_corners
+        && m.uvs.iter().any(|u| u.is_finite() && (u.x != 0.0 || u.y != 0.0));
     let has_tags = m.projection_tags.len() == n_corners;
     let default_c8 = [163u8, 162, 165, 255];
 
@@ -1923,7 +1924,7 @@ pub fn encode_csgmdl_v5_from_mesh(m: &MeshData) -> Result<Vec<u8>, String> {
             } else {
                 default_c8
             };
-            let uv = if has_uvs && m.uvs[i].is_finite() && (m.uvs[i].x != 0.0 || m.uvs[i].y != 0.0) {
+            let uv = if has_uvs && m.uvs[i].is_finite() {
                 [canon_f32(m.uvs[i].x), canon_f32(m.uvs[i].y)]
             } else {
                 csgmdl_planar_uv(p, plane)

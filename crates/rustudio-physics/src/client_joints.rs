@@ -219,9 +219,13 @@ pub struct ClientJoints {
     lod: Lod,
     /// The rig this peer simulates itself (`set_own_root`): never skipped.
     own_root: Option<Ref>,
-    /// Rigs currently simulated as articulated multi-body ragdolls (`Ragdoll` / `Physics`)
-    /// whose limbs are replicated from physics rather than rigidly posed by `Motor6D`s.
+    /// Rigs currently simulated as articulated multi-body ragdolls (`Ragdoll` / `Physics` /
+    /// `PlatformStanding` with disabled rig joints) whose limbs are replicated from physics
+    /// rather than rigidly posed by `Motor6D`s.
     articulated_rigs: HashSet<Ref>,
+    /// Set when `articulated_rigs` changes so `solve()` never early-returns before
+    /// re-posing a rig that just exited ragdoll.
+    articulated_dirty: bool,
     /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
     posed_once: HashSet<Ref>,
     /// Joints and parts read by `solve_rest`: when no journal mark touches any
@@ -554,6 +558,7 @@ impl ClientJoints {
         }
         let changed: Vec<Ref> = self.articulated_rigs.symmetric_difference(&rigs).copied().collect();
         self.articulated_rigs = rigs;
+        self.articulated_dirty = true;
         for m in changed {
             self.unpose(m);
         }
@@ -599,12 +604,14 @@ impl ClientJoints {
             if cd.id == self.doc_id
                 && self.frame > 0
                 && !self.controllers_dirty
+                && !self.articulated_dirty
                 && self.rest_solved
                 && !list.iter().any(is_rig_or_joint_mark)
             {
                 return;
             }
         }
+        self.articulated_dirty = false;
         {
             let _s = rustudio_core::bench::scope("cj_rig_marks");
             self.note_rig_trees(cd, &marks);
