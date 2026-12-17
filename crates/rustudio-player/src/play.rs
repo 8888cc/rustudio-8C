@@ -10310,7 +10310,7 @@ impl Game {
                                         let yaw = rustudio_physics::humanoid::yaw_of_look(look);
                                         let world = &mut *w;
                                         if let Some(cd) = world.doc.as_mut() {
-                                            network::apply_guest_camera_yaw_in_doc(
+                                            apply_guest_camera_yaw_in_doc(
                                                 cd,
                                                 local_player,
                                                 &world.humanoid_states,
@@ -10712,6 +10712,88 @@ fn owner_prop_default(name: &str) -> Variant {
         "MoveDirection" => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
         _ => Variant::Bool(false),
     }
+}
+
+/// Rotates the guest's local character root in `cd` to match `cam_yaw` when
+/// `CameraRelative` (shift-lock / first-person) is active, without recording a
+/// script teleport in `guest_writes`. When `client_joints` is provided, solves
+/// character joints and any external client-only welded assemblies immediately.
+fn apply_guest_camera_yaw_in_doc(
+    cd: &mut Document,
+    local_player: Ref,
+    humanoid_states: &HashMap<Ref, &'static str>,
+    cam_yaw: f32,
+    client_joints: Option<(&mut rustudio_physics::client_joints::ClientJoints, &rustudio_core::RefMap)>,
+) -> bool {
+    if !cam_yaw.is_finite() {
+        return false;
+    }
+    let Some(Variant::Ref(model)) = cd.prop(local_player, "Character") else {
+        return false;
+    };
+    if model.is_none() || !cd.exists(model) {
+        return false;
+    }
+    let Some(hum) = cd.find_child(model, "Humanoid") else {
+        return false;
+    };
+    let Some(root) = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
+        Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let health = rustudio_render::scene::f32_of(cd.prop(hum, "Health")).unwrap_or(100.0);
+    if health <= 0.0 {
+        return false;
+    }
+    if matches!(cd.prop(hum, "SeatPart"), Some(Variant::Ref(r)) if r.is_some() && cd.exists(r)) {
+        return false;
+    }
+    if matches!(cd.prop(hum, "Sit"), Some(Variant::Bool(true)))
+        || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+        || matches!(cd.prop(hum, "AutoRotate"), Some(Variant::Bool(false)))
+        || matches!(cd.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+    {
+        return false;
+    }
+    let state = humanoid_states.get(&hum).copied();
+    if matches!(state, Some("Dead" | "Seated" | "PlatformStanding")) {
+        return false;
+    }
+    if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))
+        || rustudio_engine::runtime::domains::world::part::with_graph(cd, |g| g.grounded(cd, root))
+    {
+        return false;
+    }
+    let Some(root_xf) = rustudio_render::scene::xform_of(cd, root) else {
+        return false;
+    };
+    if state == Some("Swimming") && root_xf.rot.y_axis.y < 0.7 {
+        return false;
+    }
+    let facing = -root_xf.rot.z_axis;
+    if facing.x.abs() + facing.z.abs() < 1e-4 {
+        return false;
+    }
+    let delta = rustudio_physics::humanoid::wrap(cam_yaw - rustudio_physics::humanoid::yaw_of_look(facing));
+    if delta.abs() < 1e-5 {
+        return false;
+    }
+    let new_xf = Xform {
+        pos: root_xf.pos,
+        rot: glam::Mat3::from_rotation_y(delta) * root_xf.rot,
+    };
+    let cframe_key = rustudio_core::ukey!("CFrame");
+    if let Some(inst) = cd.dom.get_by_ref_mut(root) {
+        inst.properties.insert(cframe_key, Variant::CFrame(new_xf.to_cframe()));
+    }
+    cd.mark_prop(root, cframe_key);
+    if let Some((cj, c2s)) = client_joints {
+        cj.set_own_root(Some(root));
+        cj.solve(cd, c2s);
+    }
+    true
 }
 
 /// LocalScripts (and RunContext=Client Scripts) under the given client instances.
@@ -15794,7 +15876,9 @@ mod autoplay_sound_tests {
             }],
         );
 
-        // Same-frame tap on physical KeyA (logical Q): must report ONLY "A" began/ended.
+        // Same-frame tap on physical KeyA (logical Q): unprocessed gameplay taps
+        // are held through frame N so `InputBegan` reaches RenderStepped before
+        // `InputEnded` fires on frame N+1; must report ONLY "A", never "Q".
         let pk = step_window(
             &mut game,
             vec![
@@ -15814,7 +15898,15 @@ mod autoplay_sound_tests {
                 },
             ],
         );
+        assert!(pk.keys.contains("A"), "expected tapped physical A held on frame N: {:?}", pk.keys);
+        assert!(!pk.keys.contains("Q"), "logical Q must not leak on tap: {:?}", pk.keys);
         assert_eq!(pk.began, vec![("A".to_string(), false)]);
+        assert!(pk.ended.is_empty(), "unprocessed gameplay tap must defer InputEnded to frame N+1: {:?}", pk.ended);
+
+        // Next frame with no keys down fires InputEnded for physical "A" only.
+        let pk = step_window(&mut game, vec![]);
+        assert!(pk.keys.is_empty());
+        assert!(pk.began.is_empty());
         assert_eq!(pk.ended, vec![("A".to_string(), false)]);
 
         game.stop_play(&mut ());
