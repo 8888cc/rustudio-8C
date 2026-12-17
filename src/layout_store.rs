@@ -131,6 +131,9 @@ pub struct Layout {
     pub popped: Vec<SavedPopped>,
     /// Where each panel sat last in the main window.
     pub homes: HashMap<String, Home>,
+    /// Per-panel remembered docked size fractions (width for Left/Right, height for Top/Bottom).
+    #[serde(default)]
+    pub panel_sizes: HashMap<String, crate::panels::PanelSize>,
     pub zoom: Option<f32>,
     #[serde(default)]
     pub mobile_zoom: Option<f32>,
@@ -268,7 +271,11 @@ impl Layout {
     /// The saved panel windows and homes. Tabs also in `main` (or in an
     /// earlier window) are dropped, and windows left empty.
     pub fn panels(&self, main: &DockState<Tab>) -> Panels {
-        let mut out = Panels { popped: Vec::new(), homes: self.homes.clone() };
+        let mut out = Panels {
+            popped: Vec::new(),
+            homes: self.homes.clone(),
+            sizes: self.panel_sizes.clone(),
+        };
         for w in &self.popped {
             let mut dock = w.dock.filter_map_tabs(|t| t.to_tab());
             dock.retain_tabs(|t| *t != Tab::Viewport && main.find_tab(t).is_none() && out.locate(main, t).is_none());
@@ -497,6 +504,7 @@ impl Saver {
             dock: Some(saved_dock(dock)),
             popped: saved_popped(panels),
             homes: panels.homes.clone(),
+            panel_sizes: panels.sizes.clone(),
             zoom: Some(ed.ui.desktop_zoom),
             mobile_zoom: Some(ed.ui.mobile_zoom),
             ribbon_tab: Some(format!("{:?}", ed.ui.tab)),
@@ -604,6 +612,7 @@ mod tests {
             dock: Some(saved_dock(&dock)),
             popped: saved_popped(&panels),
             homes: panels.homes.clone(),
+            panel_sizes: panels.sizes.clone(),
             ..Default::default()
         };
         let text = serde_json::to_string_pretty(&layout).unwrap();
@@ -788,5 +797,39 @@ mod tests {
         let restored_layout: Layout = serde_json::from_str(&layout_json).unwrap();
         let restored_dock = restored_layout.dock().expect("restored dock");
         assert!(restored_dock.find_tab(&addon_tab).is_some());
+    }
+
+    #[test]
+    fn panel_sizes_round_trip_and_old_layouts_default_empty() {
+        let old: Layout = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(old.panel_sizes.is_empty());
+
+        let dock = default_dock();
+        let mut panels = Panels::default();
+        panels.set_size(Tab::AssetManager, crate::panels::Spot::Right, 0.48);
+        panels.set_size(Tab::Properties, crate::panels::Spot::Right, 0.26);
+        panels.set_size(Tab::Output, crate::panels::Spot::Bottom, 0.32);
+
+        let layout = Layout {
+            version: VERSION,
+            dock: Some(saved_dock(&dock)),
+            panel_sizes: panels.sizes.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string_pretty(&layout).unwrap();
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        let restored = back.panels(&dock);
+        assert_eq!(
+            restored.saved_size(Tab::AssetManager, crate::panels::Spot::Right),
+            Some(0.48)
+        );
+        assert_eq!(
+            restored.saved_size(Tab::Properties, crate::panels::Spot::Right),
+            Some(0.26)
+        );
+        assert_eq!(
+            restored.saved_size(Tab::Output, crate::panels::Spot::Bottom),
+            Some(0.32)
+        );
     }
 }
