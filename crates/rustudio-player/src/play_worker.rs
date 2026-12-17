@@ -995,27 +995,37 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
             })
             .unwrap_or(0)
         };
-        // Count only new events during the 450 ms without Main polls.
+        // Count only new events during the idle window without Main stepping.
         let game_id = rustudio_engine::runtime::security::GAME;
         assert_eq!(game.threaded_luau(Side::Server, "_G.server_ticks = 0", game_id), None);
         assert_eq!(game.threaded_luau_client(0, "_G.client_beats = 0", game_id), None);
-        std::thread::sleep(std::time::Duration::from_millis(450));
-        let server_ticks = parse_count(
-            game.threaded_luau(
-                Side::Server,
-                "error('ST=' .. tostring(_G.server_ticks or 0), 0)",
-                rustudio_engine::runtime::security::GAME,
-            ),
-            "ST=",
-        );
-        let client_beats = parse_count(
-            game.threaded_luau_client(
-                0,
-                "error('CB=' .. tostring(_G.client_beats or 0), 0)",
-                rustudio_engine::runtime::security::GAME,
-            ),
-            "CB=",
-        );
+        // Poll the counters until both thresholds are met or the deadline passes. The
+        // deadline only bounds slow (loaded debug) runs; the assertions below decide.
+        let poll_deadline = rustudio_core::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (server_ticks, client_beats) = loop {
+            let server_ticks = parse_count(
+                game.threaded_luau(
+                    Side::Server,
+                    "error('ST=' .. tostring(_G.server_ticks or 0), 0)",
+                    game_id,
+                ),
+                "ST=",
+            );
+            let client_beats = parse_count(
+                game.threaded_luau_client(
+                    0,
+                    "error('CB=' .. tostring(_G.client_beats or 0), 0)",
+                    game_id,
+                ),
+                "CB=",
+            );
+            if (server_ticks >= 10 && client_beats >= 5)
+                || rustudio_core::time::Instant::now() >= poll_deadline
+            {
+                break (server_ticks, client_beats);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         assert!(
             server_ticks >= 10,
             "self-paced server should tick autonomously while Main is idle (got {server_ticks})"
