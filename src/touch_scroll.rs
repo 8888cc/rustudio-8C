@@ -66,6 +66,14 @@ impl TouchScroll {
         self.mode == Mode::Pending
     }
 
+    /// Discards any buffered `PointerButton { pressed: true }` from an active
+    /// stationary hold (e.g. when a touch text long-press fires before
+    /// `HOLD_PASS_S`) and resets the touch tracker so lifting the finger never
+    /// turns into a stray click that collapses an active text selection.
+    pub fn cancel_pending_press(&mut self) {
+        self.finish(false);
+    }
+
     pub fn process(&mut self, raw: &mut egui::RawInput, eligible: impl Fn(Pos2) -> bool) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.tick).as_secs_f32().clamp(0.008, 0.1);

@@ -1669,9 +1669,54 @@ impl Context {
             // rustudio patch: never surrender focus when the click/interaction
             // itself targeted this widget (`is_interacted_with`), even if mobile
             // keyboard layout / `scroll_to_rect` shifted the widget out from
-            // under the finger between press and release.
-            let pointer_clicked_elsewhere =
-                should_surrender_focus && !res.hovered() && !is_interacted_with;
+            // under the finger between press and release — or when tapping this
+            // widget's own touch selection handles or floating Cut/Copy/Paste bar.
+            let cur_frame = viewport.repaint.cumulative_frame_nr;
+            let touch_text_overlay = should_surrender_focus && memory.has_focus(id) && {
+                let keep_foc = memory
+                    .data
+                    .get_temp::<(Id, u64)>(Id::new("rustudio_touch_text_keep_focus"))
+                    .is_some_and(|(owner, until)| owner == id && cur_frame <= until);
+                let ptr = input
+                    .pointer
+                    .interact_pos()
+                    .or_else(|| input.pointer.press_origin());
+                let on_bar = ptr.is_some_and(|p| {
+                    let owner = memory
+                        .data
+                        .get_temp::<Id>(Id::new("rustudio_touch_text_menu_owner"));
+                    let f = memory
+                        .data
+                        .get_temp::<u64>(Id::new("rustudio_touch_text_menu_frame"))
+                        .unwrap_or(0);
+                    owner == Some(id)
+                        && cur_frame.saturating_sub(f) <= 2
+                        && memory
+                            .data
+                            .get_temp::<Rect>(Id::new("rustudio_touch_text_menu_rect"))
+                            .is_some_and(|r| r.contains(p))
+                });
+                let on_handle = ptr.is_some_and(|p| {
+                    let owner = memory
+                        .data
+                        .get_temp::<Id>(Id::new("rustudio_touch_sel_handles_owner"));
+                    let f = memory
+                        .data
+                        .get_temp::<u64>(Id::new("rustudio_touch_sel_handles_frame"))
+                        .unwrap_or(0);
+                    owner == Some(id)
+                        && cur_frame.saturating_sub(f) <= 2
+                        && memory
+                            .data
+                            .get_temp::<Vec<Rect>>(Id::new("rustudio_touch_sel_handles"))
+                            .is_some_and(|rs| rs.iter().any(|r| r.contains(p)))
+                });
+                keep_foc || on_bar || on_handle
+            };
+            let pointer_clicked_elsewhere = should_surrender_focus
+                && !res.hovered()
+                && !is_interacted_with
+                && !touch_text_overlay;
             if pointer_clicked_elsewhere && memory.has_focus(id) {
                 memory.surrender_focus(id);
             }

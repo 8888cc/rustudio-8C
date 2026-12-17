@@ -783,7 +783,8 @@ impl TextEdit<'_> {
         let mut prev_cursor_range = None;
 
         // rustudio patch: protect focus & prevent underlying TextEdit click-collapse
-        // while the user is touching or dragging one of this widget's touch selection handles.
+        // while the user is touching or dragging one of this widget's touch selection
+        // handles or interacting with its floating Cut/Copy/Paste/Select All bar.
         let handle_drag_key = id.with("rustudio_sel_handle_drag");
         let cur_frame_nr = ui.ctx().cumulative_frame_nr();
         let touching_own_sel_handle = if interactive {
@@ -791,6 +792,10 @@ impl TextEdit<'_> {
                 .ctx()
                 .data(|d| d.get_temp::<(bool, usize)>(handle_drag_key).is_some())
                 && ui.input(|i| i.pointer.primary_down());
+            let keep_focus_active = ui.ctx().data(|d| {
+                d.get_temp::<(Id, u64)>(Id::new("rustudio_touch_text_keep_focus"))
+                    .is_some_and(|(owner, until)| owner == id && cur_frame_nr <= until)
+            });
             let press_on_handle = ui.ctx().data(|d| {
                 let owner = d.get_temp::<Id>(Id::new("rustudio_touch_sel_handles_owner"));
                 let prev_f = d
@@ -809,7 +814,27 @@ impl TextEdit<'_> {
                     down && p.is_some_and(|pos| rects.iter().any(|r| r.contains(pos)))
                 })
             });
-            if drag_active || press_on_handle {
+            let press_on_action_bar = ui.ctx().data(|d| {
+                let owner = d.get_temp::<Id>(Id::new("rustudio_touch_text_menu_owner"));
+                let prev_f = d
+                    .get_temp::<u64>(Id::new("rustudio_touch_text_menu_frame"))
+                    .unwrap_or(0);
+                if owner == Some(id) && cur_frame_nr.saturating_sub(prev_f) <= 2 {
+                    d.get_temp::<Rect>(Id::new("rustudio_touch_text_menu_rect"))
+                } else {
+                    None
+                }
+            })
+            .is_some_and(|rect| {
+                ui.input(|i| {
+                    let down = i.pointer.primary_down()
+                        || i.pointer.primary_pressed()
+                        || i.pointer.primary_released();
+                    let p = i.pointer.press_origin().or_else(|| i.pointer.interact_pos());
+                    down && p.is_some_and(|pos| rect.contains(pos))
+                })
+            });
+            if drag_active || keep_focus_active || press_on_handle || press_on_action_bar {
                 ui.memory_mut(|mem| mem.request_focus(id));
                 true
             } else {

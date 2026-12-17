@@ -529,6 +529,7 @@ pub struct RustudioApp {
     last_mcp_bg_tick: Instant,
     #[cfg(any(target_os = "ios", target_os = "android"))]
     touch_scroll: crate::touch_scroll::TouchScroll,
+    touch_text_menu: crate::touch_text_menu::TouchTextMenuController,
     /// Last `rustudio_engine::theme::rev()` applied to `egui_ctx`.
     applied_theme_rev: u64,
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
@@ -1167,6 +1168,7 @@ impl RustudioApp {
             last_mcp_bg_tick: Instant::now(),
             #[cfg(any(target_os = "ios", target_os = "android"))]
             touch_scroll: Default::default(),
+            touch_text_menu: Default::default(),
             applied_theme_rev: theme::rev(),
             applied_font_rev: crate::addons::font_config_rev(),
             dock,
@@ -5313,6 +5315,7 @@ fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
 /// mirroring running on every frame — including early-return screens like the
 /// Start Page and Setup Screen.
 fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
+    crate::touch_text_menu::show(ctx);
     let custom_accessory = ctx.data(|d| {
         d.get_temp::<u64>(egui::Id::new(
             crate::script_editor::SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY,
@@ -5599,6 +5602,11 @@ impl eframe::App for RustudioApp {
         self.ed.virtual_mouse.process_touches(ctx, raw, vm_hide);
         coalesce_pointer_moves(&mut raw.events);
         #[cfg(any(target_os = "ios", target_os = "android"))]
+        self.touch_text_menu
+            .pre_input_hook(ctx, raw, Some(&mut self.touch_scroll));
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.touch_text_menu.pre_input_hook(ctx, raw, None);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             // egui-winit 0.36 populates `raw.safe_area_insets` from UIKit's
             // `UIWindow.safeAreaInsets`, which shrinks `ctx.content_rect()`.
@@ -5729,6 +5737,7 @@ impl eframe::App for RustudioApp {
                     || sel_handle_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
+                    || crate::touch_text_menu::menu_rect_contains(ctx, pos)
                     || (desktop_dock
                         && (dock_separator_contains(&self.dock, pos)
                             || dock_tab_bar_contains(&self.dock, pos)))

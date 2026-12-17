@@ -113,6 +113,9 @@ fn assistant_text_edit_long_press_menu(
     const MAX_DRIFT_DP: f32 = 10.0;
 
     let ctx = ui.ctx();
+    if resp.has_focus() {
+        crate::touch_text_menu::suppress_for(ctx, resp.id);
+    }
     let state_key = egui::Id::new(("assistant_text_lp", resp.id));
     let mut st: TextEditLongPressState = ctx
         .data(|d| d.get_temp::<TextEditLongPressState>(state_key))

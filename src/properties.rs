@@ -4821,6 +4821,7 @@ fn text_cell_on(
                 .edit_layout
                 .as_ref()
                 .is_some_and(|l| l.0 == key && l.3.contains(q))
+            || crate::touch_text_menu::overlay_owns_pointer(&ctx, eid, Some(q))
     };
     let clicked_outside = pressed && frame_no > props.edit_open_frame && pos.is_some_and(|q| !cell_hit(q));
     if clicked_outside {
@@ -4947,7 +4948,8 @@ fn text_cell_on(
         || props.select_all_pending
         || clicked_inside
         || was_dragging
-        || mouse_active;
+        || mouse_active
+        || crate::touch_text_menu::overlay_owns_pointer(&ctx, eid, pos);
     if keep_focus {
         let had_focus = ctx.memory(|m| m.has_focus(eid));
         resp.request_focus();
