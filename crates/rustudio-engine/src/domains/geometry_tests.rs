@@ -1071,3 +1071,70 @@ print("csg-parity-pass")
     };
     assert!((vol - 48.0).abs() < 0.5, "Carved 4^3 - 2*4*2 exact volume should be ~48, got {vol}");
 }
+
+#[test]
+fn editor_union_serializes_modern_solid_mesh_holder_for_roblox_publish() {
+    use glam::{Mat3, Vec3};
+    use rbx_dom_weak::types::{Color3uint8, Enum, Variant, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_core::math::Xform;
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let add_part = |doc: &mut Document, name: &str, pos: Vec3, size: Vec3, rgb: [u8; 3]| {
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(Xform { pos, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("Size", Variant::Vector3(Vector3::new(size.x, size.y, size.z)))
+                .with_property("Color", Variant::Color3uint8(Color3uint8::new(rgb[0], rgb[1], rgb[2]))),
+        )
+    };
+    let a = add_part(&mut doc, "WallA", Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 10.0, 1.0), [180, 160, 140]);
+    let b = add_part(&mut doc, "WallB", Vec3::new(5.0, 5.0, 5.0), Vec3::new(1.0, 10.0, 10.0), [140, 160, 180]);
+    let u = super::ops::doc_union(&mut doc, &[a, b]).expect("doc_union");
+
+    // Publish-path binary zstd round-trip.
+    let mut bytes = Vec::new();
+    doc.save_snapshot_async()
+        .encode_binary_zstd(&mut bytes)
+        .expect("zstd place encode");
+    let mut rt = Document::from_place_bytes(&bytes, "walls.rbxl".into()).expect("decode place");
+    let rt_u = rt
+        .dom
+        .descendants()
+        .find(|i| i.class == "UnionOperation")
+        .expect("UnionOperation present after publish round-trip")
+        .referent();
+
+    let holder = match rt.prop(rt_u, "SolidMeshHolder") {
+        Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => h,
+        other => panic!("expected non-empty SolidMeshHolder NetAssetRef, got {other:?}"),
+    };
+    assert_eq!(&holder.data()[..2], &[0x03, 0x01]);
+    assert_eq!(&holder.data()[14..23], b"SolidMesh");
+    let mesh = rustudio_core::mesh::parse(holder.data()).expect("SolidMeshHolder parses");
+    assert!(!mesh.positions.is_empty());
+    assert_eq!(mesh.colors.len(), mesh.positions.len());
+    assert!(
+        match rt.prop(rt_u, "MeshData2") {
+            None => true,
+            Some(Variant::SharedString(s)) => s.data().is_empty(),
+            _ => false,
+        },
+        "modern Studio union leaves MeshData2 empty"
+    );
+    assert_eq!(rt.prop(rt_u, "FormFactor"), Some(Variant::Enum(Enum::from_u32(3))));
+    assert_eq!(rt.prop(rt_u, "FluidFidelityInternal"), Some(Variant::Enum(Enum::from_u32(0))));
+    let phys = match rt.prop(rt_u, "PhysicalConfigData") {
+        Some(Variant::SharedString(s)) => s,
+        other => panic!("expected PhysicalConfigData SharedString, got {other:?}"),
+    };
+    assert!(rustudio_physics::physics_mesh::decode(phys.data()).is_ok());
+
+    // Separate still works after round-trip.
+    let sep = super::ops::doc_separate(&mut rt, &[rt_u]).expect("separate after round-trip");
+    assert_eq!(sep.len(), 2);
+}
