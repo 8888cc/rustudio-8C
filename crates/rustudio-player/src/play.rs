@@ -15586,4 +15586,39 @@ mod autoplay_sound_tests {
         );
         game.stop_play(&mut ());
     }
+
+    /// Direct realtime Play (`fixed_dt = None`, as on iOS or `RUSTUDIO_PLAY_WORKER=0`)
+    /// must keep `server_front()` / `shown_front()` balanced around
+    /// `before_async_physics`; otherwise `self.doc` and `other_doc` swap
+    /// backwards on frame 1 and panic in `Physics::set_client_movers`.
+    #[test]
+    fn realtime_direct_play_keeps_client_and_server_docs_aligned() {
+        let mut game = Game::new(None);
+        game.fixed_dt = None;
+        game.play_shows_client = true;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..12 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            // Allow async physics to complete between frames so pending_frame
+            // finishes and starts a fresh realtime frame every iteration.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let errs: Vec<&str> = game
+            .log
+            .iter()
+            .filter(|e| e.level == rustudio_core::log::Level::Error)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(errs.is_empty(), "direct realtime play must not swap server/client docs: {errs:?}");
+        assert_eq!(
+            game.run_luau(Side::Client, r#"assert(game.Players.LocalPlayer and game.Players.LocalPlayer.Character)"#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"assert(#game.Players:GetPlayers() == 1)"#),
+            None
+        );
+        game.stop_play(&mut ());
+    }
 }

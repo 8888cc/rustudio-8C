@@ -2619,8 +2619,10 @@ impl Game {
         // gameplay never triggers false frame-reuse/double-dt judder on
         // 16-25 ms frames; while steps outlast it, poll (0 ms wait) so the
         // viewport and UI stay smooth instead of stalling on every step.
-        let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() {
+        let join = if self.fixed_dt.is_some() {
             Join::Block
+        } else if textbox_edit || has_editor_edits {
+            Join::Upto(std::time::Duration::from_millis(250))
         } else if threaded.parallel_clients || threaded.worker_overrunning {
             Join::Poll
         } else {
@@ -2719,8 +2721,15 @@ impl Game {
                 threaded.submitted = Some(std::time::Instant::now());
                 // InputBegan was delivered while the last viewport drew.
                 // Give the following RenderStepped's pose and camera the
-                // next presentation slot instead of queueing it one deeper.
-                if !wait_for_publication || matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
+                // next presentation slot instead of queueing it one deeper,
+                // bounded in interactive Play so a slow worker cannot freeze
+                // the UI / Android main thread indefinitely.
+                let post_wait = if self.fixed_dt.is_some() {
+                    Join::Block
+                } else {
+                    Join::Upto(JOIN_BUDGET)
+                };
+                if !wait_for_publication || !matches!(threaded.receive(self, host, post_wait), Receive::Stopped) {
                     self.play_thread = Some(threaded);
                 }
             }
