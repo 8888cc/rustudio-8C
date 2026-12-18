@@ -525,13 +525,18 @@ impl Gui {
     }
 
     /// Cleanly releases keyboard focus on the active `TextBox` (e.g. when the
-    /// user dismisses the mobile OS soft keyboard with iOS "Done"), firing
-    /// `FocusLost(false, nil)` and `UserInputService.TextBoxFocusReleased`.
+    /// user dismisses the mobile OS soft keyboard with iOS "Done" or Android back),
+    /// firing `FocusLost(false, nil)` and `UserInputService.TextBoxFocusReleased`.
     pub fn blur_focus(&mut self, ctx: &egui::Context) {
+        ctx.output_mut(|o| {
+            o.ime = None;
+            o.mutable_text_under_cursor = false;
+        });
         let Some(f) = self.focus.take() else {
             self.clear_ime_focus();
             return;
         };
+        self.tb_script_focus = false;
         self.tb_cursor = -1;
         self.tb_sel = -1;
         self.tb_selecting = None;
@@ -3482,7 +3487,7 @@ impl Gui {
                                     self.tb_held_key = None;
                                     self.clear_pending_text();
                                     let mut sh = super::share();
-                                    sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
+                                    sh.tb_focus_click = Some((t.r, pos));
                                     sh.focus_events.push((t.r, true, false, Some((1, x, y))));
                                     sh.focus = Some(t.r);
                                     sh.tb_cursor.insert(t.r, self.tb_cursor);
@@ -4218,7 +4223,7 @@ impl Gui {
                             self.tb_held_key = None;
                             self.clear_pending_text();
                             let mut sh = super::share();
-                            sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
+                            sh.tb_focus_click = Some((t.r, pos));
                             sh.focus_events.push((t.r, true, false, Some((b, x, y))));
                             sh.focus = Some(t.r);
                             sh.tb_cursor.insert(t.r, self.tb_cursor);
@@ -4796,15 +4801,30 @@ impl Gui {
             self.clear_ime_focus();
             return false;
         };
-        if !doc.exists(f) || in_hidden_core(f) {
+        let doc_exists = doc.exists(f);
+        let hidden_now = !doc_exists
+            || in_hidden_core(f)
+            || !crate::runtime::domains::gui_input::gui_is_effectively_visible(doc, f, false);
+        if hidden_now {
             self.focus = None;
+            self.tb_script_focus = false;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
             self.clear_pending_text();
             self.clear_ime_focus();
+            ctx.output_mut(|o| {
+                o.ime = None;
+                o.mutable_text_under_cursor = false;
+            });
             let mut sh = super::share();
+            if doc_exists {
+                let ev = (f, false, false, None);
+                sh.focus_events.push(ev);
+                #[cfg(test)]
+                self.test_focus_events.push(ev);
+            }
             sh.focus = None;
             sh.tb_cursor.insert(f, -1);
             sh.tb_sel.insert(f, -1);
@@ -9825,5 +9845,59 @@ mod image_waiter_tests {
         let (t6, _) = type_char(&mut gui, &d, "!");
         assert_eq!(t6, "abcd!");
         assert_eq!(gui.tb_cursor, 6);
+    }
+
+    #[test]
+    fn blur_focus_and_hiding_chat_parent_clear_ime_output() {
+        let mut d = Document::new_place();
+        let sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui"));
+        let chat_frame = d.insert(
+            sg,
+            InstanceBuilder::new("Frame").with_property("Visible", true),
+        );
+        let tb = d.insert(
+            chat_frame,
+            InstanceBuilder::new("TextBox")
+                .with_property("Text", "hi")
+                .with_property("Visible", true)
+                .with_property("TextEditable", true),
+        );
+        let mut gui = Gui::default();
+        gui.focus = Some(tb);
+        gui.tb_cursor = 3;
+
+        let ctx = egui::Context::default();
+        // Frame 1: focused visible TextBox emits PlatformOutput::ime, and calling
+        // blur_focus later in the same frame must clear o.ime so Android/iOS IME
+        // sync cannot immediately re-open the soft keyboard.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            assert!(gui.keyboard(&ctx, &d));
+            assert!(ctx.output(|o| o.ime.is_some()));
+            gui.blur_focus(&ctx);
+            assert!(gui.focus.is_none());
+            assert!(ctx.output(|o| o.ime.is_none()));
+        });
+        out.textures_delta.clear();
+        assert!(out.platform_output.ime.is_none());
+
+        // Frame 2: closing/hiding the chat container while TextBox is focused must
+        // blur focus, queue FocusLost, and keep PlatformOutput::ime cleared.
+        gui.focus = Some(tb);
+        gui.tb_cursor = 3;
+        gui.test_focus_events.clear();
+        d.set_prop_live(chat_frame, rbx_dom_weak::ustr("Visible"), Variant::Bool(false));
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            assert!(!gui.keyboard(&ctx, &d));
+        });
+        out2.textures_delta.clear();
+        assert!(gui.focus.is_none());
+        assert!(out2.platform_output.ime.is_none());
+        assert!(
+            gui.test_focus_events
+                .iter()
+                .any(|&(r, gained, enter, _)| r == tb && !gained && !enter),
+            "hiding focused TextBox parent must queue FocusLost, got {:?}",
+            gui.test_focus_events
+        );
     }
 }

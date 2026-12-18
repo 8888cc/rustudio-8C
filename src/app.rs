@@ -7535,19 +7535,44 @@ impl RustudioApp {
             ctx.content_rect()
         };
         ed.virtual_mouse.show_with_pill_bounds(&ctx, ctx.content_rect(), vm_kb_open, pill_bounds);
-        // Handle external OS soft-keyboard dismiss (e.g. iOS Safari Done ✓)
-        // for focused Roblox TextBoxes and Edit-mode inline GUI text edits,
-        // without interfering with egui TextEdits inside panels/drawers.
-        if (ed.game.gui.focus.is_some() || ed.gui_gizmo.inline_text.is_some())
-            && !ctx.egui_wants_keyboard_input()
-        {
-            if ed.game.gui.focus_age_secs(&ctx) <= 0.25 {
+        // Handle external OS soft-keyboard dismiss (e.g. Android back/chevron or
+        // iOS Safari Done ✓) for focused Roblox TextBoxes (both the main viewport
+        // and multi-window Play client viewports) and Edit-mode inline GUI text
+        // edits, without interfering with egui TextEdits inside panels/drawers.
+        let main_tb_focused = ed.game.gui.focus.is_some();
+        let client_tb_focused = ed
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|s| s.client_windows.iter().any(|w| w.gui.focus.is_some()));
+        let inline_tb_focused = ed.gui_gizmo.inline_text.is_some();
+        if (main_tb_focused || client_tb_focused || inline_tb_focused) && !ctx.text_edit_focused() {
+            let mut min_age = f64::INFINITY;
+            if main_tb_focused || inline_tb_focused {
+                min_age = min_age.min(ed.game.gui.focus_age_secs(&ctx));
+            }
+            if let Some(s) = ed.game.play.as_ref() {
+                for w in &s.client_windows {
+                    if w.gui.focus.is_some() {
+                        min_age = min_age.min(w.gui.focus_age_secs(&ctx));
+                    }
+                }
+            }
+            if min_age <= 0.25 {
                 let _ = crate::android_bridge::take_input_blurred();
             } else if crate::android_bridge::take_input_blurred() {
-                if ed.gui_gizmo.inline_text.is_some() {
+                if inline_tb_focused {
                     ed.finish_inline_text(true);
-                } else {
+                }
+                if main_tb_focused {
                     ed.game.gui.blur_focus(&ctx);
+                }
+                if let Some(s) = ed.game.play.as_mut() {
+                    for w in &mut s.client_windows {
+                        if w.gui.focus.is_some() {
+                            w.gui.blur_focus(&ctx);
+                        }
+                    }
                 }
             }
         }
@@ -7560,13 +7585,29 @@ impl RustudioApp {
             let inline_target = (!playing)
                 .then(|| ed.gui_gizmo.inline_text.as_ref().map(|e| e.r))
                 .flatten();
-            let (single, double) = ed.game.gui.web_text_hit_rects(
+            let (mut single, mut double) = ed.game.gui.web_text_hit_rects(
                 &ed.game.doc,
                 &ctx,
                 ed.hud.viewport_layer,
                 playing,
                 inline_target,
             );
+            if playing {
+                if let Some(s) = ed.game.play.as_ref().filter(|s| s.multi_window) {
+                    let target_idx = s.focused_client.unwrap_or(0);
+                    if let Some(w) = s.client_windows.get(target_idx) {
+                        let (cs, cd) = w.gui.web_text_hit_rects(
+                            &w.doc,
+                            &ctx,
+                            ed.hud.viewport_layer,
+                            true,
+                            None,
+                        );
+                        single.extend(cs);
+                        double.extend(cd);
+                    }
+                }
+            }
             crate::android_bridge::sync_web_text_rects(&single, &double);
         } else {
             crate::android_bridge::sync_web_text_rects(&[], &[]);

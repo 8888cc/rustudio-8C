@@ -386,19 +386,29 @@ impl Game {
         d
     }
 
-    /// Touch mode: Play on a simulated touch device without a mouse (phones,
-    /// tablets, the TV), or natively on a real mobile touchscreen.
-    pub fn touch_mode(&self) -> bool {
+    /// Touch mode for a Client viewport (including multi-window `ClientWindowState`
+    /// viewports where `s.showing == Side::Server`).
+    pub fn client_touch_mode(&self) -> bool {
         let sim_touch = self
             .device
             .as_ref()
             .map(|v| v.device.flags())
             .is_some_and(|f| f.touch && !f.mouse);
         (sim_touch || self.native_touch_mode())
-            && self.play.as_ref().is_some_and(|s| {
-                s.mode == rustudio_engine::runtime::RunMode::Play
-                    && s.showing == rustudio_engine::runtime::Side::Client
-            })
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Play)
+    }
+
+    /// Touch mode: Play on a simulated touch device without a mouse (phones,
+    /// tablets, the TV), or natively on a real mobile touchscreen.
+    pub fn touch_mode(&self) -> bool {
+        self.client_touch_mode()
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client)
     }
 
     /// The device screen's centre and extent in GUI coordinates (the

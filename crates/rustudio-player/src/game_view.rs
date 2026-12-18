@@ -6454,7 +6454,9 @@ impl Game {
         }
 
         // 3. Draw this Client's ScreenGuis / CoreGui / BillboardGuis / SurfaceGuis & handle GUI input.
-        let touch_mode = self.touch_mode();
+        // Client windows always render a Client view even while `s.showing == Side::Server`
+        // in multi-window Play Solo / multi-client sessions.
+        let touch_mode = self.client_touch_mode();
         let native_touch = self.native_touch_mode();
         let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
         let vm_holding_lmb = vm_active && ctx.input(|i| i.pointer.primary_down());
@@ -7951,6 +7953,9 @@ mod decal_tests {
         {
             let s = game.play.as_mut().expect("play session");
             s.multi_window = true;
+            // Real multi-window Play Solo keeps `s.showing == Side::Server` on
+            // the main viewport while the Client renders in `client_windows[0]`.
+            s.showing = rustudio_engine::runtime::Side::Server;
             s.focused_client = Some(0);
             s.client_windows = vec![crate::play::ClientWindowState::new(1, "Client".to_string())];
         }

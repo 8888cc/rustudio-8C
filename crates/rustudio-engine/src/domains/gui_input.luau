@@ -1093,9 +1093,10 @@ local function gain(box, click_pos, from_ui)
     cursor[box] = target
     selstart[box] = -1
     -- For UI-initiated clicks that did not clear the box, the UI already set its
-    -- local caret from click_pos and may already have typed ahead of this tick;
-    -- pushing target back via sync_tb_sel would clobber that newer caret.
-    if not from_ui or cleared or click_pos == nil then
+    -- local caret from click_pos (or 1 when empty) and may already have typed
+    -- ahead of this tick; pushing target back via sync_tb_sel would clobber that
+    -- newer caret.
+    if not from_ui or cleared then
         G.sync_tb_sel(box, target, -1)
     end
     if old_c ~= target then changed(box, "CursorPosition") end

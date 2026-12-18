@@ -569,9 +569,10 @@ pub fn sync_ios_keyboard_and_selection(ctx: &eframe::egui::Context, lift_delta: 
     let blurred = ffi_blurred || std::mem::take(&mut st.pending_blur);
     if blurred {
         let applied = st.shown
-            && st
-                .shown_at
-                .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450));
+            && (!wants_ime
+                || st
+                    .shown_at
+                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450)));
         if applied {
             st.shown = false;
             st.shown_at = None;
@@ -819,7 +820,8 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
     let blurred = ffi_blurred || std::mem::take(&mut st.pending_blur);
     if blurred {
         let applied = st.shown
-            && st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450));
+            && (!wants_ime
+                || st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450)));
         rustudio_core::android_telemetry::push(
             "ime",
             &format!(
