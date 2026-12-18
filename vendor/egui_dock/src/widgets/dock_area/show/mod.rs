@@ -239,7 +239,7 @@ fn adjust_same_axis_subtree<Tab>(
 /// Move a split's divider toward `target_mid` while keeping non-adjacent
 /// same-orientation sibling dividers at their existing screen positions until
 /// an adjacent pane reaches its minimum size.
-fn resize_split_preserving_siblings<Tab>(
+pub fn resize_split_preserving_siblings<Tab>(
     tree: &mut crate::Tree<Tab>,
     node: NodeIndex,
     is_horizontal: bool,
@@ -953,16 +953,55 @@ impl<Tab> DockArea<'_, Tab> {
                 // shrunk fast.
                 let range = rect.max.dim_point - rect.min.dim_point;
                 if range > 0.0 {
-                    let drag_delta = if notch_dragged {
-                        notch_response.as_ref().unwrap().drag_delta()
+                    let active_drag_resp = if notch_dragged {
+                        notch_response.as_ref()
+                    } else if response.dragged() {
+                        Some(&response)
                     } else {
-                        response.drag_delta()
+                        None
                     };
-                    let delta = arrow_key_offset.unwrap_or(drag_delta).dim_point;
-                    if response.double_clicked() {
+                    if let Some(arrow_offset) = arrow_key_offset {
+                        if arrow_offset.dim_point != 0.0 {
+                            pending_target_mid = Some((is_horiz, midpoint + arrow_offset.dim_point));
+                        }
+                    } else if response.double_clicked() {
                         pending_target_mid = Some((is_horiz, rect.min.dim_point + range * 0.5));
-                    } else if delta != 0.0 {
-                        pending_target_mid = Some((is_horiz, midpoint + delta));
+                    } else if let Some(drag_resp) = active_drag_resp {
+                        let drag_key = self
+                            .id
+                            .with(("separator_drag_offset", path.surface, path.node));
+                        let drag_started = drag_resp.drag_started();
+                        if let Some(pointer_pos) = drag_resp
+                            .interact_pointer_pos()
+                            .or_else(|| ui.ctx().pointer_interact_pos())
+                        {
+                            let grab_offset = if drag_started {
+                                let origin = ui
+                                    .input(|i| i.pointer.press_origin())
+                                    .unwrap_or(pointer_pos);
+                                let offset = midpoint - origin.dim_point;
+                                ui.ctx().data_mut(|d| d.insert_temp(drag_key, offset));
+                                if (pointer_pos.dim_point - origin.dim_point).abs() > 0.0 {
+                                    Some(offset)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(
+                                    ui.ctx()
+                                        .data(|d| d.get_temp::<f32>(drag_key))
+                                        .unwrap_or(0.0),
+                                )
+                            };
+                            if let Some(offset) = grab_offset {
+                                pending_target_mid = Some((is_horiz, pointer_pos.dim_point + offset));
+                            }
+                        } else if !drag_started {
+                            let delta = drag_resp.drag_delta().dim_point;
+                            if delta != 0.0 {
+                                pending_target_mid = Some((is_horiz, midpoint + delta));
+                            }
+                        }
                     }
                 }
             }
@@ -1307,5 +1346,168 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(stale_hit, Some(false));
+    }
+
+    #[test]
+    fn separator_touch_drag_after_far_right_tap_does_not_jump_left() {
+        let mut dock = DockState::new(vec!["Viewport"]);
+        let _ = dock
+            .main_surface_mut()
+            .split_right(NodeIndex::root(), 0.65, vec!["Properties"]);
+        let ctx = Context::default();
+
+        let run = |dock: &mut DockState<&'static str>, events: Vec<egui::Event>| {
+            let mut vp_rect = None;
+            let mut nh = None;
+            let mut ch = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let mut style = Style::from_egui(ui.style().as_ref());
+                        style.separator.width = 4.0;
+                        style.separator.extra_interact_width = 5.0;
+                        style.separator.extra = 175.0;
+                        DockArea::new(dock).style(style).show_inside(
+                            ui,
+                            &mut MeasureViewer {
+                                viewport_rect: &mut vp_rect,
+                                notch_hit_during_leaf: &mut nh,
+                                center_hit_during_leaf: &mut ch,
+                            },
+                        );
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        let sep_mid = |dock: &DockState<&'static str>| -> f32 {
+            match &dock.main_surface()[NodeIndex::root()] {
+                Node::Horizontal(s) => s.rect.min.x + s.rect.width() * s.fraction,
+                other => panic!("expected horizontal root, got {other:?}"),
+            }
+        };
+
+        // Initial layout pass.
+        run(&mut dock, vec![]);
+        let initial_mid = sep_mid(&dock);
+        assert!((initial_mid - 650.0).abs() <= 1.0, "initial mid={initial_mid}");
+
+        // Simulate tapping the far-right rail at x=980 WITHOUT PointerGone
+        // (matching iOS/Android where PointerGone is stripped to preserve touch hover).
+        let rail_pos = Pos2::new(980.0, 250.0);
+        run(
+            &mut dock,
+            vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: rail_pos,
+                    force: None,
+                },
+                egui::Event::PointerMoved(rail_pos),
+                egui::Event::PointerButton {
+                    pos: rail_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run(
+            &mut dock,
+            vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::End,
+                    pos: rail_pos,
+                    force: None,
+                },
+                egui::Event::PointerButton {
+                    pos: rail_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        // Touch down on the separator notch (6px right of center). Must NOT jump left!
+        let grab_pos = Pos2::new(656.0, 250.0);
+        run(
+            &mut dock,
+            vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::Start,
+                    pos: grab_pos,
+                    force: None,
+                },
+                egui::Event::PointerMoved(grab_pos),
+                egui::Event::PointerButton {
+                    pos: grab_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mid_after_press = sep_mid(&dock);
+        assert!(
+            (mid_after_press - 650.0).abs() <= 1.0,
+            "touch-down on separator must not jump left from previous tap: mid={mid_after_press}"
+        );
+
+        // Drag 100px left -> separator tracks 1:1 to 550px.
+        let drag_left = Pos2::new(556.0, 250.0);
+        run(
+            &mut dock,
+            vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::Move,
+                    pos: drag_left,
+                    force: None,
+                },
+                egui::Event::PointerMoved(drag_left),
+            ],
+        );
+        let mid_after_left = sep_mid(&dock);
+        assert!(
+            (mid_after_left - 550.0).abs() <= 1.0,
+            "separator should move 1:1 to 550, got {mid_after_left}"
+        );
+
+        // Drag far right past the 175px minimum (clamp at 825), then pull back slightly
+        // to 920 (still past clamp): separator must stay at 825 instead of drifting left.
+        let past_clamp = Pos2::new(980.0, 250.0);
+        run(&mut dock, vec![egui::Event::PointerMoved(past_clamp)]);
+        assert!((sep_mid(&dock) - 825.0).abs() <= 1.0);
+
+        let still_past_clamp = Pos2::new(920.0, 250.0);
+        run(&mut dock, vec![egui::Event::PointerMoved(still_past_clamp)]);
+        assert!(
+            (sep_mid(&dock) - 825.0).abs() <= 1.0,
+            "reversing while still past clamp must not detach separator left, got {}",
+            sep_mid(&dock)
+        );
+
+        // Drag back inside valid range to x=706 -> separator aligns cleanly to 700.
+        let back_inside = Pos2::new(706.0, 250.0);
+        run(&mut dock, vec![egui::Event::PointerMoved(back_inside)]);
+        assert!(
+            (sep_mid(&dock) - 700.0).abs() <= 1.0,
+            "separator should re-align cleanly to 700, got {}",
+            sep_mid(&dock)
+        );
     }
 }

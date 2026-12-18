@@ -12,7 +12,7 @@ mod tab_removal;
 pub use allowed_splits::AllowedSplits;
 pub use show::{
     SEPARATOR_DRAG_STATE_ID, SEPARATOR_HIT_RECTS_ID, is_dragging_separator, point_hits_separator,
-    separator_hit_rects,
+    resize_split_preserving_siblings, separator_hit_rects,
 };
 use egui::{Id, Modifiers, emath::*};
 use tab_removal::TabRemoval;

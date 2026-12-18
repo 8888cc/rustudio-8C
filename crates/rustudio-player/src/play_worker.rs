@@ -864,6 +864,7 @@ struct ClientWindowFrame {
     topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     flashes: Vec<Flash>,
     has_character: bool,
+    tb_ack_seq: u64,
 }
 
 #[derive(Default)]
@@ -903,6 +904,7 @@ struct Presentation {
     /// Roblox's CoreScripts started on the worker's client (Escape and the
     /// Play chrome then belong to them, not rustudio's own menu).
     core_scripts_active: bool,
+    tb_ack_seq: u64,
 }
 
 enum PublishedFrame {
@@ -1137,6 +1139,7 @@ impl Input {
                     win.pending_mouse_moved = false;
                     win.pending_mouse_move_processed = false;
                     win.pending_uis_mouse.clear();
+                    win.pending_touch_input.clear();
                     win.pending_wheel.clear();
                     win.pending_wheel_processed = false;
                     win.pending_key_taps.clear();
@@ -1153,6 +1156,7 @@ impl Input {
                 mouse_moved,
                 mouse_move_processed,
                 mouse_buttons,
+                touch_input,
                 wheel,
                 wheel_processed,
                 key_taps,
@@ -1175,6 +1179,7 @@ impl Input {
                     std::mem::take(&mut win.pending_mouse_moved),
                     std::mem::take(&mut win.pending_mouse_move_processed),
                     std::mem::take(&mut win.pending_uis_mouse),
+                    std::mem::take(&mut win.pending_touch_input),
                     std::mem::take(&mut win.pending_wheel),
                     std::mem::take(&mut win.pending_wheel_processed),
                     std::mem::take(&mut win.pending_key_taps),
@@ -1190,6 +1195,7 @@ impl Input {
                     glam::Vec2::ZERO,
                     false,
                     false,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     false,
@@ -1216,7 +1222,7 @@ impl Input {
                 mouse_moved,
                 mouse_move_processed,
                 mouse_buttons,
-                touch_input: Vec::new(),
+                touch_input,
                 wheel,
                 wheel_processed,
                 menu_open: p.menu_open,
@@ -1351,6 +1357,7 @@ impl Input {
                 s.mouse_moved |= self.mouse_moved;
                 s.mouse_move_processed |= self.mouse_move_processed;
                 p.uis_mouse.extend(self.mouse_buttons);
+                p.touch_input.extend(self.touch_input);
                 s.wheel.extend(self.wheel);
                 s.wheel_processed |= self.wheel_processed;
                 p.menu_open = self.menu_open;
@@ -1610,6 +1617,7 @@ impl Publication {
                 close_done,
                 core_scripts_active,
                 flashes,
+                tb_ack_seq,
                 view,
                 snapshot,
             ) = {
@@ -1692,6 +1700,7 @@ impl Publication {
                     s.close_done,
                     s.game.core_scripts_active,
                     s.game.flashes.clone(),
+                    s.game.tb_ack_seq,
                     view,
                     snapshot,
                 )
@@ -1726,6 +1735,7 @@ impl Publication {
                                 .and_then(|c| c.world.as_ref())
                                 .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset));
                             let fl = s.game.flashes.clone();
+                            let win_tb_ack_seq = s.game.tb_ack_seq;
                             let src = sources.clients.entry(client_id).or_default();
                             let needs_snapshot = s.bg_stepped || !src.has_captured();
                             let map_ref = &s.map.s2c;
@@ -1755,6 +1765,7 @@ impl Publication {
                                     topbar_inset,
                                     flashes: fl,
                                     has_character,
+                                    tb_ack_seq: win_tb_ack_seq,
                                 });
                             }
                         }
@@ -1786,6 +1797,7 @@ impl Publication {
                 close_done,
                 core_scripts_active,
                 flashes,
+                tb_ack_seq,
             })
         };
         Self {
@@ -1837,6 +1849,7 @@ impl Publication {
                 game.cam = camera;
             }
             let _ = game.doc.marks_for(Reader::RenderSnapshot);
+            game.gui.ack_textbox_edit(frame.tb_ack_seq, &game.doc);
             replaced
         } else {
             None
@@ -1885,6 +1898,7 @@ impl Publication {
                         }
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
                         rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                        win.gui.ack_textbox_edit(cf.tb_ack_seq, &win.doc);
                     }
                     win.mouse_behavior = cf.mouse_behavior;
                     win.mouse_icon = cf.mouse_icon;
@@ -2619,8 +2633,10 @@ impl Game {
         // gameplay never triggers false frame-reuse/double-dt judder on
         // 16-25 ms frames; while steps outlast it, poll (0 ms wait) so the
         // viewport and UI stay smooth instead of stalling on every step.
-        let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() {
+        let join = if self.fixed_dt.is_some() {
             Join::Block
+        } else if textbox_edit || has_editor_edits {
+            Join::Upto(std::time::Duration::from_millis(250))
         } else if threaded.parallel_clients || threaded.worker_overrunning {
             Join::Poll
         } else {
@@ -2719,8 +2735,15 @@ impl Game {
                 threaded.submitted = Some(std::time::Instant::now());
                 // InputBegan was delivered while the last viewport drew.
                 // Give the following RenderStepped's pose and camera the
-                // next presentation slot instead of queueing it one deeper.
-                if !wait_for_publication || matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
+                // next presentation slot instead of queueing it one deeper,
+                // bounded in interactive Play so a slow worker cannot freeze
+                // the UI / Android main thread indefinitely.
+                let post_wait = if self.fixed_dt.is_some() {
+                    Join::Block
+                } else {
+                    Join::Upto(JOIN_BUDGET)
+                };
+                if !wait_for_publication || !matches!(threaded.receive(self, host, post_wait), Receive::Stopped) {
                     self.play_thread = Some(threaded);
                 }
             }
@@ -2812,6 +2835,7 @@ impl ThreadedPlay {
                 .expect("client publications arrive in order");
             rustudio_engine::gui::alias_styled_doc(main.doc.id, src_doc_id);
             let _ = main.doc.marks_for(Reader::RenderSnapshot);
+            main.gui.ack_textbox_edit(frame.tb_ack_seq, &main.doc);
             if let Some((old_doc, _)) = replaced {
                 egui_wgpu::prewarm::drop_later(old_doc);
             }
@@ -2903,7 +2927,8 @@ impl ThreadedPlay {
                         .then(|| std::mem::take(&mut win.pending_gui_layout));
                     if is_focused {
                         let kb = win.pending_keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
-                        let (mo, me, st, rst, lv, ti) = target_menu.unwrap_or_default();
+                        let (mo, me, st, rst, lv, mut ti) = target_menu.unwrap_or_default();
+                        ti.extend(std::mem::take(&mut win.pending_touch_input));
                         Some(ClientInputFrame {
                             keyboard: kb,
                             phys: win.phys.clone(),
@@ -2945,6 +2970,7 @@ impl ThreadedPlay {
                         win.pending_mouse_moved = false;
                         win.pending_mouse_move_processed = false;
                         win.pending_uis_mouse.clear();
+                        win.pending_touch_input.clear();
                         win.pending_wheel.clear();
                         win.pending_wheel_processed = false;
                         win.pending_key_taps.clear();
@@ -3115,6 +3141,7 @@ impl ThreadedPlay {
                             }
                             let _ = win.doc.marks_for(Reader::RenderSnapshot);
                             rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                            win.gui.ack_textbox_edit(frame.tb_ack_seq, &win.doc);
                         }
                         win.mouse_behavior = frame.mouse_behavior;
                         win.mouse_icon = frame.mouse_icon;

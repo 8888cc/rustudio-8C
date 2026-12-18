@@ -1013,10 +1013,14 @@ impl Game {
                     view.applied_freefall = Some((body, freefall));
                 }
             }
-            let want_art = matches!(state_after, State::Ragdoll | State::Physics);
+            let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
+                && super::hum_glue::has_disabled_rig_joint_in_doc(&self.doc, model, root);
+            let want_art = matches!(state_after, State::Ragdoll | State::Physics)
+                || (state_after == State::PlatformStanding && disabled_rig_joint);
             let is_art = s.physics.is_humanoid_articulated(model);
             if want_art {
-                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, state_after == State::Ragdoll);
+                let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
+                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
             } else if is_art {
                 let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
                 if let Some((rxf, v_avg)) = recoupled {
@@ -1754,6 +1758,94 @@ mod tests {
                 "#
             ),
             None
+        );
+    }
+
+    /// A timed knockdown ragdoll using `Humanoid.PlatformStand = true` plus
+    /// disabled `Motor6D`s and `BallSocketConstraint`s must articulate the
+    /// character into multi-body physics, preserve script-set limb `CanCollide`,
+    /// and re-couple cleanly when `PlatformStand` ends.
+    #[test]
+    fn platform_stand_ragdoll_articulates_and_preserves_limb_collision() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local pl = game:GetService("Players"):GetPlayers()[1]
+                    local ch = pl.Character
+                    local hum = ch:FindFirstChildOfClass("Humanoid")
+                    local torso = ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso")
+                    local arm = ch:FindFirstChild("Left Arm") or ch:FindFirstChild("LeftUpperArm")
+                    assert(hum and torso and arm, "missing player character parts")
+                    hum.RequiresNeck = false
+                    local disabled = {}
+                    for _, d in ipairs(ch:GetDescendants()) do
+                        if d:IsA("Motor6D") and d.Part0 ~= ch.PrimaryPart and d.Part1 ~= ch.PrimaryPart then
+                            d.Enabled = false
+                            table.insert(disabled, d)
+                            local a0 = Instance.new("Attachment")
+                            a0.CFrame = d.C0
+                            a0.Parent = d.Part0
+                            local a1 = Instance.new("Attachment")
+                            a1.CFrame = d.C1
+                            a1.Parent = d.Part1
+                            local bs = Instance.new("BallSocketConstraint")
+                            bs.Attachment0 = a0
+                            bs.Attachment1 = a1
+                            bs.Parent = d.Part0
+                        elseif d:IsA("AnimationConstraint") then
+                            d.Enabled = false
+                            table.insert(disabled, d)
+                        end
+                    end
+                    assert(#disabled > 0, "expected at least one rig joint to disable")
+                    arm.CanCollide = true
+                    hum.PlatformStand = true
+                    _G.kd = { ch = ch, hum = hum, arm = arm, disabled = disabled }
+                "#
+            ),
+            None
+        );
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let model = game
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .map(|c| c.model)
+            .expect("player character");
+        assert!(
+            game.play.as_ref().unwrap().physics.is_humanoid_articulated(model),
+            "PlatformStand with disabled rig joints must articulate the character (state={:?})",
+            game.play.as_ref().unwrap().character.as_ref().map(|c| c.state)
+        );
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    assert(_G.kd.arm.CanCollide == true, "ragdoll limb CanCollide must be preserved")
+                    for _, d in ipairs(_G.kd.disabled) do
+                        d.Enabled = true
+                    end
+                    _G.kd.hum.PlatformStand = false
+                "#
+            ),
+            None
+        );
+        for _ in 0..15 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(
+            !game.play.as_ref().unwrap().physics.is_humanoid_articulated(model),
+            "character must re-couple when PlatformStand ends and joints re-enable"
         );
     }
 

@@ -906,23 +906,25 @@ pub fn is_archivable(inst: &rbx_dom_weak::Instance) -> bool {
     !matches!(inst.properties.get(&arch_lower), Some(Variant::Bool(false)))
 }
 
-/// True when a `PartOperation` has an older Rustudio-generated `MeshData2`
-/// (`CSGMDL` v5 with `nt == 0`, no tangents) and no modern `SolidMeshHolder`
-/// or cloud `AssetId`/`Content`. Upgrading it on serialization lets existing
-/// places publish cleanly to Roblox without rebuilding every union.
-fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
+/// Returns the legacy `MeshData2` bytes when a `PartOperation` has an older
+/// Rustudio-generated `MeshData2` (`CSGMDL` v5 with `nt == 0`, no tangents)
+/// and no modern `SolidMeshHolder` or cloud `AssetId`/`Content`.
+///
+/// Roblox's CSGMDL v5 mesh validation strictly rejects `nt == 0`
+/// and wipes the mesh to 0 vertices (completely invisible in-game).
+pub fn legacy_no_tangent_mesh_data2(inst: &rbx_dom_weak::Instance) -> Option<&[u8]> {
     if !matches!(
         inst.class.as_str(),
         "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
     ) {
-        return false;
+        return None;
     }
     let has_holder = matches!(
         inst.properties.get(&crate::ukey!("SolidMeshHolder")),
         Some(Variant::NetAssetRef(h)) if !h.data().is_empty()
     );
     if has_holder {
-        return false;
+        return None;
     }
     let has_cloud = [
         crate::ukey!("AssetId"),
@@ -932,12 +934,18 @@ fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
     .into_iter()
     .any(|k| content_string(inst.properties.get(&k).cloned()).is_some());
     if has_cloud {
-        return false;
+        return None;
     }
-    matches!(
-        inst.properties.get(&crate::ukey!("MeshData2")),
-        Some(Variant::SharedString(s)) if crate::mesh::csgmdl_missing_tangents(s.data())
-    )
+    let bytes: &[u8] = match inst.properties.get(&crate::ukey!("MeshData2"))? {
+        Variant::SharedString(s) => s.data(),
+        Variant::BinaryString(b) => b.as_ref(),
+        _ => return None,
+    };
+    crate::mesh::csgmdl_missing_tangents(bytes).then_some(bytes)
+}
+
+fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
+    legacy_no_tangent_mesh_data2(inst).is_some()
 }
 
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
@@ -1022,9 +1030,14 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         }
     }
     if !upgrade_unions.is_empty() {
+        #[derive(Clone)]
+        enum UpgradedUnion {
+            Holder(rbx_dom_weak::types::NetAssetRef),
+            MeshData2(rbx_dom_weak::types::SharedString),
+        }
         let mut upgraded_cache: std::collections::HashMap<
             rbx_dom_weak::types::SharedStringHash,
-            rbx_dom_weak::types::NetAssetRef,
+            UpgradedUnion,
         > = std::collections::HashMap::new();
         let md2_key = crate::ukey!("MeshData2");
         let holder_key = crate::ukey!("SolidMeshHolder");
@@ -1034,23 +1047,41 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         for r in upgrade_unions {
             let Some(&mapped) = map.get(&r) else { continue };
             let Some(inst) = clean.get_by_ref_mut(mapped) else { continue };
-            let Some(Variant::SharedString(s)) = inst.properties.get(&md2_key) else {
-                continue;
+            let (hash, bytes) = match inst.properties.get(&md2_key) {
+                Some(Variant::SharedString(s)) => (s.hash(), s.data().to_vec()),
+                Some(Variant::BinaryString(b)) => {
+                    let s = rbx_dom_weak::types::SharedString::new(AsRef::<[u8]>::as_ref(b).to_vec());
+                    (s.hash(), s.data().to_vec())
+                }
+                _ => continue,
             };
-            let hash = s.hash();
-            let holder = if let Some(cached) = upgraded_cache.get(&hash) {
+            let upgraded = if let Some(cached) = upgraded_cache.get(&hash) {
                 cached.clone()
             } else {
-                let Ok(parsed) = crate::mesh::parse(s.data()) else { continue };
-                let Ok(bytes) = crate::mesh::encode_solid_mesh_holder_from_mesh(&parsed) else {
+                let Ok(parsed) = crate::mesh::parse(&bytes) else { continue };
+                // Prefer modern SolidMeshHolder when the mesh is strictly closed
+                // 2-manifold; otherwise fall back to tangent-complete
+                // CSGMDL v5 so Roblox doesn't substitute a 1x1x1 cube.
+                let next = if let Ok(holder_bytes) = crate::mesh::encode_solid_mesh_holder_from_mesh(&parsed) {
+                    UpgradedUnion::Holder(rbx_dom_weak::types::NetAssetRef::new(holder_bytes))
+                } else if let Ok(csgmdl_bytes) = crate::mesh::encode_csgmdl_v5_from_mesh(&parsed) {
+                    UpgradedUnion::MeshData2(rbx_dom_weak::types::SharedString::new(csgmdl_bytes))
+                } else {
                     continue;
                 };
-                let net = rbx_dom_weak::types::NetAssetRef::new(bytes);
-                upgraded_cache.insert(hash, net.clone());
-                net
+                upgraded_cache.insert(hash, next.clone());
+                next
             };
-            inst.properties.insert(holder_key, Variant::NetAssetRef(holder));
-            inst.properties.remove(&md2_key);
+            match upgraded {
+                UpgradedUnion::Holder(holder) => {
+                    inst.properties.insert(holder_key, Variant::NetAssetRef(holder));
+                    inst.properties.remove(&md2_key);
+                }
+                UpgradedUnion::MeshData2(repaired) => {
+                    inst.properties.insert(md2_key, Variant::SharedString(repaired));
+                    inst.properties.remove(&holder_key);
+                }
+            }
             if !inst.properties.contains_key(&ff_key) {
                 inst.properties
                     .insert(ff_key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
@@ -10152,9 +10183,10 @@ mod spill_tests {
 
     #[test]
     fn serialization_upgrades_legacy_no_tangent_unions_to_solid_mesh_holder() {
-        use rbx_dom_weak::types::{ContentId, SharedString};
+        use rbx_dom_weak::types::{BinaryString, ContentId, SharedString};
 
-        let make_csgmdl = |with_tangents: bool| -> Vec<u8> {
+        let make_csgmdl = |verts: &[[f32; 3]], indices: &[u32], with_tangents: bool| -> Vec<u8> {
+            let n = verts.len() as u16;
             let mut b = b"CSGMDL".to_vec();
             b.extend(5u32.to_le_bytes());
             let mut x: u32 = 1337;
@@ -10166,31 +10198,35 @@ mod spill_tests {
             for (i, v) in b.iter_mut().enumerate() {
                 *v ^= key[i % key.len()];
             }
-            b.extend(3u16.to_le_bytes()); // positions
-            for v in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0] {
-                b.extend(v.to_le_bytes());
+            b.extend(n.to_le_bytes()); // positions
+            for p in verts {
+                for v in p {
+                    b.extend(v.to_le_bytes());
+                }
             }
-            b.extend(3u16.to_le_bytes()); // normals
-            b.extend((3u32 * 6).to_le_bytes());
-            for _ in 0..3 {
+            b.extend(n.to_le_bytes()); // normals
+            b.extend((n as u32 * 6).to_le_bytes());
+            for _ in 0..n {
                 for q in [0x7fffu16, 0x7fffu16, 0xfffeu16] {
                     b.extend(q.to_le_bytes());
                 }
             }
-            b.extend(3u16.to_le_bytes()); // colors
-            for _ in 0..3 {
+            b.extend(n.to_le_bytes()); // colors
+            for _ in 0..n {
                 b.extend([200u8, 100, 50, 255]);
             }
-            b.extend(3u16.to_le_bytes()); // tags
-            b.extend([3u8, 3, 3]);
-            b.extend(3u16.to_le_bytes()); // uvs
-            for v in [0.0f32, 0.0, 2.0, 0.0, 0.0, -2.0] {
-                b.extend(v.to_le_bytes());
+            b.extend(n.to_le_bytes()); // tags
+            b.extend(vec![3u8; n as usize]);
+            b.extend(n.to_le_bytes()); // uvs
+            for _ in 0..n {
+                for v in [0.0f32, 0.0] {
+                    b.extend(v.to_le_bytes());
+                }
             }
             if with_tangents {
-                b.extend(3u16.to_le_bytes());
-                b.extend((3u32 * 6).to_le_bytes());
-                for _ in 0..3 {
+                b.extend(n.to_le_bytes());
+                b.extend((n as u32 * 6).to_le_bytes());
+                for _ in 0..n {
                     for q in [0xfffeu16, 0x7fffu16, 0x7fffu16] {
                         b.extend(q.to_le_bytes());
                     }
@@ -10198,31 +10234,52 @@ mod spill_tests {
             } else {
                 b.extend(0u16.to_le_bytes());
             }
-            b.extend(3u32.to_le_bytes()); // ni
-            b.extend(3u32.to_le_bytes()); // nb
-            b.extend([0u8, 1, 1]); // indices 0, 1, 2
+            b.extend((indices.len() as u32).to_le_bytes()); // ni
+            let mut body = Vec::new();
+            let mut prev = 0i32;
+            for (i, &ix) in indices.iter().enumerate() {
+                let d = if i == 0 { ix as i32 } else { ix as i32 - prev };
+                body.push((d & 0x7f) as u8);
+                prev = ix as i32;
+            }
+            b.extend((body.len() as u32).to_le_bytes()); // nb
+            b.extend(&body);
             b.push(2);
             b.extend(0u32.to_le_bytes());
-            b.extend(3u32.to_le_bytes());
+            b.extend((indices.len() as u32).to_le_bytes());
             b
         };
 
-        let old_blob = SharedString::new(make_csgmdl(false));
-        let studio_blob = SharedString::new(make_csgmdl(true));
+        // Closed tetrahedron (strictly 2-manifold -> upgrades to SolidMeshHolder).
+        let tet_verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]];
+        let tet_idx = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3];
+        // Open single triangle (non-manifold -> falls back to tangent-complete MeshData2).
+        let open_verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let open_idx = [0, 1, 2];
+
+        let old_manifold = SharedString::new(make_csgmdl(&tet_verts, &tet_idx, false));
+        let old_nonmanifold_raw = make_csgmdl(&open_verts, &open_idx, false);
+        let studio_blob = SharedString::new(make_csgmdl(&open_verts, &open_idx, true));
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         doc.dom.insert(
             ws,
             InstanceBuilder::new("UnionOperation")
                 .with_name("OldWallA")
-                .with_property("MeshData2", Variant::SharedString(old_blob.clone()))
+                .with_property("MeshData2", Variant::SharedString(old_manifold.clone()))
                 .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(1))),
         );
         doc.dom.insert(
             ws,
             InstanceBuilder::new("UnionOperation")
                 .with_name("OldWallB")
-                .with_property("MeshData2", Variant::SharedString(old_blob.clone())),
+                .with_property("MeshData2", Variant::SharedString(old_manifold.clone())),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("OldCornerNonManifold")
+                .with_property("MeshData2", Variant::BinaryString(BinaryString::from(old_nonmanifold_raw))),
         );
         doc.dom.insert(
             ws,
@@ -10234,7 +10291,7 @@ mod spill_tests {
             ws,
             InstanceBuilder::new("UnionOperation")
                 .with_name("CloudUnion")
-                .with_property("MeshData2", Variant::SharedString(old_blob))
+                .with_property("MeshData2", Variant::SharedString(old_manifold))
                 .with_property("AssetId", Variant::ContentId(ContentId::from("rbxassetid://10540475849"))),
         );
 
@@ -10274,6 +10331,27 @@ mod spill_tests {
             wall_a.properties.get(&ustr("FluidFidelityInternal")),
             Some(&Variant::Enum(Enum::from_u32(1)))
         );
+
+        // Non-manifold legacy union must NOT emit SolidMeshHolder (which Studio turns
+        // into a 1x1x1 fallback cube); instead it repairs MeshData2 with tangents.
+        let nonmanifold = by_name("OldCornerNonManifold");
+        assert!(
+            match nonmanifold.properties.get(&ustr("SolidMeshHolder")) {
+                None => true,
+                Some(Variant::NetAssetRef(h)) => h.data().is_empty(),
+                _ => false,
+            },
+            "non-manifold legacy union should stay off SolidMeshHolder"
+        );
+        let repaired_md2 = match nonmanifold.properties.get(&ustr("MeshData2")) {
+            Some(Variant::SharedString(s)) if !s.data().is_empty() => s,
+            other => panic!("non-manifold legacy union should have repaired MeshData2, got {other:?}"),
+        };
+        assert!(
+            !crate::mesh::csgmdl_missing_tangents(repaired_md2.data()),
+            "repaired MeshData2 must include tangents"
+        );
+        assert!(crate::mesh::parse(repaired_md2.data()).is_ok());
 
         // Real Studio CSGMDL v5 (with tangents) and cloud-backed unions stay untouched.
         let real_v5 = by_name("RealStudioV5");

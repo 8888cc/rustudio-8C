@@ -803,26 +803,6 @@ impl Editor {
             return;
         }
 
-        // ── One-time dismissible LowerInference referral popup at top of AI tab ─
-        let show_lower_inference_popup = !compact_ime
-            && !self.assistant.lower_inference_promo_dismissed
-            && !self.assistant.byok.has_lower_inference_provider();
-        if show_lower_inference_popup {
-            match render_lower_inference_top_popup(ui) {
-                LowerInferencePopupAction::None => {}
-                LowerInferencePopupAction::OpenReferral => {
-                    open_external_url(ui.ctx(), LOWER_INFERENCE_REFERRAL_URL);
-                }
-                LowerInferencePopupAction::OpenApiKeys => {
-                    self.assistant.settings_open = true;
-                }
-                LowerInferencePopupAction::Dismiss => {
-                    self.assistant.lower_inference_promo_dismissed = true;
-                    self.assistant.save_store();
-                }
-            }
-        }
-
         // ── Signed-out state (only blocks when no Roblox session AND no BYOK key) ─
         if !self.assistant.byok.provider.is_byok() && self.game.account.active_id().is_none() {
             if let Some(first_key) = self
@@ -835,7 +815,7 @@ impl Editor {
                 self.assistant.byok.select_provider_key(Some(&first_key), None);
                 self.assistant.byok.save();
             } else {
-                ui.add_space(if show_lower_inference_popup { 18.0 } else { 36.0 });
+                ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                     ui.painter()
@@ -4611,13 +4591,6 @@ fn open_external_url(ctx: &egui::Context, url: &str) {
     }
 }
 
-enum LowerInferencePopupAction {
-    None,
-    OpenReferral,
-    OpenApiKeys,
-    Dismiss,
-}
-
 enum LowerInferenceSettingsAction {
     None,
     OpenReferral,
@@ -5015,162 +4988,6 @@ fn lower_inference_secondary_btn(
         pal.secondary_fg,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Dismissible referral popup shown at the top of the AI Assistant tab when opened.
-/// Closing it persists dismissal so it does not reappear.
-fn render_lower_inference_top_popup(ui: &mut egui::Ui) -> LowerInferencePopupAction {
-    let pal = LowerInferencePalette::current();
-    let mut action = LowerInferencePopupAction::None;
-
-    Frame::new()
-        .inner_margin(Margin {
-            left: 10,
-            right: 10,
-            top: 6,
-            bottom: 2,
-        })
-        .show(ui, |ui| {
-            let mut deco_slot = None;
-            let card_resp = Frame::new()
-                .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(10))
-                .shadow(pal.shadow)
-                .inner_margin(Margin {
-                    left: 10,
-                    right: 10,
-                    top: 8,
-                    bottom: 8,
-                })
-                .show(ui, |ui| {
-                    deco_slot = Some(ui.painter().add(egui::Shape::Noop));
-                    let inner_w = ui.available_width().max(120.0);
-                    ui.set_width(inner_w);
-
-                    if inner_w >= 460.0 {
-                        // Wide horizontal banner: brand + pitch on left, CTAs + dismiss on right.
-                        let right_reserve = 228.0;
-                        let left_w = (inner_w - right_reserve).max(180.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            ui.vertical(|ui| {
-                                ui.set_width(left_w);
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    lower_inference_logo(ui, 18.0, &pal);
-                                    lower_inference_wordmark(ui, 12.5, &pal);
-                                    lower_inference_savings_pill(ui, "10%+ OFF", &pal);
-                                    if left_w >= 340.0 {
-                                        ui.add_space(2.0);
-                                        lower_inference_tagline(ui, 11.0, &pal);
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(
-                                        "Anthropic, OpenAI, Gemini & DeepSeek — one key, always below list prices.",
-                                    )
-                                    .size(11.0)
-                                    .color(pal.body_fg),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if icon_btn(
-                                    ui,
-                                    "x",
-                                    13.0,
-                                    22.0,
-                                    text_muted(),
-                                    "Close (won't show again)",
-                                )
-                                .clicked()
-                                {
-                                    action = LowerInferencePopupAction::Dismiss;
-                                }
-                                if lower_inference_secondary_btn(
-                                    ui,
-                                    "key",
-                                    "API keys",
-                                    false,
-                                    &pal,
-                                )
-                                .on_hover_text("Open Providers & API keys")
-                                .clicked()
-                                {
-                                    action = LowerInferencePopupAction::OpenApiKeys;
-                                }
-                                if lower_inference_cta_btn(ui, "Get an API key", &pal)
-                                    .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
-                                    .clicked()
-                                {
-                                    action = LowerInferencePopupAction::OpenReferral;
-                                }
-                            });
-                        });
-                    } else {
-                        // Compact stacked layout for narrow sidebars & portrait phones.
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            lower_inference_logo(ui, 18.0, &pal);
-                            lower_inference_wordmark(ui, 12.5, &pal);
-                            if inner_w >= 188.0 {
-                                lower_inference_savings_pill(ui, "10%+ OFF", &pal);
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_btn(
-                                    ui,
-                                    "x",
-                                    12.5,
-                                    18.0,
-                                    text_muted(),
-                                    "Close (won't show again)",
-                                )
-                                .clicked()
-                                {
-                                    action = LowerInferencePopupAction::Dismiss;
-                                }
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Anthropic, OpenAI, Gemini & DeepSeek — one key, always below list prices.",
-                            )
-                            .size(11.0)
-                            .color(pal.body_fg),
-                        );
-
-                        ui.add_space(7.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                            if lower_inference_cta_btn(ui, "Get an API key", &pal)
-                                .on_hover_text(LOWER_INFERENCE_REFERRAL_URL)
-                                .clicked()
-                            {
-                                action = LowerInferencePopupAction::OpenReferral;
-                            }
-                            if lower_inference_secondary_btn(ui, "key", "API keys", false, &pal)
-                                .on_hover_text("Open Providers & API keys")
-                                .clicked()
-                            {
-                                action = LowerInferencePopupAction::OpenApiKeys;
-                            }
-                        });
-                    }
-                });
-
-            if let Some(slot) = deco_slot {
-                ui.painter().set(
-                    slot,
-                    build_lower_inference_backdrop_shapes(card_resp.response.rect, &pal),
-                );
-            }
-        });
-
-    action
 }
 
 /// Featured LowerInference referral card shown in the Providers & API keys area.
@@ -6365,10 +6182,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lower_inference_cards_stay_compact_on_wide_panels() {
+    fn lower_inference_settings_card_stays_compact_on_wide_panels() {
         let ctx = egui::Context::default();
         ti::install(&ctx);
-        let mut popup_h = 0.0;
         let mut settings_h = 0.0;
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -6377,20 +6193,12 @@ mod tests {
             },
             |ui| {
                 ui.set_width(900.0);
-                let y0 = ui.cursor().min.y;
-                let _ = render_lower_inference_top_popup(ui);
-                popup_h = ui.cursor().min.y - y0;
-
                 let y1 = ui.cursor().min.y;
                 let _ = render_lower_inference_settings_card(ui, false);
                 settings_h = ui.cursor().min.y - y1;
             },
         );
         out.textures_delta.clear();
-        assert!(
-            popup_h > 30.0 && popup_h < 90.0,
-            "wide top popup should stay compact horizontal banner, got {popup_h}px"
-        );
         assert!(
             settings_h > 50.0 && settings_h < 140.0,
             "wide settings card should stay compact horizontal card, got {settings_h}px"

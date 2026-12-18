@@ -165,10 +165,27 @@ const COPIED: &[&str] = &[
     "BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface",
 ];
 
+/// Encoded union mesh payload: modern `SolidMeshHolder` when strictly closed
+/// 2-manifold, otherwise Studio-valid `CSGMDL` v5 (`MeshData2`)
+/// which has no manifold check so corner-touching walls don't
+/// fall back to Roblox's 1x1x1 unit cube.
+pub enum UnionMeshBlob {
+    SolidMesh(Vec<u8>),
+    MeshData2(Vec<u8>),
+}
+
+impl UnionMeshBlob {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::SolidMesh(b) | Self::MeshData2(b) => b,
+        }
+    }
+}
+
 pub struct Piece {
     pub xf: Xform,
     pub size: Vec3,
-    pub solid_mesh: Vec<u8>,
+    pub mesh: UnionMeshBlob,
     pub tris: usize,
     pub phys: PhysicalConfig,
 }
@@ -196,8 +213,15 @@ fn piece_in_str(
     if out.len() > MAX_TRIS {
         return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
     }
-    let solid_mesh = rustudio_core::mesh::encode_solid_mesh_holder(&out)
-        .map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
+    let mesh = match rustudio_core::mesh::encode_solid_mesh_holder(&out) {
+        Ok(bytes) => UnionMeshBlob::SolidMesh(bytes),
+        Err(_) => {
+            let bytes = csg::csgmdl(&out).map_err(|_| {
+                "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string()
+            })?;
+            UnionMeshBlob::MeshData2(bytes)
+        }
+    };
     let size = (hi - lo).as_vec3().max(Vec3::splat(0.001));
     let mut positions = Vec::with_capacity(out.len() * 3);
     for (tri, _) in &out {
@@ -207,7 +231,7 @@ fn piece_in_str(
     Ok(Piece {
         xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
         size,
-        solid_mesh,
+        mesh,
         tris: out.len(),
         phys,
     })
@@ -282,7 +306,6 @@ fn build_result_from_snapshot(
         .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
         .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
         .with_property("FormFactor", Variant::Enum(Enum::from_u32(3)))
-        .with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(p.solid_mesh.clone())))
         .with_property("UsePartColor", Variant::Bool(false))
         .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
@@ -290,6 +313,14 @@ fn build_result_from_snapshot(
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
         .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)));
+    b = match &p.mesh {
+        UnionMeshBlob::SolidMesh(bytes) => {
+            b.with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes.clone())))
+        }
+        UnionMeshBlob::MeshData2(bytes) => {
+            b.with_property("MeshData2", Variant::SharedString(SharedString::new(bytes.clone())))
+        }
+    };
     for (k, v) in p.phys.dom_properties() {
         b = b.with_property(k, v);
     }
@@ -828,7 +859,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     };
     let id = format!("rbxtemp://rustudio/geometry/mesh/{n}");
-    rustudio_core::assets::register_generated(&id, p.solid_mesh.clone());
+    rustudio_core::assets::register_generated(&id, p.mesh.bytes().to_vec());
     let mut w = world(lua)?;
     let d = w.dm();
     let mut b = InstanceBuilder::new("MeshPart").with_name("MeshPart");
@@ -1163,8 +1194,16 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             if let Some(p) = built {
                 let s = p.size;
                 let sv = Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z));
-                store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(p.solid_mesh)))?;
-                store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(Vec::new())))?;
+                match p.mesh {
+                    UnionMeshBlob::SolidMesh(bytes) => {
+                        store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes)))?;
+                        store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(Vec::new())))?;
+                    }
+                    UnionMeshBlob::MeshData2(bytes) => {
+                        store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(Vec::new())))?;
+                        store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(bytes)))?;
+                    }
+                }
                 store_prop(lua, this, "FormFactor", Variant::Enum(Enum::from_u32(3)))?;
                 store_prop(lua, this, "TriangleCount", Variant::Int32(p.tris as i32))?;
                 store_prop(lua, this, "Size", sv.clone())?;
