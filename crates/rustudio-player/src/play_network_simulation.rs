@@ -169,6 +169,36 @@ impl Guest {
         live::apply_spin_changes(doc, std::mem::take(&mut self.spins));
     }
 
+    /// Publishes the latest host-replicated velocities and humanoid states into
+    /// the guest client `World` before `PreSimulation` / `Stepped` run so
+    /// scripts reading `AssemblyLinearVelocity` or `Humanoid:GetState()` see
+    /// the freshest host step instead of a 1-frame-stale snapshot.
+    pub(super) fn publish_pre_sim(&self, game: &mut Game) {
+        let Some(s) = game.play.as_mut() else { return };
+        let client_own = s.client_sim.own_motion(&s.map.c2s);
+        let mut client_velocities = rustc_hash::FxHashMap::with_capacity_and_hasher(
+            self.velocities.len() + client_own.len() + 1,
+            Default::default(),
+        );
+        for (sr, v) in &self.velocities {
+            if let Some(&cr) = s.map.s2c.get(sr) {
+                client_velocities.insert(cr, *v);
+            }
+        }
+        client_velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
+        let mut client_states = HashMap::with_capacity(self.states.len());
+        for (sr, st) in &self.states {
+            if let Some(&cr) = s.map.s2c.get(sr) {
+                client_states.insert(cr, *st);
+            }
+        }
+        if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+            w.velocities = client_velocities;
+            w.velocity_reads.clear();
+            w.humanoid_states = client_states;
+        }
+    }
+
     pub(super) fn prepare(&mut self, phase: &mut ServerPhase) {
         phase.state_names = std::mem::take(&mut self.states);
         phase.part_touches = std::mem::take(&mut self.contacts);
@@ -261,6 +291,7 @@ mod tests {
             hum_events: vec![],
             server_out: Default::default(),
             sim_frames: None,
+            guest_sim_dt: None,
         };
         guest.prepare(&mut phase);
         assert_eq!(phase.hum_events.len(), 3);
