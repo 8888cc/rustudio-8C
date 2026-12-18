@@ -31,9 +31,19 @@ use super::doc_bridge::{DocCommand, DocMeta, DocNode, DocSnapshot, DocValue};
 use super::permissions::{self, PendingPermissionPrompt, PermissionStatus};
 
 /// Maximum wall-clock budget for initial chunk evaluation, `activate()`, and place rescans.
-pub const ACTIVATE_BUDGET: Duration = Duration::from_millis(120);
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const ACTIVATE_BUDGET: Duration = Duration::from_millis(300);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const ACTIVATE_BUDGET: Duration = Duration::from_millis(150);
+
 /// Maximum wall-clock budget for per-frame `on_render`, command callbacks, and `deactivate()`.
-pub const CALLBACK_BUDGET: Duration = Duration::from_millis(24);
+///
+/// Mobile targets use a wider budget to absorb slower ARM CPUs, app-resume surface rebuilds,
+/// and low-memory trims without falsely tripping on normal addon UI frames.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const CALLBACK_BUDGET: Duration = Duration::from_millis(120);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const CALLBACK_BUDGET: Duration = Duration::from_millis(48);
 /// Consecutive callback timeouts before an addon is automatically paused.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 /// Maximum serialized JSON size for per-addon KV storage (1 MiB).
@@ -1271,6 +1281,7 @@ impl AddonHost {
             }
         };
 
+        let mut transient_timeout = false;
         if let Some(inst) = self.instances.get_mut(&owner_id) {
             if timed_out {
                 inst.consecutive_timeouts += 1;
@@ -1280,9 +1291,20 @@ impl AddonHost {
             if let Err(ref e) = call_res {
                 let err_str = e.to_string();
                 let mut br = inst.bridge.borrow_mut();
-                br.push_log(true, format!("panel {full_panel_id:?} error: {err_str}"));
-                if let Some(slot) = br.panels.get_mut(full_panel_id) {
-                    slot.last_error = Some(err_str);
+                if timed_out && inst.consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
+                    transient_timeout = true;
+                    br.push_log(
+                        true,
+                        format!(
+                            "panel {full_panel_id:?} transient timeout ({}/{MAX_CONSECUTIVE_TIMEOUTS}): {err_str}",
+                            inst.consecutive_timeouts
+                        ),
+                    );
+                } else {
+                    br.push_log(true, format!("panel {full_panel_id:?} error: {err_str}"));
+                    if let Some(slot) = br.panels.get_mut(full_panel_id) {
+                        slot.last_error = Some(err_str);
+                    }
                 }
             }
         }
@@ -1293,6 +1315,13 @@ impl AddonHost {
                     .request_repaint_after(std::time::Duration::from_millis(80));
             }
             self.drain_bridge_events(&br);
+        }
+
+        if transient_timeout {
+            // Transient single-frame hiccup (e.g. mobile app resume / memory trim):
+            // retry cleanly on the next frame rather than permanently latching an error banner.
+            ui.ctx().request_repaint();
+            return PanelUiAction::None;
         }
 
         if let Err(e) = call_res {
@@ -2245,7 +2274,7 @@ impl AddonHost {
             };
             let guard = BudgetGuard::enter(&inst.lua, CALLBACK_BUDGET);
             let target_meta = {
-                let snap = self.doc_cell.borrow_mut().ensure_snapshot().0;
+                let snap = self.doc_cell.borrow_mut().ensure_snapshot_for_lua(&inst.lua);
                 snap.nodes
                     .get(target_id)
                     .map(|n| (n.name.clone(), n.class.clone()))
@@ -3994,21 +4023,30 @@ fn install_sandboxed_globals(
         let br = Rc::clone(bridge);
         doc_tbl.set(
             "children",
-            lua.create_function(move |lua, id: Option<String>| {
-                let b = br.borrow();
-                require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
-                let target = id.as_deref().unwrap_or(snap.root_id.as_str());
-                let tbl = lua.create_table()?;
-                if let Some(node) = snap.nodes.get(target) {
-                    for (idx, cid) in node.children_ids.iter().enumerate() {
-                        if let Some(ch) = snap.nodes.get(cid) {
-                            tbl.set(idx + 1, doc_node_to_lua(lua, ch)?)?;
+            lua.create_function(
+                move |lua, (id, offset, limit): (Option<String>, Option<usize>, Option<usize>)| {
+                    let b = br.borrow();
+                    require_cap(&b, Capability::DocRead)?;
+                    let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
+                    let target = id.as_deref().unwrap_or(snap.root_id.as_str());
+                    let tbl = lua.create_table()?;
+                    if let Some(node) = snap.nodes.get(target) {
+                        let start = offset.unwrap_or(0).min(node.children_ids.len());
+                        let end = match limit {
+                            Some(lim) => start.saturating_add(lim).min(node.children_ids.len()),
+                            None => node.children_ids.len(),
+                        };
+                        let mut out_idx = 1usize;
+                        for cid in &node.children_ids[start..end] {
+                            if let Some(ch) = snap.nodes.get(cid) {
+                                tbl.set(out_idx, doc_node_to_lua(lua, ch)?)?;
+                                out_idx += 1;
+                            }
                         }
                     }
-                }
-                Ok(tbl)
-            })?,
+                    Ok(tbl)
+                },
+            )?,
         )?;
     }
     {
@@ -4030,39 +4068,88 @@ fn install_sandboxed_globals(
     }
     {
         let br = Rc::clone(bridge);
-        let find_classes_fn = lua.create_function(move |lua, class_arg: Value| {
-            let b = br.borrow();
-            require_cap(&b, Capability::DocRead)?;
-            let mut wanted: Vec<String> = Vec::new();
-            match class_arg {
-                Value::String(s) => wanted.push(s.to_str()?.to_string()),
-                Value::Table(tbl) => {
-                    for s in tbl.sequence_values::<String>() {
-                        wanted.push(s?);
+        let find_classes_fn = lua.create_function(
+            move |lua, (class_arg, offset, limit): (Value, Option<usize>, Option<usize>)| {
+                let b = br.borrow();
+                require_cap(&b, Capability::DocRead)?;
+                let mut wanted: Vec<String> = Vec::new();
+                match class_arg {
+                    Value::String(s) => wanted.push(s.to_str()?.to_string()),
+                    Value::Table(tbl) => {
+                        for s in tbl.sequence_values::<String>() {
+                            wanted.push(s?);
+                        }
+                    }
+                    _ => {
+                        return Err(LuaError::RuntimeError(
+                            "find_by_class expects a class name string or list of class names"
+                                .into(),
+                        ));
                     }
                 }
-                _ => {
-                    return Err(LuaError::RuntimeError(
-                        "find_by_class expects a class name string or list of class names".into(),
-                    ));
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
+                let tbl = lua.create_table()?;
+                let skip = offset.unwrap_or(0);
+                let max_out = limit.unwrap_or(usize::MAX);
+                if max_out == 0 {
+                    return Ok(tbl);
                 }
-            }
-            let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
-            let tbl = lua.create_table()?;
-            let mut out_idx = 1usize;
-            for id in snap.order.iter() {
-                if let Some(node) = snap.nodes.get(id) {
-                    if wanted
-                        .iter()
-                        .any(|cls| node.class == *cls || rustudio_core::doc::is_a(&node.class, cls))
-                    {
-                        tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
-                        out_idx += 1;
+                // Match against the small set of distinct class names present in the snapshot
+                // instead of scanning every instance in the place with `is_a` reflection checks.
+                let matching_classes: Vec<&str> = snap
+                    .by_class
+                    .keys()
+                    .filter(|cls_key| {
+                        wanted.iter().any(|w| {
+                            cls_key.as_str() == w.as_str()
+                                || rustudio_core::doc::is_a(cls_key, w)
+                        })
+                    })
+                    .map(String::as_str)
+                    .collect();
+
+                if matching_classes.is_empty() {
+                    return Ok(tbl);
+                }
+                if matching_classes.len() == 1 {
+                    // Fast O(limit) path for concrete classes (e.g. Animation, Sound, Script):
+                    // `by_class` entries are already stored in DFS pre-order.
+                    if let Some(ids) = snap.by_class.get(matching_classes[0]) {
+                        let start = skip.min(ids.len());
+                        let end = start.saturating_add(max_out).min(ids.len());
+                        let mut out_idx = 1usize;
+                        for id in &ids[start..end] {
+                            if let Some(node) = snap.nodes.get(id) {
+                                tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
+                                out_idx += 1;
+                            }
+                        }
+                    }
+                    return Ok(tbl);
+                }
+
+                // Multi-class path (e.g. BasePart or an array of classes): preserve DFS order
+                // with O(1) HashSet class membership checks.
+                let class_set: HashSet<&str> = matching_classes.into_iter().collect();
+                let mut matched = 0usize;
+                let mut out_idx = 1usize;
+                for id in snap.order.iter() {
+                    if out_idx - 1 >= max_out {
+                        break;
+                    }
+                    if let Some(node) = snap.nodes.get(id) {
+                        if class_set.contains(node.class.as_str()) {
+                            if matched >= skip {
+                                tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
+                                out_idx += 1;
+                            }
+                            matched += 1;
+                        }
                     }
                 }
-            }
-            Ok(tbl)
-        })?;
+                Ok(tbl)
+            },
+        )?;
         doc_tbl.set("find_by_class", find_classes_fn.clone())?;
         doc_tbl.set("find_by_classes", find_classes_fn)?;
     }
@@ -7990,5 +8077,169 @@ mod tests {
         host.with_doc(&doc, |h| h.invoke_command("test.lazy_doc:scan_tree"))
             .unwrap();
         assert_eq!(host.doc_cell.borrow().full_build_count, 1);
+    }
+
+    #[test]
+    fn doc_children_and_find_by_class_support_pagination() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let addon = make_addon(
+            "test.doc_pagination",
+            r##"
+            rustudio.commands.register("check", { title = "Check" }, function()
+                local folders = rustudio.doc.find_by_class("Folder")
+                local box = nil
+                for _, f in ipairs(folders) do
+                    if f.name == "BigBox" then box = f.id end
+                end
+                assert(box ~= nil, "BigBox folder missing")
+
+                -- Paginated children() slices.
+                local c1 = rustudio.doc.children(box, 0, 2)
+                local c2 = rustudio.doc.children(box, 2, 2)
+                local c3 = rustudio.doc.children(box, 4, 2)
+                local c4 = rustudio.doc.children(box, 5, 2)
+                assert(#c1 == 2 and c1[1].name == "Item1" and c1[2].name == "Item2")
+                assert(#c2 == 2 and c2[1].name == "Item3" and c2[2].name == "Item4")
+                assert(#c3 == 1 and c3[1].name == "Item5")
+                assert(#c4 == 0)
+
+                -- Unpaginated children() still returns all 5.
+                local call_all = rustudio.doc.children(box)
+                assert(#call_all == 5)
+
+                -- Paginated find_by_class() slices.
+                local p1 = rustudio.doc.find_by_class("Animation", 0, 2)
+                local p2 = rustudio.doc.find_by_class("Animation", 2, 2)
+                local p3 = rustudio.doc.find_by_class("Animation", 4, 2)
+                local p4 = rustudio.doc.find_by_class("Animation", 10, 2)
+                assert(#p1 == 2 and #p2 == 2 and #p3 == 1 and #p4 == 0)
+                local seen = {}
+                for _, list in ipairs({ p1, p2, p3 }) do
+                    for _, node in ipairs(list) do
+                        seen[node.name] = true
+                    end
+                end
+                for i = 1, 5 do
+                    assert(seen["Item" .. i], "missing paginated Animation Item" .. i)
+                end
+
+                -- Unpaginated find_by_class() still returns all 5.
+                assert(#rustudio.doc.find_by_class("Animation") == 5)
+
+                -- Empty class returns 0 in O(1), and multi-class / base-class queries paginate cleanly.
+                assert(#rustudio.doc.find_by_class("Sound") == 0)
+                local all_bp = rustudio.doc.find_by_class("BasePart")
+                assert(#all_bp >= 2, "expected at least 2 BaseParts")
+                local bp1 = rustudio.doc.find_by_class("BasePart", 0, 1)
+                local bp2 = rustudio.doc.find_by_class("BasePart", 1, #all_bp)
+                assert(#bp1 == 1 and #bp2 == #all_bp - 1 and bp1[1].id ~= bp2[1].id)
+                local multi = rustudio.doc.find_by_classes({ "Animation", "MeshPart" })
+                assert(#multi == 6, "expected 5 Animations + 1 MeshPart")
+            end)
+            "##,
+            &[],
+            &["commands", "doc.read"],
+        );
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let folder = doc.insert(ws, InstanceBuilder::new("Folder").with_name("BigBox"));
+        for i in 1..=5 {
+            doc.insert(
+                folder,
+                InstanceBuilder::new("Animation").with_name(format!("Item{i}")),
+            );
+        }
+        doc.insert(ws, InstanceBuilder::new("Part").with_name("BlockA"));
+        doc.insert(ws, InstanceBuilder::new("MeshPart").with_name("MeshB"));
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &addon,
+            BTreeSet::from([Capability::Commands, Capability::DocRead]),
+        )
+        .unwrap();
+        host.sync_document(&doc);
+        host.invoke_command("test.doc_pagination:check").unwrap();
+    }
+
+    #[test]
+    fn transient_panel_timeout_recovers_while_consecutive_timeouts_pause() {
+        let mut host = AddonHost::in_memory();
+        let addon = make_addon(
+            "test.panel_timeout",
+            r#"
+            local frame = 0
+            rustudio.ui.register_panel("main", { title = "Timeout Test" }, function(ui)
+                frame += 1
+                if frame == 1 then
+                    while true do end
+                end
+                ui:label("recovered:" .. tostring(frame))
+                rustudio.log("recovered:" .. tostring(frame))
+            end)
+            "#,
+            &[],
+            &["ui"],
+        );
+        host.activate_addon_direct(&addon, cap_set(&[Capability::Ui]))
+            .expect("activate");
+
+        let ctx = egui::Context::default();
+        // Frame 1: single transient timeout must NOT permanently brick the panel.
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(
+                host.render_panel(ui, "test.panel_timeout:main"),
+                PanelUiAction::None
+            );
+        });
+        out1.textures_delta.clear();
+        assert_eq!(
+            host.runtime_status("test.panel_timeout"),
+            AddonRuntimeStatus::Running
+        );
+        assert_eq!(host.instances["test.panel_timeout"].consecutive_timeouts, 1);
+
+        // Frame 2: panel renders normally and resets `consecutive_timeouts`.
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(
+                host.render_panel(ui, "test.panel_timeout:main"),
+                PanelUiAction::None
+            );
+        });
+        out2.textures_delta.clear();
+        assert_eq!(host.instances["test.panel_timeout"].consecutive_timeouts, 0);
+        assert!(
+            host.addon_logs("test.panel_timeout")
+                .iter()
+                .any(|l| l.message == "recovered:2"),
+            "expected panel to recover after transient timeout: {:?}",
+            host.addon_logs("test.panel_timeout")
+        );
+
+        // Persistent infinite loop still pauses the addon after MAX_CONSECUTIVE_TIMEOUTS frames.
+        let runaway = make_addon(
+            "test.panel_runaway",
+            r#"
+            rustudio.ui.register_panel("main", { title = "Runaway" }, function(_ui)
+                while true do end
+            end)
+            "#,
+            &[],
+            &["ui"],
+        );
+        host.activate_addon_direct(&runaway, cap_set(&[Capability::Ui]))
+            .expect("activate runaway");
+        for _ in 0..MAX_CONSECUTIVE_TIMEOUTS {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = host.render_panel(ui, "test.panel_runaway:main");
+            });
+            out.textures_delta.clear();
+        }
+        assert!(matches!(
+            host.runtime_status("test.panel_runaway"),
+            AddonRuntimeStatus::Error(ref msg) if msg.contains("consecutive timeouts")
+        ));
     }
 }

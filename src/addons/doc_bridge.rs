@@ -176,6 +176,8 @@ pub struct DocSnapshot {
     pub ref_to_id: Rc<HashMap<Ref, String>>,
     /// DFS pre-order list of all instance IDs under root.
     pub order: Rc<Vec<String>>,
+    /// Exact class name -> DFS-ordered list of instance IDs for O(1) class lookups.
+    pub by_class: Rc<HashMap<String, Vec<String>>>,
 }
 
 pub(crate) fn snapshot_cloud_info(doc: &Document) -> Option<CloudDocInfo> {
@@ -236,6 +238,7 @@ impl DocSnapshot {
 
         let mut nodes = HashMap::with_capacity(order_refs.len());
         let mut order = Vec::with_capacity(order_refs.len());
+        let mut by_class: HashMap<String, Vec<String>> = HashMap::new();
         let mut path_cache: HashMap<Ref, String> = HashMap::with_capacity(order_refs.len());
 
         for r in order_refs {
@@ -295,13 +298,18 @@ impl DocSnapshot {
                 }
             }
 
+            let class_name = inst.class.to_string();
+            by_class
+                .entry(class_name.clone())
+                .or_default()
+                .push(id.clone());
             nodes.insert(
                 id.clone(),
                 DocNode {
                     id: id.clone(),
                     r,
                     name: inst.name.clone(),
-                    class: inst.class.to_string(),
+                    class: class_name,
                     parent_id,
                     children_ids,
                     full_path,
@@ -332,6 +340,7 @@ impl DocSnapshot {
             id_to_ref: Rc::new(id_to_ref),
             ref_to_id: Rc::new(ref_to_id),
             order: Rc::new(order),
+            by_class: Rc::new(by_class),
         }
     }
 
