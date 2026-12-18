@@ -86,6 +86,10 @@ pub(super) fn collect_articulated_rigs(
     out
 }
 
+fn player_fell_below_destroy_height(root_y: f32, destroy_height: f32, root_held: bool) -> bool {
+    root_y < destroy_height && !root_held
+}
+
 /// Studio 0.747 puts a Scriptable CurrentCamera's Focus 20 studs ahead of its
 /// CFrame between a frame's Heartbeat and the next RenderStepped, whatever a
 /// script set it to (probe T24X_focus: Focus set 10 ahead at Heartbeat reads 20
@@ -2464,6 +2468,15 @@ impl Game {
         if !self.owner_has_character(model) {
             return;
         }
+        let root_held = self
+            .play
+            .as_ref()
+            .and_then(|s| {
+                s.character.as_ref().map(|ch| {
+                    Self::root_anchored(&self.doc, s, ch.rig.root, ch.seat.is_none())
+                })
+            })
+            .unwrap_or(false);
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
         let model = ch.model;
@@ -2540,7 +2553,7 @@ impl Game {
         out.touches = Some(s.physics.humanoid_touching(model));
         let root = ch.rig.root;
         let server_owned = s.character_server_owned(&self.doc);
-        let fell = root_xf.pos.y < s.physics.fallen_height;
+        let fell = player_fell_below_destroy_height(root_xf.pos.y, s.physics.fallen_height, root_held);
         if !articulated {
             let mut pose = pose;
             pose.extend(self.tool_pose(&pose));
@@ -2630,6 +2643,21 @@ impl PlaySession {
             }
             None => rig::write_pose(cd, pose, Some(&self.map.s2c)),
         }
+    }
+}
+
+#[cfg(test)]
+mod fallen_height_tests {
+    use super::player_fell_below_destroy_height;
+
+    #[test]
+    fn a_held_player_below_destroy_height_is_not_considered_fallen() {
+        assert!(!player_fell_below_destroy_height(-550.0, -500.0, true));
+    }
+
+    #[test]
+    fn an_unheld_player_below_destroy_height_is_still_considered_fallen() {
+        assert!(player_fell_below_destroy_height(-550.0, -500.0, false));
     }
 }
 
