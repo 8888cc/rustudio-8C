@@ -2071,6 +2071,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         tree_ancestors: rustc_hash::FxHashSet<Ref>,
         sheet_roots: rustc_hash::FxHashSet<Ref>,
         sheet_members: rustc_hash::FxHashSet<Ref>,
+        /// True when any watched tree_root or sheet_root is DataModel root or
+        /// lives inside Workspace; when false, non-UI Workspace churn can skip
+        /// ancestor walks.
+        watches_workspace: bool,
+        watches_root: bool,
     }
     let watch = std::rc::Rc::new(std::cell::RefCell::new(StyleWatch::default()));
     let reader = watch.clone();
@@ -2100,6 +2105,35 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let mut sel_rules_all = false;
                 let mut sel_rules_dirty: Vec<Ref> = Vec::new();
                 let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
+                if watch.tree_roots.is_empty() && watch.sheet_roots.is_empty() {
+                    for &mark in &marks {
+                        match mark {
+                            rustudio_core::doc::Mark::Tree(r) => {
+                                if !sel_rules_all
+                                    && d.class_of(r).is_some_and(|c| {
+                                        matches!(
+                                            c.as_str(),
+                                            "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive" | "StyleLink"
+                                        )
+                                    })
+                                {
+                                    sel_rules_all = true;
+                                }
+                            }
+                            rustudio_core::doc::Mark::Prop(r, name) => {
+                                if !sel_rules_all
+                                    && name.as_str() == "Selector"
+                                    && d.class_of(r).as_deref() == Some("StyleRule")
+                                {
+                                    sel_rules_dirty.push(r);
+                                }
+                            }
+                        }
+                    }
+                    if !sel_rules_all && sel_rules_dirty.is_empty() {
+                        return Ok((false, false, Value::Nil, false, Value::Nil));
+                    }
+                } else {
                 let mut joined: Vec<(Ref, Ref)> = Vec::new();
                 // The tree roots at or above an instance, worked out once per
                 // instance: a React commit marks hundreds of siblings under
@@ -2130,23 +2164,39 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 for &mark in &marks {
                     let (r, matching) = match mark {
                         rustudio_core::doc::Mark::Tree(r) => {
+                            let cls = d.class_of(r);
                             if !sel_rules_all
-                                && d.class_of(r).is_some_and(|c| {
+                                && cls.as_ref().is_some_and(|c| {
                                     matches!(c.as_str(), "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive")
                                 })
                             {
                                 sel_rules_all = true;
+                            } else if !watch.watches_workspace
+                                && !watch.watches_root
+                                && !watch.sheet_members.contains(&r)
+                                && !watch.tree_members.contains_key(&r)
+                                && !watch.tree_ancestors.contains(&r)
+                                && cls.as_ref().is_some_and(|c| style_match::skip_non_ui_class(c.as_str()))
+                            {
+                                // Non-UI Workspace/physics/streaming leaf or model with no
+                                // watched StyleLink/StyleSheet under Workspace or root.
+                                continue;
                             }
                             (r, true)
                         }
                         rustudio_core::doc::Mark::Prop(r, name) => {
+                            let ns = name.as_str();
+                            let matching = matches!(ns, "Name" | "Tags" | "Interactable");
+                            if !matching && ns != "Selector" && !watch.sheet_members.contains(&r) {
+                                continue;
+                            }
                             if !sel_rules_all
-                                && name.as_str() == "Selector"
+                                && ns == "Selector"
                                 && d.class_of(r).as_deref() == Some("StyleRule")
                             {
                                 sel_rules_dirty.push(r);
                             }
-                            (r, matches!(name.as_str(), "Name" | "Tags" | "Interactable"))
+                            (r, matching)
                         }
                     };
                     if watch.sheet_members.contains(&r) {
@@ -2222,6 +2272,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         let carry = if watch.tree_roots.contains(&x) { x } else { near };
                         stack.extend(inst.children().iter().map(|&c| (c, carry)));
                     }
+                }
                 }
                 (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty)
             };
@@ -2314,6 +2365,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     stack.extend(inst.children().iter().map(|&c| (c, root)));
                 }
             }
+            let ws = d.workspace();
+            let root_ref = d.dom.root_ref();
+            let touches_ws = |r: Ref| ws.is_some_and(|w| r == w || d.is_ancestor(w, r));
+            watch.watches_root = tree_roots.contains(&root_ref) || sheet_roots.contains(&root_ref);
+            watch.watches_workspace = watch.watches_root
+                || tree_roots.iter().copied().any(touches_ws)
+                || sheet_roots.iter().copied().any(touches_ws);
             watch.document = d.id;
             d.take_style_marks();
             watch.tree_roots = tree_roots;

@@ -58,8 +58,8 @@ const NEAR_LEAD_S: f32 = 0.25;
 /// Studs around the character within which a client part's static copy is kept,
 /// plus this many seconds of its speed; rescanned every `STATIC_EVERY` frames and
 /// kept `STATIC_KEEP` frames after leaving (a fall or a run outpaces neither).
-const STATIC_MARGIN: f32 = 24.0;
-const STATIC_LEAD_S: f32 = 0.5;
+pub const STATIC_MARGIN: f32 = 24.0;
+pub const STATIC_LEAD_S: f32 = 0.5;
 const STATIC_EVERY: u64 = 6;
 const STATIC_KEEP: u64 = 30;
 
@@ -264,7 +264,7 @@ pub struct RemoteLinkProxy {
 }
 
 /// Complete diff-gated snapshot of a guest's client-local colliders and
-/// hidden/non-collidable replicated parts for the host's Studio solver.
+/// hidden/non-collidable/locally-moved replicated parts for the host's Studio solver.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClientLinkSync {
     pub hidden: Vec<Ref>,
@@ -274,6 +274,12 @@ pub struct ClientLinkSync {
     /// (`(wire_ref, Enum.Material value)`), for owning-client `FloorMaterial`.
     #[serde(default)]
     pub materials: Vec<(Ref, u32)>,
+    /// Replicated anchored parts near the character whose `CFrame` or `Size`
+    /// was overridden locally on the guest (`(wire_ref, xform, size)`),
+    /// mirroring `Physics::follow_client_input` (`client_over`) for parallel
+    /// and networked Play.
+    #[serde(default)]
+    pub moved: Vec<(Ref, Xform, [f32; 3])>,
 }
 
 struct RemoteStaticCopy {
@@ -310,6 +316,13 @@ pub struct Link {
     remote_collider_materials: HashMap<Ref, u32>,
     /// Replicated server `Ref` → guest-local `Enum.Material` override.
     remote_part_materials: HashMap<Ref, u32>,
+    /// Replicated server `Ref`s whose `Physics::client_over` entry is owned by
+    /// `apply_remote_client_link` (restored when removed or cleared).
+    remote_moved: rustc_hash::FxHashSet<Ref>,
+    /// Replicated server `Ref`s currently overridden in `Physics::client_over`
+    /// (`follow_client_input` or `apply_remote_client_link`): non-player server
+    /// bodies must neither collide nor intersect with their client-only pose.
+    pub(super) followed: rustc_hash::FxHashSet<Ref>,
     // Only the local character skips server colliders absent on its client.
     unstreamed: rustc_hash::FxHashSet<Ref>,
     streaming_revision: Option<u64>,
@@ -347,6 +360,8 @@ impl Link {
         self.remote_proxies.clear();
         self.remote_statics.clear();
         self.remote_collider_materials.clear();
+        self.remote_moved.clear();
+        self.followed.clear();
         self.part_body.clear();
         self.proxy_colliders.clear();
         self.friction.clear();
@@ -361,6 +376,7 @@ impl Link {
             && self.statics.is_empty()
             && self.remote_statics.is_empty()
             && self.remote_proxies.is_empty()
+            && self.followed.is_empty()
             && self.all_server_parts_visible()
     }
 
@@ -435,6 +451,14 @@ impl Link {
             let ok = !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
             return Some(ok.then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES));
         }
+        if !self.followed.is_empty() {
+            let f1 = by_collider.get(&c.collider1).is_some_and(|r| self.followed.contains(r));
+            let f2 = by_collider.get(&c.collider2).is_some_and(|r| self.followed.contains(r));
+            if f1 || f2 {
+                let ok = !(f1 && f2) && if f1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
+                return Some(ok.then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES));
+            }
+        }
         if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
             let other = if me(c.rigid_body1) { c.collider2 } else { c.collider1 };
             if by_collider.get(&other).is_some_and(|r| self.hides_part(r)) {
@@ -463,6 +487,13 @@ impl Link {
         );
         if p1 || p2 {
             return !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
+        }
+        if !self.followed.is_empty() {
+            let f1 = by_collider.get(&c.collider1).is_some_and(|r| self.followed.contains(r));
+            let f2 = by_collider.get(&c.collider2).is_some_and(|r| self.followed.contains(r));
+            if f1 || f2 {
+                return !(f1 && f2) && if f1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
+            }
         }
         if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
             let other = if me(c.rigid_body1) { c.collider2 } else { c.collider1 };
@@ -985,10 +1016,15 @@ impl Physics {
         v
     }
 
-    /// Applies a guest's serialized `ClientLinkSync` (hidden/non-collidable
-    /// replicated parts + client-local anchored and dynamic stand-ins) on the
-    /// Studio solver path.
-    pub fn apply_remote_client_link(&mut self, c2s: &rustudio_core::RefMap, sync: &ClientLinkSync) {
+    /// Applies a guest's serialized `ClientLinkSync` (hidden/non-collidable/
+    /// locally-moved replicated parts + client-local anchored and dynamic
+    /// stand-ins) on the Studio solver path.
+    pub fn apply_remote_client_link(
+        &mut self,
+        server: &Document,
+        c2s: &rustudio_core::RefMap,
+        sync: &ClientLinkSync,
+    ) {
         if self.studio.is_none() || off() {
             return;
         }
@@ -1004,6 +1040,82 @@ impl Physics {
         for &(wr, mat) in &sync.materials {
             if let Some(&sr) = c2s.get(&wr) {
                 self.link.remote_part_materials.insert(sr, mat);
+            }
+        }
+        // Reconcile guest-overridden replicated anchored parts (`client_over`).
+        let cframe_key = ustr("CFrame");
+        let size_key = ustr("Size");
+        let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
+        let mut keep_moved: HashSet<Ref> = HashSet::default();
+        let mut resized: HashSet<Ref> = HashSet::default();
+        for &(wr, cx, csize_arr) in sync.moved.iter().take(512) {
+            let csize = Vec3::from_array(csize_arr);
+            if !(cx.pos.is_finite()
+                && cx.rot.is_finite()
+                && csize.is_finite()
+                && csize.min_element() > 0.0)
+            {
+                continue;
+            }
+            let Some(&sr) = c2s.get(&wr) else { continue };
+            let Some(part) = self.parts.get(&sr) else { continue };
+            if part.asm.is_some() {
+                continue;
+            }
+            let cx = cx.orthonormalized();
+            let csize = csize.max(Vec3::splat(0.05));
+            keep_moved.insert(sr);
+            let prev = self.client_over.get(&sr).copied();
+            let had_size = prev.map(|(_, s)| s).or_else(|| {
+                server
+                    .dom
+                    .get_by_ref(sr)
+                    .and_then(|i| pose_size_in(server, sr, i, cframe_key, size_key))
+                    .map(|(_, s)| s)
+            });
+            let unchanged = prev.is_some_and(|(px, ps)| {
+                near(px.pos, cx.pos) && px.rot.abs_diff_eq(cx.rot, 1e-4) && near(ps, csize)
+            });
+            if !unchanged || !self.link.remote_moved.contains(&sr) {
+                self.client_over.insert(sr, (cx, csize));
+                self.link.remote_moved.insert(sr);
+                if had_size.is_none_or(|had| near(had, csize)) {
+                    self.set_followed(sr, true);
+                    self.teleport(sr, &cx);
+                } else {
+                    resized.insert(sr);
+                }
+            }
+        }
+        let gone_moved: Vec<Ref> = self
+            .link
+            .remote_moved
+            .iter()
+            .filter(|r| !keep_moved.contains(r))
+            .copied()
+            .collect();
+        for sr in gone_moved {
+            self.link.remote_moved.remove(&sr);
+            if let Some((_, had)) = self.client_over.remove(&sr) {
+                if self.parts.get(&sr).is_some_and(|p| p.asm.is_none()) {
+                    if let Some((sx, ssize)) = server
+                        .dom
+                        .get_by_ref(sr)
+                        .and_then(|i| pose_size_in(server, sr, i, cframe_key, size_key))
+                    {
+                        if near(had, ssize) {
+                            self.set_followed(sr, false);
+                            self.teleport(sr, &sx);
+                        } else {
+                            resized.insert(sr);
+                        }
+                    }
+                }
+            }
+        }
+        if !resized.is_empty() {
+            if let Some(ws) = Self::workspace_of(server) {
+                self.build(server, ws, resized, &HashSet::default());
             }
         }
         // Reconcile remote static colliders.
@@ -1247,11 +1359,41 @@ impl Physics {
         self.dyn_version += 1;
     }
 
-    /// Removes all guest-synced client link colliders/hidden flags (e.g. when
-    /// character ownership switches to the server or a peer disconnects).
-    pub fn clear_remote_client_link(&mut self) {
+    /// Removes all guest-synced client link colliders/hidden flags/overrides
+    /// (e.g. when character ownership switches to the server or a peer disconnects).
+    pub fn clear_remote_client_link(&mut self, server: &Document) {
         self.link.remote_hidden.clear();
         self.link.remote_part_materials.clear();
+        if !self.link.remote_moved.is_empty() {
+            let cframe_key = ustr("CFrame");
+            let size_key = ustr("Size");
+            let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
+            let moved: Vec<Ref> = self.link.remote_moved.drain().collect();
+            let mut resized: HashSet<Ref> = HashSet::default();
+            for sr in moved {
+                if let Some((_, had)) = self.client_over.remove(&sr) {
+                    if self.parts.get(&sr).is_some_and(|p| p.asm.is_none()) {
+                        if let Some((sx, ssize)) = server
+                            .dom
+                            .get_by_ref(sr)
+                            .and_then(|i| pose_size_in(server, sr, i, cframe_key, size_key))
+                        {
+                            if near(had, ssize) {
+                                self.set_followed(sr, false);
+                                self.teleport(sr, &sx);
+                            } else {
+                                resized.insert(sr);
+                            }
+                        }
+                    }
+                }
+            }
+            if !resized.is_empty() {
+                if let Some(ws) = Self::workspace_of(server) {
+                    self.build(server, ws, resized, &HashSet::default());
+                }
+            }
+        }
         let statics: Vec<Ref> = self.link.remote_statics.keys().copied().collect();
         for r in statics {
             if let Some(old) = self.link.remote_statics.remove(&r) {
@@ -1519,9 +1661,10 @@ mod tests {
             }],
             proxies: Vec::new(),
             materials: Vec::new(),
+            moved: Vec::new(),
         };
         let empty_c2s = rustudio_core::RefMap::default();
-        sp.apply_remote_client_link(&empty_c2s, &sync);
+        sp.apply_remote_client_link(&sdoc, &empty_c2s, &sync);
         for _ in 0..10 {
             let res = sp.step(&mut sdoc, 1.0 / 60.0);
             assert!(
@@ -1530,5 +1673,81 @@ mod tests {
                 res.touches
             );
         }
+    }
+
+    #[test]
+    fn remote_client_link_moved_updates_replicated_part_and_restores_on_clear() {
+        let mut sdoc = Document::new_place();
+        let sws = sdoc.workspace().unwrap();
+        let lava = make_part(
+            &mut sdoc,
+            sws,
+            "LavaPart",
+            Vec3::new(0.0, -71.5, 0.0),
+            Vec3::new(50.0, 242.0, 50.0),
+            true,
+            false,
+        );
+        let ball = make_part(
+            &mut sdoc,
+            sws,
+            "ProbeBall",
+            Vec3::new(0.0, 175.0, 0.0),
+            Vec3::splat(4.0),
+            false,
+            true,
+        );
+        let mut sp = Physics::new(&mut sdoc);
+        let mut interest = rustc_hash::FxHashSet::default();
+        interest.insert(lava);
+        interest.insert(ball);
+        sp.set_touch_interest(interest);
+        sp.sync(&mut sdoc);
+
+        let mut c2s = rustudio_core::RefMap::default();
+        c2s.insert(lava, lava);
+
+        // Move LavaPart up via ClientLinkSync::moved (simulating client PreRender).
+        let moved_xf = Xform { pos: Vec3::new(0.0, 171.5, 0.0), rot: Mat3::IDENTITY };
+        let sync = ClientLinkSync {
+            moved: vec![(lava, moved_xf, [50.0, 242.0, 50.0])],
+            ..Default::default()
+        };
+        sp.apply_remote_client_link(&sdoc, &c2s, &sync);
+        assert!(sp.client_over.contains_key(&lava));
+        let col_h = sp.parts.get(&lava).unwrap().collider;
+        let col_pos = sp.world.colliders.get(col_h).unwrap().translation();
+        assert!((col_pos.y - 171.5).abs() < 1e-3, "expected moved collider at Y=171.5, got {col_pos:?}");
+
+        // Non-player dynamic ball falling through Y=175 must NOT touch the client-moved part.
+        for _ in 0..8 {
+            let res = sp.step(&mut sdoc, 1.0 / 60.0);
+            assert!(
+                !res.touches.iter().any(|&(a, b, _)| (a == lava && b == ball) || (a == ball && b == lava)),
+                "non-player server ball touched client-moved LavaPart: {:?}",
+                res.touches
+            );
+        }
+
+        // Resizing via ClientLinkSync::moved rebuilds the collider to the new half-extents.
+        let resized_sync = ClientLinkSync {
+            moved: vec![(lava, moved_xf, [20.0, 100.0, 20.0])],
+            ..Default::default()
+        };
+        sp.apply_remote_client_link(&sdoc, &c2s, &resized_sync);
+        let col_h2 = sp.parts.get(&lava).unwrap().collider;
+        let aabb2 = sp.world.colliders.get(col_h2).unwrap().compute_aabb();
+        let extents2 = aabb2.maxs - aabb2.mins;
+        assert!((extents2.y - 100.0).abs() < 0.2, "expected resized Y extent 100, got {extents2:?}");
+
+        // Clearing remote link restores server pose & original size (242) and collisions.
+        sp.clear_remote_client_link(&sdoc);
+        assert!(!sp.client_over.contains_key(&lava));
+        let col_h3 = sp.parts.get(&lava).unwrap().collider;
+        let col3 = sp.world.colliders.get(col_h3).unwrap();
+        assert!((col3.translation().y - (-71.5)).abs() < 1e-3, "expected restored Y=-71.5, got {:?}", col3.translation());
+        let extents3 = col3.compute_aabb().maxs - col3.compute_aabb().mins;
+        assert!((extents3.y - 242.0).abs() < 0.2, "expected restored Y extent 242, got {extents3:?}");
+        assert_eq!(col3.active_collision_types(), rp::ActiveCollisionTypes::default());
     }
 }

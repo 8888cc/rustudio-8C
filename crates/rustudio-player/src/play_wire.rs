@@ -78,6 +78,8 @@ pub(super) struct HumanoidState {
 /// Steady-state client character control envelope (diff-gated on Guest).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct CharacterState {
+    #[serde(default)]
+    pub character: Option<Ref>,
     pub workspace_gravity: Option<f32>,
     pub gameplay_paused: bool,
     pub camera_yaw: Option<f32>,
@@ -98,6 +100,20 @@ pub(super) struct CharacterImpulse {
     pub sit_on: Option<Ref>,
     pub root_pose: Option<Xform>,
     pub linear_velocity: Option<[f32; 3]>,
+    /// Base velocity read before a read-modify-write (`+=` / `ApplyImpulse`),
+    /// or `None` for a pure absolute `AssemblyLinearVelocity` assignment.
+    #[serde(default)]
+    pub linear_velocity_base: Option<[f32; 3]>,
+    /// True only for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`);
+    /// false for `AssemblyLinearVelocity` / `Velocity` property assignments.
+    #[serde(default)]
+    pub linear_velocity_additive: bool,
+    /// Client-observed `Humanoid:GetState()` when `linear_velocity` was written.
+    #[serde(default)]
+    pub linear_velocity_state: Option<State>,
+    /// Latest host `state_sim_gen` observed by the guest when `linear_velocity` was written.
+    #[serde(default)]
+    pub observed_sim_gen: u64,
     pub angular_velocity: Option<[f32; 3]>,
 }
 
@@ -206,6 +222,9 @@ pub(super) struct Update {
     /// Server's queued input count for this peer (input latency feedback).
     #[serde(default)]
     pub server_input_depth: Option<u8>,
+    /// Host simulation clock (`PlaySession::time`, seconds) when this update was published.
+    #[serde(default)]
+    pub host_time: f64,
 }
 
 impl Update {
@@ -227,6 +246,7 @@ impl Update {
             welcome_more: false,
             server_frame: None,
             server_input_depth: None,
+            host_time: 0.0,
         }
     }
 
@@ -750,6 +770,7 @@ pub(super) struct Delta {
     pub park_roots: Vec<Ref>,
     pub parked: Vec<(Ref, u64)>,
     pub departures: Vec<replicate::Departure>,
+    pub sound_candidates: Vec<Ref>,
 }
 
 fn tags(v: Option<&Variant>) -> HashSet<String> {
@@ -907,6 +928,7 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
     let mut departures = Vec::new();
     let mut park_roots = Vec::new();
     let mut parked = Vec::new();
+    let mut sound_candidates = Vec::new();
     let mut ops = Vec::with_capacity(changes.len());
     for change in changes {
         match change {
@@ -920,9 +942,13 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 if id.is_none() || d.dom.get_by_ref(id).is_some() || d.dom.get_by_ref(parent).is_none() {
                     return Err("Invalid Play creation".into());
                 }
+                let is_sound = class == "Sound";
                 d.dom.insert(parent, builder(id, class, name, props));
                 d.mark_tree(id);
                 ops.push(RepOp::Parent(id));
+                if is_sound {
+                    sound_candidates.push(id);
+                }
             }
             Change::Refresh(id, name, props) => {
                 terrain.forget(id);
@@ -1003,6 +1029,11 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 d.dom.transfer_within(id, p);
                 d.mark_tree(id);
                 ops.push(RepOp::Parent(id));
+                for inst in d.dom.descendants_of(id) {
+                    if inst.class == "Sound" {
+                        sound_candidates.push(inst.referent());
+                    }
+                }
             }
             Change::Departure(event) => departures.push(event),
             Change::Event(id, name) => {
@@ -1039,6 +1070,7 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
         park_roots,
         parked,
         departures,
+        sound_candidates,
     })
 }
 

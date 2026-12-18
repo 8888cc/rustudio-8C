@@ -1878,12 +1878,14 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
         }
     } else if (layer >= 0 && u32(layer) < MAT_PARAM_LAYERS) {
         let kind_params = mat_params[5u * u32(layer) + 1u];
-        let tiling = mat_params[5u * u32(layer)].w;
-        let a = textureSampleGrad(mat_albedo, low_material_sampler,
-            mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
         let shader_type = u32(kind_params.z + 0.5);
-        let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
-        base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
+        if (shader_type != 0u) {
+            let tiling = mat_params[5u * u32(layer)].w;
+            let a = textureSampleGrad(mat_albedo, low_material_sampler,
+                mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
+            let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
+            base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
+        }
     }
     let packed = u32(pd.extra.y + 0.5);
     let faces = (packed >> 1u) & 0x3FFFFu;

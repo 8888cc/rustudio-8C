@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{
     mpsc::{self, Receiver, Sender, SyncSender},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use rustudio_core::time::{Duration, Instant};
@@ -36,15 +36,46 @@ use crate::{
 
 use super::{apply_doc_edits, EditorEdit, PlayView, WorkerHost};
 
-/// Target step interval for focused / viewed / full-quality client threads (~120 Hz).
-const ACTIVE_CLIENT_STEP: Duration = Duration::from_millis(8);
-/// Minimum spacing between event-driven wake steps so back-to-back host publishes
-/// never busy-spin the client thread while still keeping wake latency < 1 ms.
-const MIN_WAKE_STEP: Duration = Duration::from_millis(1);
+/// Fallback periodic step interval for active client threads (60 Hz) when the
+/// main thread is not actively presenting new display frames.
+const ACTIVE_CLIENT_STEP: Duration = Duration::from_nanos(16_666_667);
+/// Minimum spacing between active display-rate client steps (~333 Hz guard),
+/// staying safely below 240 Hz VSync (4.167 ms) so display-paced frames never
+/// enter a spurious `recv_timeout` sleep while still preventing unpaced
+/// headless benchmarks from spinning Lua at thousands of Hz.
+const MIN_DISPLAY_STEP: Duration = Duration::from_nanos(3_000_000);
+/// Bounded wait budget on `Main` when joining the focused client thread's
+/// in-flight display frame before presenting (eliminates 0-frame / 2-frame
+/// cadence beats without stalling when a client frame overruns).
+pub(super) const CLIENT_JOIN_BUDGET: Duration = Duration::from_millis(3);
+/// Active-presentation recency window: while `Main` is actively advancing
+/// `frame_no`, live host packets are delivered cleanly at the top of each
+/// display step rather than mid-sleep inside `client_wait`.
+const ACTIVE_PRESENT_WINDOW: Duration = Duration::from_millis(50);
+/// Budget for receive-only streaming packet draining between client steps.
+const STREAM_DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// Short sleep between consecutive receive-only drain passes when a large
+/// streaming burst still has unread messages queued.
+const STREAM_DRAIN_WAIT: Duration = Duration::from_millis(2);
 /// Target step interval for unfocused background multi-window client threads (~30 Hz).
 const BG_CLIENT_STEP: Duration = Duration::from_millis(33);
 /// Poll interval while waiting for the server's initial `WelcomeDoc`.
 const JOIN_POLL: Duration = Duration::from_millis(1);
+/// Client step gap threshold (ms) that emits a MicroProfiler stall mark.
+const CLIENT_STALL_MS: f64 = 50.0;
+
+/// Advances `next_step_at` by `interval` without drifting ahead of
+/// `step_start + interval` after early display/input/host wakes, and without
+/// accumulating catch-up debt after a stall.
+fn advance_next_step_at(next_step_at: Instant, step_start: Instant, interval: Duration) -> Instant {
+    let latest = step_start + interval;
+    let target = (next_step_at + interval).min(latest);
+    if target < step_start + MIN_DISPLAY_STEP {
+        latest
+    } else {
+        target
+    }
+}
 
 pub(super) struct ClientInitCfg {
     pub viewport_rect: Rect,
@@ -97,9 +128,31 @@ pub(super) struct ClientInputFrame {
     pub audible: bool,
 }
 
+impl ClientInputFrame {
+    /// True only when this UI frame carries a fresh user interaction or edit
+    /// that warrants waking the client thread ahead of its regular 60 Hz tick.
+    fn has_urgent_input(&self, prev_phys: &PhysicalKeys) -> bool {
+        !self.key_taps.is_empty()
+            || self.phys != *prev_phys
+            || !self.events.clicks.is_empty()
+            || !self.events.ray_clicks.is_empty()
+            || !self.gui_events.is_empty()
+            || !self.mouse_buttons.is_empty()
+            || !self.touch_input.is_empty()
+            || !self.wheel.is_empty()
+            || self.mouse_moved
+            || !self.menu_events.is_empty()
+            || !self.settings.is_empty()
+            || self.reset
+            || self.leave
+            || !self.edits.is_empty()
+    }
+}
+
 pub(super) enum ClientCmd {
     Input(Box<ClientInputFrame>),
     SetMode {
+        frame_no: u64,
         needs_snapshot: bool,
         is_focused: bool,
         full_quality: bool,
@@ -161,6 +214,95 @@ pub(super) struct ClientMailbox {
     pub terrain_lod: Vec<rustudio_core::terrain::LodMesh>,
     pub joined: bool,
     pub disconnected: Option<String>,
+    /// Highest display `frame_no` whose step has finished publishing.
+    pub published_frame: u64,
+    /// Wall duration (seconds) of the client thread's most recent step.
+    pub last_step_secs: f32,
+}
+
+#[derive(Default)]
+struct JoinTracker {
+    last_sent_frame: u64,
+    overrunning: bool,
+    step_secs_ema: f32,
+}
+
+impl JoinTracker {
+    /// Steps exceeding 8 ms cannot stay inside a 120+ Hz display budget; skip
+    /// bounded waiting until the smoothed step duration recovers below 5.5 ms.
+    const OVERRUN_ENTER_SECS: f32 = 0.008;
+    const OVERRUN_RESUME_SECS: f32 = 0.0055;
+
+    fn note_sent(&mut self, frame_no: u64) {
+        if frame_no > self.last_sent_frame {
+            self.last_sent_frame = frame_no;
+        }
+    }
+
+    fn drain(
+        &mut self,
+        mailbox: &Mutex<ClientMailbox>,
+        ready: &Condvar,
+        wait_budget: Duration,
+    ) -> Option<(
+        Vec<ClientPublishedFrame>,
+        Vec<LogLine>,
+        Vec<(&'static str, f64, u64)>,
+        Vec<rustudio_core::terrain::LodMesh>,
+    )> {
+        let mut mb = mailbox.lock().ok()?;
+        let should_wait = !wait_budget.is_zero()
+            && mb.joined
+            && mb.disconnected.is_none()
+            && mb.frames.is_empty()
+            && !self.overrunning
+            && self.last_sent_frame > 0
+            && mb.published_frame < self.last_sent_frame;
+        if should_wait {
+            let deadline = Instant::now() + wait_budget;
+            while mb.frames.is_empty()
+                && mb.disconnected.is_none()
+                && mb.published_frame < self.last_sent_frame
+            {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    self.overrunning = true;
+                    break;
+                };
+                let (guard, timeout) = match ready.wait_timeout(mb, rem) {
+                    Ok(pair) => pair,
+                    Err(poison) => poison.into_inner(),
+                };
+                mb = guard;
+                if timeout.timed_out() {
+                    if mb.frames.is_empty() && mb.published_frame < self.last_sent_frame {
+                        self.overrunning = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if mb.last_step_secs > 0.0 {
+            self.step_secs_ema = if self.step_secs_ema == 0.0 {
+                mb.last_step_secs
+            } else {
+                self.step_secs_ema * 0.8 + mb.last_step_secs * 0.2
+            };
+            if self.step_secs_ema > Self::OVERRUN_ENTER_SECS {
+                self.overrunning = true;
+            } else if self.overrunning
+                && mb.published_frame >= self.last_sent_frame
+                && self.step_secs_ema < Self::OVERRUN_RESUME_SECS
+            {
+                self.overrunning = false;
+            }
+        }
+        Some((
+            std::mem::take(&mut mb.frames),
+            std::mem::take(&mut mb.log),
+            std::mem::take(&mut mb.scopes),
+            std::mem::take(&mut mb.terrain_lod),
+        ))
+    }
 }
 
 pub(super) struct LocalClientWorker {
@@ -168,12 +310,15 @@ pub(super) struct LocalClientWorker {
     pub name: String,
     cmd_tx: Option<Sender<ClientCmd>>,
     pub mailbox: Arc<Mutex<ClientMailbox>>,
+    mailbox_ready: Arc<Condvar>,
+    join_tracker: JoinTracker,
     thread: Option<JoinHandle<()>>,
 }
 
 struct PendingClientInput {
     keyboard: PlayKeyboard,
     carried_taps: (bool, bool),
+    has_unconsumed_phys: bool,
     is_focused: bool,
     needs_snapshot: bool,
     full_quality: bool,
@@ -183,10 +328,15 @@ struct PendingClientInput {
 }
 
 impl PendingClientInput {
+    fn active(&self) -> bool {
+        self.is_focused || self.full_quality || (!self.multi_window && self.needs_snapshot)
+    }
+
     fn new(cfg: &ClientInitCfg) -> Self {
         Self {
             keyboard: PlayKeyboard::unfocused(),
             carried_taps: (false, false),
+            has_unconsumed_phys: false,
             is_focused: cfg.is_focused,
             needs_snapshot: cfg.needs_snapshot,
             full_quality: cfg.default_full_quality,
@@ -216,7 +366,20 @@ impl PendingClientInput {
         self.carried_taps.0 |= taps.0;
         self.carried_taps.1 |= taps.1;
         self.keyboard = frame.keyboard;
+        // If multiple UI input frames coalesce before one client step, preserve
+        // any key pressed in an earlier unconsumed frame and released in this one
+        // as a key tap so short Space jumps are never dropped.
+        if self.has_unconsumed_phys {
+            if let Some(s) = game.play.as_mut() {
+                for k in game.phys.iter() {
+                    if !frame.phys.down(k) {
+                        s.game.key_taps.push((k, false));
+                    }
+                }
+            }
+        }
         game.phys = frame.phys;
+        self.has_unconsumed_phys = true;
         if frame.viewport != Rect::NOTHING {
             game.viewport_rect = frame.viewport;
         }
@@ -277,6 +440,7 @@ impl PendingClientInput {
     }
 
     fn take_keyboard(&mut self) -> PlayKeyboard {
+        self.has_unconsumed_phys = false;
         let mut kb = std::mem::replace(&mut self.keyboard, PlayKeyboard::unfocused());
         // Preserve held state by keeping a copy of non-edge flags for subsequent
         // frames until the next UI Input arrives.
@@ -378,20 +542,24 @@ impl LocalClientWorker {
             });
         }
         let mailbox = Arc::new(Mutex::new(ClientMailbox::default()));
+        let mailbox_ready = Arc::new(Condvar::new());
         let mb = Arc::clone(&mailbox);
+        let ready = Arc::clone(&mailbox_ready);
         let thread_name = format!("rustudio-client-{client_id}");
         let cname = name.clone();
         let thread = thread::Builder::new()
             .name(thread_name)
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                run_client_thread(client_id, cname, guest_link, wake, hooks, cfg, cmd_rx, mb);
+                run_client_thread(client_id, cname, guest_link, wake, hooks, cfg, cmd_rx, mb, ready);
             })?;
         Ok(Self {
             client_id,
             name,
             cmd_tx: Some(cmd_tx),
             mailbox,
+            mailbox_ready,
+            join_tracker: JoinTracker::default(),
             thread: Some(thread),
         })
     }
@@ -400,6 +568,22 @@ impl LocalClientWorker {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(cmd);
         }
+    }
+
+    pub(super) fn note_sent_frame(&mut self, frame_no: u64) {
+        self.join_tracker.note_sent(frame_no);
+    }
+
+    pub(super) fn drain_for_display(
+        &mut self,
+        wait_budget: Duration,
+    ) -> Option<(
+        Vec<ClientPublishedFrame>,
+        Vec<LogLine>,
+        Vec<(&'static str, f64, u64)>,
+        Vec<rustudio_core::terrain::LodMesh>,
+    )> {
+        self.join_tracker.drain(&self.mailbox, &self.mailbox_ready, wait_budget)
     }
 
     pub(super) fn eval_luau(&self, code: String, identity: u8) -> Option<String> {
@@ -464,6 +648,7 @@ impl Drop for LocalClientWorker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_client_thread(
     client_id: u64,
     name: String,
@@ -473,6 +658,7 @@ fn run_client_thread(
     cfg: ClientInitCfg,
     cmd_rx: Receiver<ClientCmd>,
     mailbox: Arc<Mutex<ClientMailbox>>,
+    mailbox_ready: Arc<Condvar>,
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
@@ -488,6 +674,7 @@ fn run_client_thread(
         hooks,
         end_test: None,
         local_peers: Vec::new(),
+        auto_step: None,
     };
     let mut guest = Guest::new_local(guest_link, name.clone(), cfg.avatar.clone());
     let mut source = SnapshotSource::default();
@@ -497,71 +684,164 @@ fn run_client_thread(
     let mut joined = false;
     let mut last_step = Instant::now();
     let mut next_step_at = last_step;
+    let mut last_display_at: Option<Instant> = None;
+    let mut last_publish_at: Option<Instant> = None;
 
     'outer: loop {
-        // Wait until next step deadline, an urgent UI command, or an event-driven
-        // `LocalWake` from `PeerLink::Local::send_update` / `send_welcome_doc`.
-        let active_client =
-            pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot);
+        let trace = super::stall_trace::enabled();
+        let wait_start = trace.then(Instant::now);
+        let mut cmds_drained = 0u32;
+        // Coalesce display requests until the next allowed step. Host traffic
+        // can shorten the background deadline on focus gain, but must not
+        // insert a second Lua frame between two regular display requests.
+        let last_display = game.frame_no;
+        let mut urgent = false;
+        let mut dirty_live = false;
+        let join_deadline = Instant::now() + JOIN_POLL;
         loop {
             let now = Instant::now();
-            let wait = if !joined {
-                JOIN_POLL
+            let active_presenting = joined
+                && pending.active()
+                && last_display_at.is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_PRESENT_WINDOW);
+            let deadline = if !joined {
+                join_deadline
+            } else if pending.active() && (urgent || game.frame_no != last_display) {
+                last_step + MIN_DISPLAY_STEP
+            } else if pending.active() && dirty_live {
+                next_step_at.min(last_step + ACTIVE_CLIENT_STEP)
             } else {
-                next_step_at.saturating_duration_since(now)
+                next_step_at
             };
-            if wait.is_zero() {
+            if now >= deadline {
                 break;
             }
-            match cmd_rx.recv_timeout(wait) {
+            // After acknowledging a wake, always check the queue before
+            // sleeping: a producer may have coalesced another packet with it.
+            let mut wait = deadline.duration_since(now);
+            if guest.has_pending_messages() {
+                if !joined {
+                    break;
+                }
+                if !active_presenting {
+                    wait = wait.min(STREAM_DRAIN_WAIT);
+                }
+            }
+            let received = {
+                let _wait = rustudio_core::profiler::scope("client_wait", rustudio_core::profiler::Cat::Script);
+                cmd_rx.recv_timeout(wait)
+            };
+            match received {
                 Ok(ClientCmd::Wake) => {
+                    cmds_drained += 1;
                     if let Some(w) = wake.as_ref() {
                         w.clear();
                     }
-                    if !joined || (active_client && last_step.elapsed() >= MIN_WAKE_STEP) {
-                        break;
-                    }
                 }
                 Ok(cmd) => {
-                    let urgent = matches!(cmd, ClientCmd::Input(_));
-                    if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
+                    cmds_drained += 1;
+                    let prev_frame = game.frame_no;
+                    if let ClientCmd::Input(frame) = &cmd {
+                        urgent |= frame.has_urgent_input(&game.phys);
+                    }
+                    if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, wake.as_deref(), client_id, &name) {
                         break 'outer;
                     }
-                    if urgent && (!joined || last_step.elapsed() >= MIN_WAKE_STEP) {
-                        break;
+                    if game.frame_no != prev_frame {
+                        last_display_at = Some(Instant::now());
                     }
+                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
-        }
-        // Drain any remaining queued commands before stepping.
-        if let Some(w) = wake.as_ref() {
-            w.clear();
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
-                break 'outer;
+            if !joined || Instant::now() >= deadline {
+                break;
             }
+            // Active display-paced clients step every 4–16 ms, so deliver host
+            // updates cleanly at the top of `tick_with_keyboard_inner` instead
+            // of running Lua dispatch mid-sleep inside `client_wait`.
+            if !active_presenting && guest.has_pending_messages() {
+                let budget = STREAM_DRAIN_BUDGET.min(deadline.saturating_duration_since(Instant::now()));
+                match guest.drain_pending_messages(&mut game, &mut host, budget) {
+                    Ok(live) => dirty_live |= live,
+                    Err(err) => {
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.log.extend(std::mem::take(&mut game.log));
+                            mb.disconnected = Some(err);
+                        }
+                        mailbox_ready.notify_all();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let wait_ms = wait_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let cmd_drain_start = trace.then(Instant::now);
+        // Drain any remaining queued commands before stepping. Each `ClientCmd::Wake`
+        // clears `LocalWake::pending` inside `handle_cmd` so a concurrent `notify()`
+        // during the drain can never leave `pending == true` with an empty queue.
+        let before_drain_frame = game.frame_no;
+        let (stopped, extra_cmds) = drain_queued_cmds(
+            cmd_rx.try_iter().take(64),
+            &mut game,
+            &mut source,
+            &mut pending,
+            &mailbox,
+            wake.as_deref(),
+            client_id,
+            &name,
+        );
+        cmds_drained += extra_cmds;
+        if stopped {
+            break 'outer;
+        }
+        if game.frame_no != before_drain_frame {
+            last_display_at = Some(Instant::now());
         }
         // Apply any deferred Explorer edits once joined.
         if joined && !pending.queued_edits.is_empty() {
             let edits = std::mem::take(&mut pending.queued_edits);
             game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
         }
+        let cmd_drain_ms = cmd_drain_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         let step_start = Instant::now();
+        let raw_gap_ms = step_start.duration_since(last_step).as_secs_f64() * 1000.0;
         let dt = step_start
             .duration_since(last_step)
             .as_secs_f32()
-            .clamp(1.0 / 240.0, rustudio_core::mech::MAX_FRAME_DT);
+            .clamp(1.0 / 360.0, rustudio_core::mech::MAX_FRAME_DT);
         last_step = step_start;
 
+        if joined {
+            if rustudio_core::profiler::active() {
+                use rustudio_core::profiler::{counter_unit, mark, Cat, Unit};
+                counter_unit("Client step gap", Cat::Script, Unit::Ms, raw_gap_ms);
+                if raw_gap_ms >= CLIENT_STALL_MS {
+                    mark("client_step_stall", Cat::Script);
+                }
+            }
+            if raw_gap_ms >= CLIENT_STALL_MS {
+                rustudio_core::bench::add("client_step_stalls", raw_gap_ms, 1);
+            }
+        }
+
         let kb = pending.take_keyboard();
+        let mut poll_assets_ms = 0.0f64;
+        let mut tick_ms = 0.0f64;
         let step_result = {
             let _scope = rustudio_core::bench::scope("client_step");
+            let t_poll = trace.then(Instant::now);
             game.poll_assets();
-            guest.tick_with_keyboard(&mut game, &mut host, &kb, dt, pending.is_focused)
+            if let Some(t) = t_poll {
+                poll_assets_ms = t.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_tick = trace.then(Instant::now);
+            let res = guest.tick_with_keyboard(&mut game, &mut host, &kb, dt, pending.is_focused);
+            if let Some(t) = t_tick {
+                tick_ms = t.elapsed().as_secs_f64() * 1000.0;
+            }
+            res
         };
         match step_result {
             Ok(is_joined) => {
@@ -571,6 +851,7 @@ fn run_client_thread(
                     game.sync_view_size();
                 }
                 if joined {
+                    let t_cap = trace.then(Instant::now);
                     let queue_has_room = mailbox
                         .lock()
                         .map(|mb| mb.frames.len() < MAX_QUEUED_CLIENT_SNAPSHOTS)
@@ -580,11 +861,16 @@ fn run_client_thread(
                         let _cap = rustudio_core::bench::scope("client_capture");
                         capture_client_frame(&mut game, &mut source, client_id, &name, want_snap)
                     };
+                    let capture_ms = t_cap.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
                     let log = std::mem::take(&mut game.log);
                     let scopes = rustudio_core::bench::take_sections();
                     let terrain_lod = game.mesh_terrain_lod();
+                    let step_secs = step_start.elapsed().as_secs_f32();
+                    let t_mb = trace.then(Instant::now);
                     if let Ok(mut mb) = mailbox.lock() {
                         mb.joined = true;
+                        mb.published_frame = mb.published_frame.max(game.frame_no);
+                        mb.last_step_secs = step_secs;
                         if let Some(frame) = frame {
                             if frame.snapshot.as_ref().is_some_and(|s| s.replaces_document()) {
                                 mb.frames.clear();
@@ -592,7 +878,9 @@ fn run_client_thread(
                             if frame.snapshot.is_some() {
                                 mb.frames.push(frame);
                             } else if let Some(last) = mb.frames.last_mut().filter(|f| f.snapshot.is_none()) {
+                                let prev_ack = last.tb_ack_seq;
                                 *last = frame;
+                                last.tb_ack_seq = last.tb_ack_seq.max(prev_ack);
                             } else if mb.frames.is_empty() {
                                 mb.frames.push(frame);
                             }
@@ -607,6 +895,23 @@ fn run_client_thread(
                             mb.terrain_lod.extend(terrain_lod);
                         }
                     }
+                    mailbox_ready.notify_all();
+                    if trace {
+                        let now_pub = Instant::now();
+                        let mailbox_ms = t_mb.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                        if let Some(prev_pub) = last_publish_at {
+                            let gap_ms = now_pub.saturating_duration_since(prev_pub).as_secs_f64() * 1000.0;
+                            if gap_ms > super::stall_trace::THRESHOLD_MS {
+                                let play_time_s = game.play.as_ref().map_or(0.0, |s| s.time);
+                                super::stall_trace::write_line(format_args!(
+                                    "CLIENT id={client_id} gap_ms={gap_ms:.1} wait_ms={wait_ms:.1} cmd_drain_ms={cmd_drain_ms:.1} poll_assets_ms={poll_assets_ms:.1} recv_drain_ms={:.1} tick_ms={tick_ms:.1} capture_ms={capture_ms:.1} mailbox_ms={mailbox_ms:.1} play_time_s={play_time_s:.3} cmds_drained={cmds_drained} host_msgs_drained={}",
+                                    guest.last_recv_drain_ms,
+                                    guest.last_host_msgs_drained,
+                                ));
+                            }
+                        }
+                        last_publish_at = Some(now_pub);
+                    }
                 }
             }
             Err(err) => {
@@ -614,30 +919,58 @@ fn run_client_thread(
                     mb.log.extend(std::mem::take(&mut game.log));
                     mb.disconnected = Some(err);
                 }
+                mailbox_ready.notify_all();
                 break 'outer;
             }
         }
 
-        let interval = if pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot) {
+        let interval = if pending.active() {
             ACTIVE_CLIENT_STEP
         } else {
             BG_CLIENT_STEP
         };
-        next_step_at = step_start + interval;
+        next_step_at = advance_next_step_at(next_step_at, step_start, interval);
     }
 
     game.stop_play_now(&mut host);
     if let Ok(mut mb) = mailbox.lock() {
         mb.log.extend(std::mem::take(&mut game.log));
+        if mb.disconnected.is_none() {
+            mb.disconnected = Some("stopped".to_string());
+        }
     }
+    mailbox_ready.notify_all();
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drain_queued_cmds(
+    cmds: impl Iterator<Item = ClientCmd>,
+    game: &mut Game,
+    source: &mut SnapshotSource,
+    pending: &mut PendingClientInput,
+    mailbox: &Arc<Mutex<ClientMailbox>>,
+    wake: Option<&crate::play::network::LocalWake>,
+    client_id: u64,
+    name: &str,
+) -> (bool, u32) {
+    let mut drained = 0u32;
+    for cmd in cmds {
+        drained += 1;
+        if handle_cmd(cmd, game, source, pending, mailbox, wake, client_id, name) {
+            return (true, drained);
+        }
+    }
+    (false, drained)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_cmd(
     cmd: ClientCmd,
     game: &mut Game,
     source: &mut SnapshotSource,
     pending: &mut PendingClientInput,
     mailbox: &Arc<Mutex<ClientMailbox>>,
+    wake: Option<&crate::play::network::LocalWake>,
     client_id: u64,
     name: &str,
 ) -> bool {
@@ -646,6 +979,7 @@ fn handle_cmd(
             pending.apply_frame(game, *frame);
         }
         ClientCmd::SetMode {
+            frame_no,
             needs_snapshot,
             is_focused,
             full_quality,
@@ -653,13 +987,20 @@ fn handle_cmd(
             profile_lua,
         } => {
             rustudio_core::bench::set_lua_profiling(profile_lua);
+            if frame_no != 0 {
+                game.frame_no = frame_no;
+            }
             pending.needs_snapshot = needs_snapshot;
             pending.is_focused = is_focused;
             pending.full_quality = full_quality;
             pending.audible = audible;
             pending.sync_audio(game);
         }
-        ClientCmd::Wake => {}
+        ClientCmd::Wake => {
+            if let Some(w) = wake {
+                w.clear();
+            }
+        }
         ClientCmd::Edits(edits) => {
             if game.play.is_some() {
                 game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
@@ -696,4 +1037,267 @@ fn handle_cmd(
         ClientCmd::Shutdown => return true,
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> ClientInitCfg {
+        ClientInitCfg {
+            viewport_rect: Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0)),
+            native_safe_insets: [0.0; 4],
+            device: None,
+            input_flip: InputFlip::default(),
+            controller_on: false,
+            keep_game_settings: false,
+            multi_window: false,
+            default_full_quality: true,
+            needs_snapshot: true,
+            is_focused: true,
+            audible: false,
+            avatar: None,
+            account: crate::account::Account::new(),
+            place_path: None,
+        }
+    }
+
+    fn input_frame(phys: PhysicalKeys) -> ClientInputFrame {
+        ClientInputFrame {
+            keyboard: PlayKeyboard::focused(),
+            phys,
+            viewport: Rect::NOTHING,
+            native_safe_insets: [0.0; 4],
+            device: None,
+            input_flip: InputFlip::default(),
+            controller_on: false,
+            frame_no: 1,
+            profile_lua: false,
+            events: PlayInput::default(),
+            gui_events: Vec::new(),
+            gui_layout: None,
+            mouse_delta: glam::Vec2::ZERO,
+            mouse_moved: false,
+            mouse_move_processed: false,
+            mouse_buttons: Vec::new(),
+            touch_input: Vec::new(),
+            wheel: Vec::new(),
+            wheel_processed: false,
+            menu_open: false,
+            menu_events: Vec::new(),
+            settings: Vec::new(),
+            reset: false,
+            leave: false,
+            key_taps: Vec::new(),
+            active: true,
+            edits: Vec::new(),
+            is_focused: true,
+            needs_snapshot: true,
+            full_quality: true,
+            audible: false,
+        }
+    }
+
+    #[test]
+    fn coalesced_space_press_and_release_preserves_tap_for_render_step() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let mut pending = PendingClientInput::new(&test_cfg());
+
+        // Frame 1: Space pressed (held in phys, not in key_taps).
+        let mut phys1 = PhysicalKeys::default();
+        phys1.ingest_events(&[egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        pending.apply_frame(&mut game, input_frame(phys1));
+
+        // Frame 2 arrives before client ticks: Space released.
+        pending.apply_frame(&mut game, input_frame(PhysicalKeys::default()));
+
+        let kb = pending.take_keyboard();
+        let keys_n = game.capture_play_keys(&kb);
+        assert!(
+            keys_n.began.iter().any(|(k, p)| k == "Space" && !p),
+            "coalesced Space tap must emit InputBegan on frame N: {:?}",
+            keys_n.began
+        );
+        assert!(
+            !keys_n.ended.iter().any(|(k, _)| k == "Space"),
+            "unprocessed Space tap must not fire InputEnded before RenderStepped on frame N: {:?}",
+            keys_n.ended
+        );
+
+        // Next frame with no keys down fires InputEnded naturally.
+        let keys_n1 = game.capture_play_keys(&kb);
+        assert!(
+            keys_n1.ended.iter().any(|(k, _)| k == "Space"),
+            "Space tap must emit InputEnded on frame N+1: {:?}",
+            keys_n1.ended
+        );
+    }
+
+    #[test]
+    fn early_wakes_never_drift_next_step_at_into_the_future() {
+        let base = Instant::now();
+        let mut step_start = base;
+        let mut next_step_at = base;
+        for i in 0..200u64 {
+            // Simulate continuous 109–240 Hz display/input wakes (4 ms and 9 ms apart).
+            let delta = if i % 2 == 0 {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_millis(9)
+            };
+            step_start += delta;
+            next_step_at = advance_next_step_at(next_step_at, step_start, ACTIVE_CLIENT_STEP);
+            assert!(
+                next_step_at <= step_start + ACTIVE_CLIENT_STEP,
+                "wake {i} drifted next_step_at beyond step_start + ACTIVE_CLIENT_STEP: {:?}",
+                next_step_at.saturating_duration_since(step_start)
+            );
+        }
+        // Stall recovery: after a 250 ms gap, next_step_at snaps to step_start + interval.
+        let after_stall = step_start + Duration::from_millis(250);
+        let recovered = advance_next_step_at(next_step_at, after_stall, ACTIVE_CLIENT_STEP);
+        assert_eq!(recovered, after_stall + ACTIVE_CLIENT_STEP);
+    }
+
+    #[test]
+    fn concurrent_wake_during_cmd_drain_never_strands_pending() {
+        let wake = crate::play::network::LocalWake::new_for_test();
+        let (tx, rx) = mpsc::channel::<ClientCmd>();
+        let wake_tx = tx.clone();
+        wake.bind(move || {
+            let _ = wake_tx.send(ClientCmd::Wake);
+        });
+
+        let mut game = Game::new(None);
+        let mut source = SnapshotSource::default();
+        let mut pending = PendingClientInput::new(&test_cfg());
+        let mailbox = Arc::new(Mutex::new(ClientMailbox::default()));
+
+        // Force the producer to notify after the first dequeue but before
+        // the consumer fetches the second command. No sleep or race lottery.
+        tx.send(ClientCmd::Input(Box::new(input_frame(PhysicalKeys::default())))).unwrap();
+        let (start, ready) = mpsc::sync_channel(0);
+        let (sent, done) = mpsc::sync_channel(0);
+        let producer = Arc::clone(&wake);
+        let thread = thread::spawn(move || {
+            ready.recv().unwrap();
+            producer.trigger_for_test();
+            sent.send(()).unwrap();
+        });
+        let cmds = rx.try_iter().inspect(|cmd| {
+            if matches!(cmd, ClientCmd::Input(_)) {
+                start.send(()).unwrap();
+                done.recv().unwrap();
+                assert!(wake.is_pending_for_test());
+            }
+        });
+        let (stopped, drained) =
+            drain_queued_cmds(cmds, &mut game, &mut source, &mut pending, &mailbox, Some(&*wake), 1, "Client");
+        assert!(!stopped);
+        assert_eq!(drained, 2);
+        thread.join().unwrap();
+        assert!(
+            !wake.is_pending_for_test(),
+            "draining a queued ClientCmd::Wake must clear LocalWake::pending"
+        );
+
+        // A subsequent host update must still deliver a fresh Wake command.
+        wake.trigger_for_test();
+        assert!(matches!(rx.try_recv(), Ok(ClientCmd::Wake)));
+    }
+
+    fn dummy_published_frame(client_id: u64) -> ClientPublishedFrame {
+        ClientPublishedFrame {
+            client_id,
+            name: "Client".to_string(),
+            snapshot: None,
+            view: PlayView {
+                has_character: true,
+                skip: Default::default(),
+                chat_on: true,
+                topbar_inset: None,
+                backpack_on: true,
+                emotes_on: true,
+                hotbar: Default::default(),
+                status: Default::default(),
+                settings: None,
+            },
+            mouse_behavior: 0,
+            mouse_icon: true,
+            camera_scriptable: false,
+            cursor_image: None,
+            clickable: false,
+            kicked: None,
+            core_scripts_active: false,
+            chat_on: true,
+            topbar_inset: None,
+            flashes: Vec::new(),
+            has_character: true,
+            leave_requested: false,
+            tb_ack_seq: 0,
+        }
+    }
+
+    #[test]
+    fn bounded_join_hands_off_frames_1_to_1_and_bypasses_on_overrun() {
+        let mailbox = Arc::new(Mutex::new(ClientMailbox {
+            joined: true,
+            ..Default::default()
+        }));
+        let ready = Arc::new(Condvar::new());
+        let mut tracker = JoinTracker::default();
+
+        // 1) In-budget handoff: worker publishes frame 10 ~1 ms after Main begins
+        // draining; Main receives it in 1:1 lockstep without entering overrun.
+        tracker.note_sent(10);
+        let mb_w = Arc::clone(&mailbox);
+        let ready_w = Arc::clone(&ready);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1));
+            let mut mb = mb_w.lock().unwrap();
+            mb.published_frame = 10;
+            mb.last_step_secs = 0.0015;
+            mb.frames.push(dummy_published_frame(1));
+            drop(mb);
+            ready_w.notify_all();
+        });
+        let (frames, ..) = tracker.drain(&mailbox, &ready, Duration::from_millis(20)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(frames.len(), 1, "Main must receive frame 10 in lockstep");
+        assert!(!tracker.overrunning);
+
+        // 2) Overrun bypass: worker stalls past the budget; Main returns cleanly
+        // without deadlocking and flips into non-blocking overrun mode.
+        tracker.note_sent(11);
+        let t0 = Instant::now();
+        let (frames, ..) = tracker.drain(&mailbox, &ready, Duration::from_millis(4)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(frames.is_empty());
+        assert!(tracker.overrunning);
+        assert!(elapsed < Duration::from_millis(40), "overrun wait stalled: {elapsed:?}");
+
+        // 3) While overrunning, subsequent drains are immediate non-blocking polls.
+        let t1 = Instant::now();
+        let (frames, ..) = tracker.drain(&mailbox, &ready, Duration::from_millis(50)).unwrap();
+        assert!(frames.is_empty());
+        assert!(t1.elapsed() < Duration::from_millis(10), "overrunning poll must not wait");
+
+        // 4) Recovery: once worker catches up with fast steps, bounded join resumes.
+        {
+            let mut mb = mailbox.lock().unwrap();
+            mb.published_frame = 11;
+            mb.last_step_secs = 0.002;
+            mb.frames.push(dummy_published_frame(1));
+        }
+        let (frames, ..) = tracker.drain(&mailbox, &ready, Duration::from_millis(4)).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(!tracker.overrunning, "tracker must resume bounded join after recovery");
+    }
 }

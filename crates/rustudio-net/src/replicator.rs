@@ -1442,6 +1442,10 @@ pub struct Decoder {
     /// used to resolve `<hash> 0x01` echo markers when the server references a
     /// string that only this client had sent.
     sent_shared: Option<Arc<Mutex<crate::writer::SharedSent>>>,
+    /// Hashes of shared strings received inline from the server on this
+    /// connection, allowing outgoing items to use compact `<hash> 0x01` echo
+    /// markers instead of re-uploading known contents.
+    received_shared: Option<Arc<Mutex<std::collections::HashSet<[u8; 16]>>>>,
     /// Undecoded tails of the initial-stream stages (records cross chunks).
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
@@ -1694,8 +1698,10 @@ impl Decoder {
                 // "/asset/?id=…"`, prefix tag 0x08 then the suffix; read
                 // plain it desynced the item ("WrapTarget: prop 63")]. Join
                 // data's records carry them plain (they decode only so).
+                // Group 2 (early) uses content-prefix compression (0x21);
+                // Group 1 (normal, including 0x3d Content) uses plain URIs.
                 let (_, mut early_props) = self.props(ci, c, true)?;
-                let (class, props) = self.props(ci, c, true)?;
+                let (class, props) = self.props(ci, c, false)?;
                 early_props.extend(props);
                 for (_, value) in &early_props {
                     if let PropValue::SharedHash(expected) = value {
@@ -2179,6 +2185,16 @@ impl Decoder {
         self.sent_shared = Some(sent);
     }
 
+    /// Attaches a shared set populated whenever the server sends an inline
+    /// shared string (`<hash> 0x00 <bytes>`), so the client's writer can echo
+    /// those hashes compactly (`<hash> 0x01`).
+    pub fn set_received_shared(
+        &mut self,
+        received: Arc<Mutex<std::collections::HashSet<[u8; 16]>>>,
+    ) {
+        self.received_shared = Some(received);
+    }
+
     fn resolve_echo_shared(&mut self, hash: [u8; 16]) {
         if let Some(bytes) = self
             .sent_shared
@@ -2206,6 +2222,11 @@ impl Decoder {
                 let len = c.varint()? as usize;
                 let data = c.take(len)?.to_vec();
                 self.shared.insert(*expected, data);
+                if let Some(received) = self.received_shared.as_ref() {
+                    if let Ok(mut set) = received.lock() {
+                        set.insert(*expected);
+                    }
+                }
                 Ok(())
             }
             1 => {
@@ -2233,9 +2254,9 @@ impl Decoder {
         Ok(())
     }
 
-    /// Class-local props until `ff`; `prefixed`: ContentId (0x21) values
-    /// carry the schema's content prefix (NewObject items) or not (join data
-    /// records). A Content (0x3d) URI here is plain either way.
+    /// Class-local props until `ff`; `prefixed`: whether `ContentId` / `Content`
+    /// URIs carry the schema's content-prefix tag byte (`true` for `NewObject`
+    /// Group 2; `false` for `NewObject` Group 1 and `JoinData`).
     fn props(&self, ci: u16, c: &mut Cur, prefixed: bool) -> R<(String, Props)> {
         let s = self.schema()?;
         let cls = s
@@ -2252,7 +2273,7 @@ impl Decoder {
                 .props
                 .get(usize::from(pi))
                 .ok_or_else(|| DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
-            let v = s.value_with(p.ty, c, prefixed && p.ty == 0x21)?;
+            let v = s.value_with(p.ty, c, prefixed)?;
             props.push((p.name.clone(), v));
         }
         Ok((cls.name.clone(), props))

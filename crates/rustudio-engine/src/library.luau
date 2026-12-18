@@ -2707,18 +2707,28 @@ local function render_sort()
         return a.n < b.n
     end)
 end
-local function run_render_steps(dt)
+local function run_render_steps(dt, before_post_character)
     local snap = render_order
+    local hook_ran = false
     for _, e in snap do
         if e.active then
+            if before_post_character and not hook_ran and e.p > 300 then
+                hook_ran = true
+                before_post_character()
+            end
             __rs_run_bound(e.name, e.ident, 0, e.binder, e.fn, dt)
         end
     end
+    if before_post_character and not hook_ran then
+        before_post_character()
+    end
 end
-__rs_run_render_steps = function(dt)
+__rs_run_render_steps = function(dt, before_post_character)
     if #render_order > 0 then
         render_ran = true
-        run_render_steps(dt)
+        run_render_steps(dt, before_post_character)
+    elseif before_post_character then
+        before_post_character()
     end
 end
 local render_seq = 0

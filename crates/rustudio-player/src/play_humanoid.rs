@@ -545,26 +545,87 @@ impl Game {
         }
         // Peer-sent one-shot character velocity writes and client movers.
         let peer_movers = if !char_server_owned {
-            if let Some(peer) = s
+            let (host_state, host_sim_gen) = s
+                .character
+                .as_ref()
+                .map_or((State::Freefall, 0), |c| (c.state, c.state_sim_gen));
+            let (vel_writes, ang_vel, movers) = if let Some(peer) = s
                 .client
                 .as_mut()
                 .and_then(|c| c.world.as_mut())
                 .and_then(|w| w.play_peer.as_deref_mut())
             {
-                if let Some(v) = peer.linear_velocity.take() {
-                    s.physics.set_humanoid_velocity(model, Some(v), None);
-                }
-                if let Some(w) = peer.angular_velocity.take() {
-                    s.physics.set_humanoid_velocity(model, None, Some(w));
-                }
-                if peer.movers.is_empty() {
+                let vw = std::mem::take(&mut peer.linear_velocity_writes);
+                let av = peer.angular_velocity.take();
+                let mv = if peer.movers.is_empty() {
                     None
                 } else {
                     Some(peer.movers.clone())
-                }
+                };
+                (vw, av, mv)
             } else {
-                None
+                (Vec::new(), None, None)
+            };
+            if !vel_writes.is_empty() {
+                let mut v_live = s.physics.humanoid_com_velocity(model).unwrap_or(Vec3::ZERO);
+                let mut changed = false;
+                for vw in vel_writes {
+                    if vw.additive {
+                        if let Some(base) = vw.base {
+                            let mut dv = vw.vel - base;
+                            // Causal fence: ignore stale downward impulses computed on the
+                            // ground after the host transitioned to `Jumping`/`Freefall`.
+                            let suppress_down_y = matches!(host_state, State::Jumping | State::Freefall)
+                                && dv.y < 0.0
+                                && (vw.observed_state == Some(State::Running)
+                                    || (vw.observed_sim_gen < host_sim_gen
+                                        && matches!(vw.observed_state, Some(State::Running | State::Landed))));
+                            if suppress_down_y {
+                                dv.y = 0.0;
+                            }
+                            if dv.length_squared() > 1e-8 {
+                                v_live += dv;
+                                changed = true;
+                            }
+                        }
+                    } else if let Some(base) =
+                        vw.base.filter(|b| !(vw.vel == Vec3::ZERO && b.length_squared() > 1e-4))
+                    {
+                        let dv = vw.vel - base;
+                        // Causal fence: suppress stale downward vertical assignments computed
+                        // on the ground after the host transitioned to `Jumping`/`Freefall`.
+                        let suppress_down_y = matches!(host_state, State::Jumping | State::Freefall)
+                            && dv.y < 0.0
+                            && (vw.observed_state == Some(State::Running)
+                                || (vw.observed_sim_gen < host_sim_gen
+                                    && matches!(vw.observed_state, Some(State::Running | State::Landed))));
+                        // Preserve untouched axes from live host velocity; assign modified axes
+                        // idempotently so repeated writes against stale guest snapshots never accumulate.
+                        if dv.x.abs() > 1e-4 {
+                            v_live.x = vw.vel.x;
+                            changed = true;
+                        }
+                        if dv.y.abs() > 1e-4 && !suppress_down_y {
+                            v_live.y = vw.vel.y;
+                            changed = true;
+                        }
+                        if dv.z.abs() > 1e-4 {
+                            v_live.z = vw.vel.z;
+                            changed = true;
+                        }
+                    } else {
+                        v_live = vw.vel;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    s.physics.set_humanoid_velocity(model, Some(v_live), None);
+                }
             }
+            if let Some(w) = ang_vel {
+                s.physics.set_humanoid_velocity(model, None, Some(w));
+            }
+            movers
         } else {
             if let Some(peer) = s
                 .client
@@ -572,7 +633,7 @@ impl Game {
                 .and_then(|c| c.world.as_mut())
                 .and_then(|w| w.play_peer.as_deref_mut())
             {
-                peer.linear_velocity = None;
+                peer.linear_velocity_writes.clear();
                 peer.angular_velocity = None;
             }
             None
@@ -1293,6 +1354,8 @@ impl Game {
             }
             if let Some((_, to)) = change {
                 ch.state = to;
+                s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
+                ch.state_sim_gen = s.state_sim_gen;
                 hd.hum.state = to;
                 ch.ladder_wait = 0;
                 ch.last_speed = -1.0;
@@ -1422,6 +1485,8 @@ impl Game {
         }
         if let Some((_, to)) = change {
             ch.state = to;
+            s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
+            ch.state_sim_gen = s.state_sim_gen;
             ch.ladder_wait = 0;
             // A new state's first speed is always told (Studio fires
             // Running(0) in the frame Landed → Running: feel/traces/studio.log).

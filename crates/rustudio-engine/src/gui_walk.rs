@@ -3885,7 +3885,8 @@ impl Walk<'_, '_> {
         // for what draws past the box: text overflow, shadows).
         let culled = me.aff.is_id()
             && !rect.expand(mech::GUI_CULL_MARGIN * me.scale).intersects(dn.clip)
-            && child_of_class(d, r, "UIStroke").is_none();
+            && child_of_class(d, r, "UIStroke").is_none()
+            && child_of_class(d, r, "UIShadow").is_none();
         // Record only UI modifiers (and nested modifiers such as a UIStroke's
         // UIGradient), not non-UI subtrees like a ViewportFrame's 3D WorldModel
         // or script/Folder children (handled by `children()`). Culled objects
@@ -6397,9 +6398,9 @@ mod layout_tests {
         out.textures_delta.clear();
     }
 
-    /// UIShadow: a drop shadow of the box — soft over BlurRadius (10 px:
-    /// from 5 px inside the box's edge to 5 px out), in its Color at
-    /// 1 - Transparency — drawn under the box's background.
+    /// UIShadow: outer drop shadow uses ±1.5*BlurRadius (3σ) outlines sampling
+    /// the 1D Gaussian CDF LUT texture, drawn under the box's background in its
+    /// Color at 1 - Transparency.
     #[test]
     fn ui_shadow_under_the_box() {
         use rbx_dom_weak::types::Color3;
@@ -6424,16 +6425,245 @@ mod layout_tests {
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
-            let shadow = walk.items.iter().find(|it| bounds(it).min.x < 46.0).expect("a shadow item");
+            let shadow = walk.items.iter().find(|it| bounds(it).min.x < 40.0).expect("a shadow item");
             let b = bounds(shadow);
-            assert!((b.min.x - 45.0).abs() < 0.5 && (b.max.x - 155.0).abs() < 0.5 && (b.min.y - 45.0).abs() < 0.5 && (b.max.y - 105.0).abs() < 0.5, "{b:?}");
+            // 1.5 * BlurRadius = 15 px outward from [50, 150] x [50, 100].
+            assert!((b.min.x - 35.0).abs() < 0.5 && (b.max.x - 165.0).abs() < 0.5 && (b.min.y - 35.0).abs() < 0.5 && (b.max.y - 115.0).abs() < 0.5, "{b:?}");
             let bg = walk.items.iter().find(|it| (bounds(it).min.x - 50.0).abs() < 0.01 && (bounds(it).max.x - 150.0).abs() < 0.01).expect("the background");
             assert!(shadow.seq < bg.seq, "the shadow is under the box");
             let Shape::Mesh(m) = &shadow.shape else { panic!("a mesh") };
+            assert_ne!(m.texture_id, egui::TextureId::default(), "uses 1D Gaussian LUT texture");
             assert!(m.vertices.iter().all(|v| v.color.g() == 0 && v.color.b() == 0), "red");
             let a = m.vertices.iter().map(|v| v.color.a()).max().unwrap();
             assert!((a as i32 - 128).abs() <= 2, "half transparent at the fullest: {a}");
-            assert!(m.vertices.iter().any(|v| v.color.a() == 0), "faded out at the edge");
+            let u_min = m.vertices.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
+            let u_max = m.vertices.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!(u_min < 0.01, "outer outline samples LUT 0: {u_min}");
+            assert!(u_max > 0.99, "inner outline samples LUT 1: {u_max}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// UIShadow parity for large blur (`1.5 * BlurRadius > min_half`): both outer
+    /// and inset shadows attenuate opacity smoothly, clamp inner outline to the
+    /// center with mirrored LUT coordinates (`u_outer = 2/3`, `u_inset = 1/3`),
+    /// and keep inset shadow clipped inside the host rect with smooth center.
+    #[test]
+    fn ui_shadow_large_blur_outer_and_inset_parity() {
+        use rbx_dom_weak::types::Color3;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let outer_frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))));
+        doc.dom.insert(outer_frame, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 100))
+            .with_property("Color", Color3::new(0.0, 0.0, 0.0))
+            .with_property("Transparency", 0.5f32));
+        let inset_frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 450), UDim::new(0.0, 200)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))));
+        doc.dom.insert(inset_frame, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 100))
+            .with_property("Color", Color3::new(0.0, 0.0, 0.0))
+            .with_property("Transparency", 0.5f32)
+            .with_property("Inset", true));
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let bounds = |it: &Item| it.shape.visual_bounding_rect();
+
+            // Outer shadow expands by 1.5 * 100 = 150 px -> [50, 450] x [50, 450].
+            let outer_sh = walk.items.iter().find(|it| (bounds(it).min.x - 50.0).abs() < 1.0).expect("outer shadow");
+            let ob = bounds(outer_sh);
+            assert!((ob.max.x - 450.0).abs() < 1.0 && (ob.min.y - 50.0).abs() < 1.0 && (ob.max.y - 450.0).abs() < 1.0, "{ob:?}");
+            let Shape::Mesh(om) = &outer_sh.shape else { panic!("outer mesh") };
+            // Attenuated alpha: 0.5 * erf(1/sqrt2) * erf(sqrt2) ≈ 0.3258 -> ~83/255.
+            let oa = om.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!((oa as i32 - 83).abs() <= 2, "attenuated outer alpha: {oa}");
+            let ou_max = om.vertices.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!((ou_max - (0.5 + (2.0 / 3.0) * 255.0) / 256.0).abs() < 0.01, "collapsed inner u=2/3: {ou_max}");
+
+            // Inset shadow is clipped to [450, 550] x [200, 300] and drawn over bg.
+            let inset_items: Vec<&Item> = walk.items.iter().filter(|it| (bounds(it).min.x - 450.0).abs() < 0.5 && (bounds(it).max.x - 550.0).abs() < 0.5).collect();
+            assert!(inset_items.len() >= 2, "bg + inset shadow");
+            let inset_sh = inset_items.last().unwrap();
+            assert!(inset_sh.seq > inset_items[0].seq, "inset shadow over bg");
+            let Shape::Mesh(im) = &inset_sh.shape else { panic!("inset mesh") };
+            assert_eq!(im.texture_id, om.texture_id, "shares 1D Gaussian LUT texture");
+            let ia = im.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!((ia as i32 - 83).abs() <= 2, "attenuated inset alpha: {ia}");
+            let iu_min = im.vertices.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
+            // Center of collapsed inset box has u = 1/3 (non-zero Gaussian shadow).
+            assert!((iu_min - (0.5 + (1.0 / 3.0) * 255.0) / 256.0).abs() < 0.01, "inset center u=1/3: {iu_min}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// UIShadow edge cases: sharp `BlurRadius = 0`, `ShowBehindParent = false`
+    /// knockout, and child `UIGradient` preserving LUT texture & UVs.
+    #[test]
+    fn ui_shadow_sharp_knockout_and_gradient() {
+        use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        // 1. Sharp outer shadow (BlurRadius = 0) with Offset and ShowBehindParent = false.
+        let f_sharp = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 40))));
+        doc.dom.insert(f_sharp, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 0))
+            .with_property("Offset", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))
+            .with_property("ShowBehindParent", false)
+            .with_property("Color", Color3::new(0.0, 1.0, 0.0))
+            .with_property("Transparency", 0.0f32));
+        // 2. Blurred outer shadow with UIGradient child.
+        let f_grad = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 140), UDim::new(0.0, 20)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 40))));
+        let sh_grad = doc.dom.insert(f_grad, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 12))
+            .with_property("Color", Color3::new(1.0, 1.0, 1.0))
+            .with_property("Transparency", 0.0f32));
+        doc.dom.insert(sh_grad, InstanceBuilder::new("UIGradient")
+            .with_property("Color", ColorSequence {
+                keypoints: vec![
+                    ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                    ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+                ],
+            }));
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 200.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let bounds = |it: &Item| it.shape.visual_bounding_rect();
+
+            // Sharp shadow knocked out behind [20, 80] x [20, 60] extends to [30, 90] x [30, 70].
+            let sharp = walk.items.iter().find(|it| (bounds(it).max.x - 90.0).abs() < 0.5).expect("sharp shadow");
+            let Shape::Mesh(sm) = &sharp.shape else { panic!("sharp mesh") };
+            assert_eq!(sm.texture_id, egui::TextureId::default(), "sharp shadow needs no LUT texture");
+            assert!(!sm.indices.is_empty(), "visible offset strip survives knockout");
+
+            // Gradient shadow preserves LUT texture & UVs while tinting left red -> right blue.
+            let gsh = walk.items.iter().find(|it| bounds(it).min.x > 115.0 && bounds(it).max.x > 235.0).expect("gradient shadow");
+            let Shape::Mesh(gm) = &gsh.shape else { panic!("gradient mesh") };
+            assert_ne!(gm.texture_id, egui::TextureId::default(), "gradient shadow keeps LUT texture");
+            assert!(gm.vertices.iter().any(|v| v.color.r() > 200 && v.color.b() < 50), "red stop applied");
+            assert!(gm.vertices.iter().any(|v| v.color.b() > 200 && v.color.r() < 50), "blue stop applied");
+            let gu_min = gm.vertices.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
+            let gu_max = gm.vertices.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!(gu_min < 0.01 && gu_max > 0.99, "gradient preserves LUT UV range: {gu_min}..{gu_max}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// UIShadow `Spread` is total box growth (`0.5 * spread` per side) and clamps
+    /// `UICorner` radii (e.g. `UDim.new(1, 0)` circular badge) before expanding.
+    /// Verifies both `Scale` and `Offset` `BlurRadius`/`Spread` + `Transparency`
+    /// on outer and inset shadows.
+    #[test]
+    fn ui_shadow_spread_half_per_side_and_scale_offset() {
+        use rbx_dom_weak::types::Color3;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+
+        // 1. Circular 40x40 badge (UICorner(1,0)) with Scale BlurRadius=0.3 (12 px) and
+        //    Scale Spread=(0.5, 0.5) (20 px total -> +10 px/side -> 60x60 base, +18 px blur -> 96x96 outer).
+        let badge = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40))));
+        doc.dom.insert(badge, InstanceBuilder::new("UICorner")
+            .with_property("CornerRadius", UDim::new(1.0, 0)));
+        doc.dom.insert(badge, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.3, 0))
+            .with_property("Spread", UDim2::new(UDim::new(0.5, 0), UDim::new(0.5, 0)))
+            .with_property("Color", Color3::new(1.0, 0.42, 0.43))
+            .with_property("Transparency", 0.25f32));
+
+        // 2. Sharp Offset Spread=(0, 20, 0, 10) on 100x60 frame -> 120x70 (+10x, +5y per side).
+        let off_frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 60))));
+        doc.dom.insert(off_frame, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 0))
+            .with_property("Spread", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 10)))
+            .with_property("Color", Color3::new(0.0, 0.0, 1.0))
+            .with_property("Transparency", 0.5f32));
+
+        // 3. Sharp Inset shadow with Offset Spread=(0, 20, 0, 20) on 100x100 frame:
+        //    hole shrinks by 10 px per side (80x80) instead of 20 px per side (60x60).
+        let inset_frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 500), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))));
+        doc.dom.insert(inset_frame, InstanceBuilder::new("UIShadow")
+            .with_property("BlurRadius", UDim::new(0.0, 0))
+            .with_property("Spread", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+            .with_property("Inset", true)
+            .with_property("Color", Color3::new(0.0, 0.0, 0.0))
+            .with_property("Transparency", 0.0f32));
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 300.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let bounds = |it: &Item| it.shape.visual_bounding_rect();
+
+            // 1. Badge shadow: center (120, 120), outer radius = 20 + 10 + 18 = 48 -> [72, 168] x [72, 168].
+            let bsh = walk.items.iter().find(|it| (bounds(it).min.x - 72.0).abs() < 1.0).expect("badge shadow");
+            let bb = bounds(bsh);
+            assert!((bb.max.x - 168.0).abs() < 1.0 && (bb.min.y - 72.0).abs() < 1.0 && (bb.max.y - 168.0).abs() < 1.0, "expected 96x96 outer around badge, got {bb:?}");
+            let Shape::Mesh(bm) = &bsh.shape else { panic!("badge shadow mesh") };
+            let ba = bm.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!((ba as i32 - 191).abs() <= 2, "Transparency=0.25 -> alpha ~191, got {ba}");
+            // Inner circle radius = 30 - 18 = 12 (stays inside 20 px badge, NOT 22 px outside!).
+            let center = Pos2::new(120.0, 120.0);
+            let inner_r = bm.vertices.iter()
+                .filter(|v| v.uv.x > 0.99 && (v.pos - center).length() > 1.0)
+                .map(|v| (v.pos - center).length())
+                .fold(0.0f32, f32::max);
+            assert!((inner_r - 12.0).abs() < 0.5, "inner blur circle radius should be 12 px, got {inner_r}");
+
+            // 2. Offset Spread shadow: [300-10, 400+10] x [100-5, 160+5] = [290, 410] x [95, 165].
+            let osh = walk.items.iter().find(|it| (bounds(it).min.x - 290.0).abs() < 0.5).expect("offset spread shadow");
+            let ob = bounds(osh);
+            assert!((ob.max.x - 410.0).abs() < 0.5 && (ob.min.y - 95.0).abs() < 0.5 && (ob.max.y - 165.0).abs() < 0.5, "{ob:?}");
+            let Shape::Mesh(om) = &osh.shape else { panic!("offset shadow mesh") };
+            let oa = om.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!((oa as i32 - 128).abs() <= 2, "Transparency=0.5 -> alpha ~128, got {oa}");
+
+            // 3. Inset Spread shadow: border strip is 10 px thick (hole is [510, 590] x [110, 190]),
+            //    so no inset mesh triangle covers the center (550, 150) or (515, 150).
+            let inset_items: Vec<&Item> = walk.items.iter().filter(|it| (bounds(it).min.x - 500.0).abs() < 0.5 && (bounds(it).max.x - 600.0).abs() < 0.5).collect();
+            let ish = inset_items.last().expect("inset shadow");
+            let Shape::Mesh(im) = &ish.shape else { panic!("inset mesh") };
+            let hole_inner_x = im.vertices.iter()
+                .map(|v| v.pos.x)
+                .filter(|&x| x > 501.0 && x < 550.0)
+                .fold(f32::INFINITY, f32::min);
+            assert!((hole_inner_x - 510.0).abs() < 0.5, "inset hole starts at x=510 (10 px border), got {hole_inner_x}");
         });
         out.textures_delta.clear();
     }
@@ -7789,6 +8019,107 @@ mod layout_tests {
         draw_once(&mut gui, &doc);
         assert!(gui.canvas_groups.contains_key(&cg));
         // Frame 2: replays cached memo cleanly.
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&cg));
+    }
+
+    #[test]
+    fn opaque_untinted_canvas_group_uses_direct_rounded_clip_fast_path() {
+        use rbx_dom_weak::types::Color3;
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 120)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.0f32)
+                .with_property("GroupColor3", Color3::new(1.0, 1.0, 1.0)),
+        );
+        doc.dom.insert(cg, InstanceBuilder::new("UICorner").with_property("CornerRadius", UDim::new(0.0, 24)));
+        let child = doc.dom.insert(
+            cg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, -20), UDim::new(0.0, -20)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 160)))
+                .with_property("BackgroundColor3", Color3::new(0.2, 0.6, 0.9)),
+        );
+        doc.dom.insert(
+            child,
+            InstanceBuilder::new("UIShadow")
+                .with_property("BlurRadius", UDim::new(0.0, 8))
+                .with_property("Transparency", 0.5f32),
+        );
+
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: false,
+            fixed_step: true,
+            roots: Default::default(),
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx: ui.ctx(),
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: None,
+                fullscreen_ext: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            // Opaque, untinted, non-gradient CanvasGroup must skip CPU offscreen rasterization.
+            assert!(!walk.gui.canvas_groups.contains_key(&cg));
+            assert!(!walk.items.is_empty());
+            // Every emitted vertex must stay clipped within the rounded-corner bounds of `cg` (200x120).
+            for it in &walk.items {
+                if let Shape::Mesh(m) = &it.shape {
+                    for v in &m.vertices {
+                        assert!(
+                            v.pos.x >= -0.5 && v.pos.x <= 200.5 && v.pos.y >= -0.5 && v.pos.y <= 120.5,
+                            "vertex escaped CanvasGroup bounds: {:?}",
+                            v.pos,
+                        );
+                        // Corner pixel (0, 0) must be clipped off by the 24px UICorner.
+                        assert!(
+                            v.pos.x + v.pos.y > 5.0,
+                            "top-left corner was not clipped by UICorner: {:?}",
+                            v.pos,
+                        );
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+
+        // Setting GroupTransparency > 0 must fall back to offscreen compositing.
+        let gt_key = rbx_dom_weak::ustr("GroupTransparency");
+        doc.dom
+            .get_by_ref_mut(cg)
+            .unwrap()
+            .properties
+            .insert(gt_key, Variant::Float32(0.4));
+        doc.mark_prop(cg, gt_key);
+        gui.sync_roots(&mut doc);
         draw_once(&mut gui, &doc);
         assert!(gui.canvas_groups.contains_key(&cg));
     }

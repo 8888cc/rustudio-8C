@@ -418,6 +418,10 @@ pub struct Media {
     /// (Fx hashing: looked up for every wire several times a frame.)
     wires: rustc_hash::FxHashMap<Ref, WireRec>,
     wire_order: Vec<Ref>,
+    /// Reverse index mapping each Wire's `SourceInstance`/`TargetInstance` to
+    /// the wires in `wire_order` referencing it, so `on_parent_changed` skips
+    /// non-wire/non-endpoint subtrees in O(descendants) with zero allocations.
+    endpoint_wires: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// Wirable instances (and VideoFrames) in the DataModel at the last scan,
     /// by class. Shared: the step reads it every frame without copying it.
     nodes: Arc<[(Ref, String)]>,
@@ -473,6 +477,7 @@ impl Default for Media {
         Media {
             wires: Default::default(),
             wire_order: Vec::new(),
+            endpoint_wires: Default::default(),
             nodes: Arc::from(Vec::new()),
             lists: Default::default(),
             indexed_wires: Vec::new(),
@@ -1656,6 +1661,18 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     if !m.wires.contains_key(&wire) {
         m.wire_order.push(wire);
     }
+    let old_refs = m
+        .wires
+        .get(&wire)
+        .and_then(|rec| rec.seen.as_ref())
+        .map(|s| (s.0, s.2));
+    let new_refs = (seen.0, seen.2);
+    if old_refs != Some(new_refs) {
+        if let Some((os, ot)) = old_refs {
+            unindex_wire_endpoints(&mut m.endpoint_wires, wire, os, ot);
+        }
+        index_wire_endpoints(&mut m.endpoint_wires, wire, new_refs.0, new_refs.1);
+    }
     let rec = m.wires.entry(wire).or_default();
     rec.valid = valid;
     rec.on_source = on_source;
@@ -1663,6 +1680,38 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     rec.seen = Some(seen);
     m.graph_rev += 1;
     Ok(())
+}
+
+fn index_wire_endpoints(
+    map: &mut rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    wire: Ref,
+    src: Option<Ref>,
+    tgt: Option<Ref>,
+) {
+    for end in [src, tgt].into_iter().flatten() {
+        let list = map.entry(end).or_default();
+        if !list.contains(&wire) {
+            list.push(wire);
+        }
+    }
+}
+
+fn unindex_wire_endpoints(
+    map: &mut rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    wire: Ref,
+    src: Option<Ref>,
+    tgt: Option<Ref>,
+) {
+    for end in [src, tgt].into_iter().flatten() {
+        if let Some(list) = map.get_mut(&end) {
+            if let Some(pos) = list.iter().position(|&w| w == wire) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                map.remove(&end);
+            }
+        }
+    }
 }
 
 trait MapMsg {
@@ -1898,20 +1947,38 @@ pub fn on_parent_changed(
     new_in_dm: bool,
     descendants: &[Ref],
 ) -> mlua::Result<()> {
-    if lua.app_data_ref::<Media>().is_none() {
+    let Some(m_ref) = lua.app_data_ref::<Media>() else {
         return Ok(());
-    }
-    let desc_set: HashSet<Ref> = descendants.iter().copied().collect();
-    // 1. Wires inside the moved subtree.
-    let moved_wires: Vec<Ref> = {
+    };
+    // Fast path: check in one pass whether any descendant is a Wire or a
+    // tracked Wire endpoint. Skips all HashSet/Vec allocations and wire scans
+    // for the 99.9%+ of reparents (e.g. streamed BaseParts/MeshParts).
+    let (moved_wires, has_endpoint) = {
         let w = world(lua)?;
         let d = w.d();
-        descendants
-            .iter()
-            .copied()
-            .filter(|&x| class_of(d, x) == "Wire")
-            .collect()
+        let mut mw = Vec::new();
+        let mut hit_ep = false;
+        let has_eps = !m_ref.endpoint_wires.is_empty();
+        for &x in descendants {
+            if d.dom.get_by_ref(x).is_some_and(|i| i.class == "Wire") {
+                mw.push(x);
+            }
+            if has_eps && !hit_ep && m_ref.endpoint_wires.contains_key(&x) {
+                hit_ep = true;
+            }
+        }
+        (mw, hit_ep)
     };
+    drop(m_ref);
+    if moved_wires.is_empty() && !has_endpoint {
+        return Ok(());
+    }
+    let desc_set: HashSet<Ref> = if has_endpoint {
+        descendants.iter().copied().collect()
+    } else {
+        HashSet::new()
+    };
+    // 1. Wires inside the moved subtree.
     for &wire in &moved_wires {
         let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
         let wv = inst_value(lua, wire)?;
@@ -1984,15 +2051,31 @@ pub fn on_parent_changed(
         }
     }
     // 2. Other in-DM wires whose source or target moved into or out of the DataModel.
-    let other_wires: Vec<Ref> = {
+    let other_wires: Vec<Ref> = if !has_endpoint {
+        Vec::new()
+    } else {
         let m = media(lua)?;
         let w = world(lua)?;
         let d = w.d();
-        m.wire_order
-            .iter()
-            .copied()
-            .filter(|wr| !moved_wires.contains(wr) && d.exists(*wr) && in_dm(d, *wr))
-            .collect()
+        let mut touched: rustc_hash::FxHashSet<Ref> = Default::default();
+        for &x in descendants {
+            if let Some(ws) = m.endpoint_wires.get(&x) {
+                for &wr in ws {
+                    if !moved_wires.contains(&wr) && d.exists(wr) && in_dm(d, wr) {
+                        touched.insert(wr);
+                    }
+                }
+            }
+        }
+        if touched.len() <= 1 {
+            touched.into_iter().collect()
+        } else {
+            m.wire_order
+                .iter()
+                .copied()
+                .filter(|wr| touched.contains(wr))
+                .collect()
+        }
     };
     for wire in other_wires {
         let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wire);
@@ -3185,7 +3268,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
             for g in gone {
                 if m.wires.get(&g).is_some_and(|w| !w.connected) {
-                    m.wires.remove(&g);
+                    if let Some(rec) = m.wires.remove(&g) {
+                        if let Some(seen) = rec.seen {
+                            unindex_wire_endpoints(&mut m.endpoint_wires, g, seen.0, seen.2);
+                        }
+                    }
                     m.wire_order.retain(|w| *w != g);
                     m.graph_rev += 1;
                 }
@@ -3968,6 +4055,38 @@ mod asset_tests {
     /// AudioStreamWriter -> Wire -> AudioStreamReader: pins, GetConnectedWires
     /// (empty without a wire and containing the wire from both ends with one),
     /// and WiringChanged(connected, pin, wire, other) on connect and destroy.
+    #[test]
+    fn wire_endpoint_moves_still_change_connection() {
+        let out = run_for(
+            r#"
+            local wr = Instance.new("AudioStreamWriter", workspace)
+            local rd = Instance.new("AudioStreamReader", workspace)
+            local w = Instance.new("Wire")
+            w.SourceInstance, w.TargetInstance = wr, rd
+            w.Parent = workspace
+            rd.WiringChanged:Connect(function(connected) print("reader", connected) end)
+            task.defer(function()
+                print("start", w.Connected)
+                wr.Parent = nil
+                print("source out", w.Connected)
+                wr.Parent = workspace
+                task.defer(function()
+                    print("source in", w.Connected)
+                    w.Parent = nil
+                    print("wire out", w.Connected)
+                    w.Parent = workspace
+                    task.defer(function() print("wire in", w.Connected) end)
+                end)
+            end)
+            "#,
+            4,
+        );
+        for line in ["start true", "source out false", "source in true", "wire out false", "wire in true"] {
+            assert!(out.iter().any(|t| t.starts_with(line)), "{line}: {out:?}");
+        }
+        assert!(out.iter().any(|t| t.starts_with("reader false")), "{out:?}");
+    }
+
     #[test]
     fn stream_reader_writer_pins_wires_and_wiring_changed() {
         let out = run_for(

@@ -218,6 +218,17 @@ pub struct PeerHumanoidState {
     pub health: Option<f32>,
 }
 
+/// One client-authored character linear velocity write with optional
+/// read-modify-write base velocity and causal Humanoid state context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeerVelWrite {
+    pub vel: glam::Vec3,
+    pub base: Option<glam::Vec3>,
+    pub additive: bool,
+    pub observed_state: Option<rustudio_core::body::State>,
+    pub observed_sim_gen: u64,
+}
+
 /// calls run exactly once, in the connected player's process.
 #[derive(Default)]
 pub struct PlayPeer {
@@ -257,10 +268,13 @@ pub struct PlayPeer {
     pub collision_group: Option<String>,
     /// One-shot client character root `CFrame` write (teleport / PivotTo).
     pub root_pose: Option<rustudio_core::math::Xform>,
-    /// One-shot client character `AssemblyLinearVelocity` write.
-    pub linear_velocity: Option<glam::Vec3>,
+    /// Queued client character `AssemblyLinearVelocity` writes (absolute or
+    /// read-modify-write relative to the client's observed velocity/state).
+    pub linear_velocity_writes: Vec<PeerVelWrite>,
     /// One-shot client character `AssemblyAngularVelocity` write.
     pub angular_velocity: Option<glam::Vec3>,
+    /// Host character state transition generation mirrored into `simulation::Frame`.
+    pub state_sim_gen: u64,
     /// Client-created or client-edited character movers.
     pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
     /// Active `VehicleSeat` driving input `(wire_seat_ref, throttle_float, steer_float)`.
@@ -278,7 +292,7 @@ pub struct PlayPeer {
 #[derive(Default)]
 pub struct GuestWrites {
     pub poses: HashMap<Ref, Xform>,
-    pub linear: Vec<(Ref, Vec3)>,
+    pub linear: Vec<(Ref, Vec3, Option<Vec3>, bool)>,
     pub angular: Vec<(Ref, Vec3, bool)>,
 }
 
@@ -557,6 +571,14 @@ side {
     pub velocities: rustc_hash::FxHashMap<Ref, Vec3>,
     /// Velocities scripts asked for.
     pub velocity_requests: Vec<(Ref, Vec3)>,
+    /// First `AssemblyLinearVelocity` / `Velocity` value read per part this frame
+    /// on a guest VM (used to distinguish `+=` read-modify-write from pure assignment).
+    pub velocity_reads: rustc_hash::FxHashMap<Ref, Vec3>,
+    /// Per-part base velocity metadata recorded for this frame's `velocity_requests` on a guest VM:
+    /// `Some((base, false))` for read-modify-write property writes,
+    /// `Some((base, true))` for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`),
+    /// and `None` for pure absolute property assignments.
+    pub velocity_write_bases: rustc_hash::FxHashMap<Ref, Option<(Vec3, bool)>>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -624,6 +646,9 @@ side {
     /// Native class filters on game.DescendantAdded / DescendantRemoving
     /// for engine domains (`class_signals`): (classes, class -> matches).
     pub class_watches: Vec<(Vec<String>, HashMap<rbx_dom_weak::Ustr, bool>)>,
+    /// Instances that have had a stub property written via `stubs::set`, so
+    /// the leaf `Clone` fast path can check in O(1) without touching the Lua table.
+    pub stub_written: rustc_hash::FxHashSet<Ref>,
     /// Engine requests scripts made this frame, handled by the play session.
     pub requests: ext::Requests,
     /// What the play session tells scripts about the mouse, sounds, etc.
@@ -705,23 +730,32 @@ side {
     /// one (`ext::abs_now`). `abs_all`: the journal lost track, all may.
     pub abs_scan: u64,
     pub abs_dirty: rustc_hash::FxHashSet<Ref>,
+    pub(crate) scroll_pos_dirty: rustc_hash::FxHashSet<Ref>,
+    pub(crate) child_layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub abs_all: bool,
     pub(crate) layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub(crate) styled_layout_marks: Vec<doc::Mark>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
+    pub(crate) read_layout_text_gen: u64,
     /// something they depend on changes: a script reading the same undrawn
     /// objects again (a game's marquee poll: 277 labels every 0.5 s,
     /// most in hidden menus) laid each one out again on every read.
     /// `abs_memo_key`: what they all depend on (the view, the device, the
-    /// text faces). `abs_stamps`: when each object (or what it lays out)
-    /// last changed, by `abs_clock`. `abs_epoch` moves with the journal and
-    /// the drawn layout (`abs_epoch_key`); a read kept in the current one
-    /// is not checked again. `abs_holders`: the non-GUI objects on the way
-    /// up of a kept read (a Folder, a Model holding frames).
+    /// text faces). `abs_stamps`: when each object's own box last changed,
+    /// by `abs_clock`. `abs_child_stamps`: when a container's children-only
+    /// layout (UIListLayout/UIGridLayout/UIPadding/CanvasPosition) last
+    /// changed without altering the container's own box. `abs_epoch` moves
+    /// with the journal and the drawn layout (`abs_epoch_key`); a read kept
+    /// in the current one is not checked again. `abs_holders`: the non-GUI
+    /// objects on the way up of a kept read (a Folder, a Model holding frames).
     pub(crate) abs_memo: rustc_hash::FxHashMap<Ref, ext::AbsMemo>,
     pub(crate) abs_memo_key: Option<ext::AbsMemoKey>,
     pub(crate) abs_stamps: rustc_hash::FxHashMap<Ref, u64>,
+    pub(crate) abs_child_stamps: rustc_hash::FxHashMap<Ref, u64>,
     pub(crate) abs_clock: u64,
+    /// Monotonic counter incremented once per `step_timers` frame so domain
+    /// polling (e.g. `web_social_http`) can pace burst completions per step.
+    pub(crate) step_seq: u64,
     pub(crate) abs_epoch: u64,
     pub(crate) abs_epoch_key: (u64, u64),
     pub(crate) abs_holders: rustc_hash::FxHashSet<Ref>,
@@ -739,6 +773,9 @@ side {
     /// Persistent sweep queue so multi-pass collection visits every orphan
     /// once per sweep without livelocking on a prefix of held orphans.
     gc_queue: Vec<Ref>,
+    /// Orphans a pass found still held by a script. Luau can only release
+    /// them in a later collection cycle, so sweeps skip them until then.
+    gc_held: HashSet<Ref>,
     editable_budget: editable::budget::Budget,
     /// Unparented targets kept alive by Ref or object-valued Content properties
     /// (e.g. `VRInventorySelector.SelectionImageObject = selectorImage`).
@@ -2221,6 +2258,10 @@ fn fixed_dt_env() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_FIXED_DT").is_some_and(|v| !v.is_empty()))
 }
 
+pub(crate) fn fixed_dt_env_active() -> bool {
+    fixed_dt_env()
+}
+
 pub fn world(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, World>> {
     lua.app_data_mut::<World>()
         .ok_or_else(|| rt_err("the play session has ended"))
@@ -2340,6 +2381,8 @@ impl World {
             errored_script: None,
             velocities: Default::default(),
             velocity_requests: Vec::new(),
+            velocity_reads: Default::default(),
+            velocity_write_bases: Default::default(),
             died: Vec::new(),
             walking: Default::default(),
             load_character: Vec::new(),
@@ -2365,6 +2408,7 @@ impl World {
             touch_rev: 0,
             item_changed: false,
             class_watches: Vec::new(),
+            stub_written: Default::default(),
             abs_seen: HashMap::new(),
             scroll_seen: HashMap::new(),
             text_seen: HashMap::new(),
@@ -2387,14 +2431,19 @@ impl World {
             layout_content: Default::default(),
             abs_scan: 0,
             abs_dirty: Default::default(),
+            scroll_pos_dirty: Default::default(),
+            child_layout_dirty: Default::default(),
             abs_all: true,
             layout_dirty: Default::default(),
             styled_layout_marks: Vec::new(),
             read_layout: Default::default(),
+            read_layout_text_gen: 0,
             abs_memo: Default::default(),
             abs_memo_key: None,
             abs_stamps: Default::default(),
+            abs_child_stamps: Default::default(),
             abs_clock: 0,
+            step_seq: 0,
             abs_epoch: 0,
             abs_epoch_key: (u64::MAX, u64::MAX),
             abs_holders: Default::default(),
@@ -2403,6 +2452,7 @@ impl World {
             gc_busy: true,
             gc_cut: false,
             gc_queue: Vec::new(),
+            gc_held: HashSet::new(),
             editable_budget: Default::default(),
             prop_ref_edges: HashMap::new(),
             prop_ref_counts: HashMap::new(),
@@ -2424,6 +2474,38 @@ impl World {
             terrain_publication: None,
             raw_names: rustc_hash::FxHashMap::default(),
         }
+    }
+
+    pub fn note_guest_velocity_assign(&mut self, part: Ref, read_base: Option<Vec3>) {
+        if self.guest_writes.is_none() {
+            return;
+        }
+        if let Some(base) = read_base {
+            match self.velocity_write_bases.entry(part) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(Some((base, false)));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    // Keep an earlier pure assignment (`None`) or earlier RMW base;
+                    // if an earlier impulse is followed by a property assignment,
+                    // downgrade to non-additive RMW so assignments remain idempotent.
+                    if let Some((orig, true)) = *e.get() {
+                        e.insert(Some((orig, false)));
+                    }
+                }
+            }
+        } else {
+            self.velocity_write_bases.insert(part, None);
+        }
+    }
+
+    pub fn note_guest_velocity_impulse(&mut self, part: Ref, base: Vec3) {
+        if self.guest_writes.is_none() {
+            return;
+        }
+        self.velocity_write_bases
+            .entry(part)
+            .or_insert(Some((base, true)));
     }
 
     pub fn d(&self) -> &Document {
@@ -2689,6 +2771,27 @@ impl World {
     /// and then `Selection.SelectionChanged:Connect(...)` must not observe its
     /// own preceding `Set`).
     pub fn fire_at_seq(&mut self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
+        let uname = if is_dyn_sig_name(name) {
+            // Defer lookup until after side effects below.
+            None
+        } else {
+            Some(ustr(name))
+        };
+        self.fire_at_seq_inner(r, name, uname, args, seq);
+    }
+
+    fn fire_key(&mut self, r: Ref, uname: rbx_dom_weak::Ustr, args: Vec<Value>) {
+        self.fire_at_seq_inner(r, uname.as_str(), Some(uname), args, self.conn_seq);
+    }
+
+    fn fire_at_seq_inner(
+        &mut self,
+        r: Ref,
+        name: &str,
+        uname: Option<rbx_dom_weak::Ustr>,
+        args: Vec<Value>,
+        seq: u64,
+    ) {
         rustudio_core::telemetry::fired(name);
         actor_scheduler::multicast(self, r, name, &args);
         if name == "Changed" || name.starts_with("Tag") {
@@ -2709,14 +2812,12 @@ impl World {
         if !self.listening.contains(&r) {
             return;
         }
-        let uname = if is_dyn_sig_name(name) {
-            // Nothing connected to or waits on a name with no slot.
-            match self.dyn_sigs.get(name) {
+        let uname = match uname {
+            Some(u) => u,
+            None => match self.dyn_sigs.get(name) {
                 Some(u) => u,
                 None => return,
-            }
-        } else {
-            ustr(name)
+            },
         };
         if !self.has_once.is_empty() && self.has_once.contains(&(r, uname)) {
             self.once_fired.insert((r, uname), seq);
@@ -2838,6 +2939,75 @@ impl World {
 pub fn memstats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_MEMSTATS").is_some())
+}
+
+/// Batch-resolves Lua userdata values for all `nodes` in a single subtree that
+/// share `ancestor_chain`, borrowing `Cache` and `World` once and checking
+/// ancestor protection once instead of walking up to DataModel per node.
+fn inst_values_subtree(lua: &Lua, nodes: &[Ref], ancestor_chain: &[Ref]) -> mlua::Result<Vec<Value>> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if domains::assets_cloud::scene::any_access_blocked(lua, nodes) {
+        return Err(rt_err(
+            "The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",
+        ));
+    }
+    let locked_key = rustudio_core::ukey!("RobloxLocked");
+    let mut c = cache(lua)?;
+    let w = lua.app_data_ref::<World>();
+    let d = w.as_ref().and_then(|w| w.doc.as_ref());
+    let chain_protected = d.is_some_and(|d| {
+        ancestor_chain
+            .iter()
+            .any(|&a| d.dom.get_by_ref(a).is_some_and(|i| security::is_hidden_service_class(&i.class)))
+    });
+    let mut out = Vec::with_capacity(nodes.len());
+    for &r in nodes {
+        if r.is_none() {
+            out.push(Value::Nil);
+            continue;
+        }
+        let slot = c.instance_slot(r);
+        let val = match c.weak.as_ref() {
+            Some(weak) => match weak.raw_get::<Value>(slot)? {
+                Value::UserData(u) => Value::UserData(u),
+                _ => {
+                    let u = new_inst_ud_with_doc(lua, d, r, chain_protected, locked_key)?;
+                    weak.raw_set(slot, u.clone())?;
+                    c.fresh.push(r);
+                    Value::UserData(u)
+                }
+            },
+            None => Value::UserData(new_inst_ud_with_doc(lua, d, r, chain_protected, locked_key)?),
+        };
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn new_inst_ud_with_doc(
+    lua: &Lua,
+    d: Option<&Document>,
+    r: Ref,
+    chain_protected: bool,
+    locked_key: rbx_dom_weak::Ustr,
+) -> mlua::Result<AnyUserData> {
+    let (class, protected) = match d.and_then(|d| d.dom.get_by_ref(r)) {
+        Some(inst) => {
+            let prot = chain_protected
+                || security::is_hidden_service_class(&inst.class)
+                || matches!(inst.properties.get(&locked_key), Some(Variant::Bool(true)));
+            (inst.class, prot)
+        }
+        None => (rbx_dom_weak::Ustr::default(), false),
+    };
+    let inline = if protected { rbx_dom_weak::Ustr::default() } else { class };
+    if !class.is_empty() && !is_instance_class(class) {
+        lua.create_userdata(LObj(r, inline))
+    } else {
+        lua.create_userdata(LInst(r, inline))
+    }
 }
 
 /// The Lua value for an instance (one userdata per instance, so `==` and
@@ -3788,6 +3958,9 @@ fn stored_color_for(class: &str, prop: &str, c: Color3, uint8: bool) -> Variant 
     if class == "Folder" && prop == "IconTint" {
         let [r, g, b] = doc::folder_icon_rgb(c).map(|v| v as f32 / 255.);
         Variant::Color3(Color3::new(r, g, b))
+    } else if class == "SurfaceAppearance" && prop == "Color" {
+        let clamp = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        Variant::Color3(Color3::new(clamp(c.r), clamp(c.g), clamp(c.b)))
     } else if uint8 {
         Variant::Color3uint8(pack_color3uint8(c))
     } else {
@@ -4489,19 +4662,26 @@ pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
         }
 }
 
-/// The class watches (`class_signals`) that instance `d` is one of.
-fn class_watch_hits(w: &mut World, d: Ref) -> Vec<usize> {
-    let Some(class) = w.d().class_of(d) else { return Vec::new() };
-    let mut out = Vec::new();
+/// The class watches (`class_signals`) that instance `d` is one of, written
+/// into a stack buffer to avoid a heap `Vec` allocation per descendant.
+fn class_watch_hits_into(w: &mut World, d: Ref, small: &mut [usize; 16], overflow: &mut Vec<usize>) -> usize {
+    let Some(class) = w.d().class_of(d) else { return 0 };
+    let mut n = 0usize;
+    overflow.clear();
     for (i, (classes, cache)) in w.class_watches.iter_mut().enumerate() {
         let hit = *cache
             .entry(class)
             .or_insert_with(|| classes.iter().any(|c| doc::is_a(&class, c)));
         if hit {
-            out.push(i);
+            if n < small.len() {
+                small[n] = i;
+                n += 1;
+            } else {
+                overflow.push(i);
+            }
         }
     }
-    out
+    n
 }
 
 pub(crate) fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
@@ -5282,10 +5462,16 @@ pub(crate) fn typed_write_direct(
     }
     let route = routes::route(class_u, key, atom);
     let Some(info) = route.set else { return false };
-    if matches!(
-        info.canon.as_str(),
-        "CFrame" | "Size" | "Anchored" | "CanCollide" | "CanTouch" | "Massless" | "RootPriority" | "Name"
-    ) && doc::is_a(class_u.as_str(), "BasePart")
+    let is_base_part = doc::is_a(class_u.as_str(), "BasePart");
+    let unparented_part_xf = is_base_part
+        && matches!(info.canon.as_str(), "CFrame" | "Size")
+        && w.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_none());
+    if is_base_part
+        && !unparented_part_xf
+        && matches!(
+            info.canon.as_str(),
+            "CFrame" | "Size" | "Anchored" | "CanCollide" | "CanTouch" | "Massless" | "RootPriority" | "Name"
+        )
     {
         return false;
     }
@@ -5427,7 +5613,7 @@ pub(crate) fn typed_write_direct(
     if w.listening.contains(&r) {
         return false;
     }
-    if canon == "CFrame" && doc::is_a(class, "BasePart") {
+    if canon == "CFrame" && is_base_part && !unparented_part_xf {
         if domains::world::part::with_graph(w.d(), |g| g.has_joints(r)) {
             return false;
         }
@@ -5435,29 +5621,31 @@ pub(crate) fn typed_write_direct(
     if store_in_place(w, r, info.canon, &value) {
         return true;
     }
-    if !info.acts
-        && matches!(
-            class,
-            "Frame"
-                | "TextLabel"
-                | "TextButton"
-                | "ImageLabel"
-                | "ImageButton"
-                | "ScrollingFrame"
-                | "CanvasGroup"
-                | "Folder"
-                | "UIListLayout"
-                | "UIGridLayout"
-                | "UIPadding"
-                | "UICorner"
-                | "UIStroke"
-                | "IntValue"
-                | "NumberValue"
-                | "BoolValue"
-                | "Color3Value"
-                | "Vector3Value"
-                | "CFrameValue"
-        )
+    if unparented_part_xf
+        || (!info.acts
+            && matches!(
+                class,
+                "SurfaceAppearance"
+                    | "Frame"
+                    | "TextLabel"
+                    | "TextButton"
+                    | "ImageLabel"
+                    | "ImageButton"
+                    | "ScrollingFrame"
+                    | "CanvasGroup"
+                    | "Folder"
+                    | "UIListLayout"
+                    | "UIGridLayout"
+                    | "UIPadding"
+                    | "UICorner"
+                    | "UIStroke"
+                    | "IntValue"
+                    | "NumberValue"
+                    | "BoolValue"
+                    | "Color3Value"
+                    | "Vector3Value"
+                    | "CFrameValue"
+            ))
     {
         let d = w.dm();
         if let Some(i) = d.dom.get_by_ref_mut(r) {
@@ -5951,11 +6139,12 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 )));
             }
             "AssemblyLinearVelocity" => {
-                let v = world(lua)?
-                    .velocities
-                    .get(&r)
-                    .copied()
-                    .unwrap_or(Vec3::ZERO);
+                let mut w = world(lua)?;
+                let v = w.velocities.get(&r).copied().unwrap_or(Vec3::ZERO);
+                if w.guest_writes.is_some() {
+                    w.velocity_reads.entry(r).or_insert(v);
+                }
+                drop(w);
                 return Ok(Some(LVector3(v).into_value()));
             }
             "Velocity" => {
@@ -5977,6 +6166,12 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 } else {
                     v
                 };
+                {
+                    let mut w = world(lua)?;
+                    if w.guest_writes.is_some() {
+                        w.velocity_reads.entry(r).or_insert(pt_v);
+                    }
+                }
                 return Ok(Some(LVector3(pt_v).into_value()));
             }
             _ => {}
@@ -6181,6 +6376,122 @@ pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
 
 /// `destroy_detach`: Destroy taking a descendant out of its destroyed
 /// subtree (`destroy_inst`), which the class parent lock does not stop.
+/// Stack-backed ancestor chain + metadata collected in a single walk from a
+/// parent ref to the DOM root. Avoids repeating 10+ ancestor walks across
+/// `set_parent_opts`, `parts_entered`, `spatial_grid`, and `fire_parent_signals`.
+struct ParentWalk {
+    small: [Ref; 16],
+    len: usize,
+    overflow: Vec<Ref>,
+    in_dm: bool,
+    in_ws: bool,
+    world_root: Option<Ref>,
+    under_lc: bool,
+    has_model: bool,
+    hits_target: bool,
+    access_denial: Option<&'static str>,
+    /// The chain ends at a Plugin root: outside the DataModel, but its GUIs
+    /// are still drawn and read through the document journal.
+    plugin: bool,
+}
+
+impl ParentWalk {
+    fn walk(d: &Document, from: Ref, root: Ref, ws: Option<Ref>, check_target: Ref, check_access: bool) -> Self {
+        let mut out = Self {
+            small: [Ref::none(); 16],
+            len: 0,
+            overflow: Vec::new(),
+            in_dm: false,
+            in_ws: false,
+            world_root: None,
+            under_lc: false,
+            has_model: false,
+            hits_target: false,
+            access_denial: None,
+            plugin: false,
+        };
+        if from.is_none() {
+            return out;
+        }
+        let locked_key = rustudio_core::ukey!("RobloxLocked");
+        let mut cur = from;
+        let mut depth = 0usize;
+        while cur.is_some() {
+            if out.overflow.is_empty() && out.len < out.small.len() {
+                out.small[out.len] = cur;
+                out.len += 1;
+            } else {
+                if out.overflow.is_empty() {
+                    out.overflow.extend_from_slice(&out.small[..out.len]);
+                }
+                out.overflow.push(cur);
+            }
+            if cur == check_target {
+                out.hits_target = true;
+            }
+            if Some(cur) == ws {
+                out.in_ws = true;
+            }
+            if cur == root {
+                out.in_dm = true;
+                break;
+            }
+            let Some(inst) = d.dom.get_by_ref(cur) else { break };
+            let cls = inst.class.as_str();
+            if out.world_root.is_none() && doc::is_a(cls, "WorldRoot") {
+                out.world_root = Some(cur);
+            }
+            if depth < 64 && !out.under_lc && doc::is_a(cls, "LayerCollector") {
+                out.under_lc = true;
+            }
+            if !out.has_model && doc::is_a(cls, "Model") {
+                out.has_model = true;
+            }
+            if check_access && out.access_denial.is_none() && depth <= 512 {
+                if depth == 0 {
+                    if security::is_hidden_service_class(&inst.class) {
+                        out.access_denial = Some(if inst.class == "CoreGui" { "CoreGui" } else { "CorePackages" });
+                    } else if matches!(inst.properties.get(&locked_key), Some(Variant::Bool(true))) {
+                        out.access_denial = Some("Instance");
+                    }
+                } else if security::is_hidden_service_class(&inst.class) {
+                    out.access_denial = Some("Instance");
+                }
+            }
+            cur = inst.parent();
+            if cur.is_none() {
+                out.plugin = cls == "Plugin";
+            }
+            depth += 1;
+        }
+        out
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Ref] {
+        if self.overflow.is_empty() {
+            &self.small[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SubtreeFlags {
+    has_part: bool,
+    has_joint: bool,
+    has_weld_constraint: bool,
+    has_tool: bool,
+    has_sound: bool,
+    has_explosion: bool,
+    has_humanoid: bool,
+    has_script: bool,
+    has_tags: bool,
+    is_team_or_player: bool,
+    is_tool_root: bool,
+}
+
 fn set_parent_opts(
     lua: &Lua,
     r: Ref,
@@ -6190,22 +6501,64 @@ fn set_parent_opts(
     pose: domains::world::part::EnterPose,
     destroy_detach: bool,
 ) -> mlua::Result<()> {
-    // A script taking a player out of Players on a server: the player's
-    // leave, then the move, then its Parent locks (REE services/players.rs).
-    if !ENGINE_MOVE.with(|f| f.get()) && domains::players_chat::player_leaving(lua, r, new_parent)? {
+    // Check player-leave edge cases in one quick borrow (skipped immediately
+    // for all non-Player instances).
+    let (check_server_player_leave, client_player_leave) = {
+        let mut w = world(lua)?;
+        let srv = !ENGINE_MOVE.with(|f| f.get())
+            && w.side == Side::Server
+            && w.mode != RunMode::Edit
+            && w.d().dom.get_by_ref(r).is_some_and(|i| i.class == "Player");
+        let cli = w.side == Side::Client
+            && !w.players_leaving.is_empty()
+            && w.players_leaving.remove(&r);
+        (srv, cli)
+    };
+    if check_server_player_leave && domains::players_chat::player_leaving(lua, r, new_parent)? {
         let was = ENGINE_MOVE.with(|f| f.replace(true));
         let moved = set_parent_opts(lua, r, new_parent, replicate, stop_scripts, pose, destroy_detach);
         ENGINE_MOVE.with(|f| f.set(was));
         moved?;
         return domains::players_chat::player_left(lua, r);
     }
-    if world(lua).is_ok_and(|mut w| w.side == Side::Client && w.players_leaving.remove(&r)) {
+    if client_player_leave {
         world(lua)?.leaving_player = r;
         let moved = set_parent_opts(lua, r, new_parent, replicate, stop_scripts, pose, destroy_detach);
         world(lua)?.leaving_player = Ref::none();
         return moved;
     }
-    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip) = {
+    enum Desc {
+        Small([Ref; 4], u8),
+        Tree(Vec<Ref>),
+    }
+    impl Desc {
+        #[inline]
+        fn as_slice(&self) -> &[Ref] {
+            match self {
+                Desc::Small(buf, n) => &buf[..*n as usize],
+                Desc::Tree(v) => v.as_slice(),
+            }
+        }
+    }
+    let (
+        old,
+        old_walk,
+        new_walk,
+        descendants,
+        flags,
+        lost,
+        snaps,
+        enters_ws,
+        enters_protected,
+        stopped,
+        gripped,
+        ungripped,
+        moved_sounds,
+        tool_equip,
+        tool_unequip,
+        not_edit,
+        is_client,
+    ) = {
         let mut w = world(lua)?;
         let old = w
             .d()
@@ -6213,46 +6566,24 @@ fn set_parent_opts(
             .get_by_ref(r)
             .map(|i| i.parent())
             .unwrap_or_else(Ref::none);
-        // Studio 0.747 parent locks & parent rules (credit: roblox-engine-emulator):
         // 1) Class-locked instances/services refuse every write (even same/self).
         // 2) Same-parent write is a no-op.
-        // 3) Instance-locked instances (destroyed, DataModel, 30 instance-locked
-        //    services, PlayerMouse, GetTextBoundsParams) refuse naming current/new parent.
+        // 3) Instance-locked instances refuse naming current/new parent.
         let root = w.d().dom.root_ref();
         let class_str = w.d().dom.get_by_ref(r).map_or("", |i| i.class.as_str());
-        // (Only errors show the name: most writes never read it.)
         let inst_name = |d: &Document| d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
         let is_service = doc::is_service(class_str);
-        // Destroy taking a subtree apart under its destroyed root
-        // (destroy_inst, Immediate signals) is the engine's own detach, not
-        // a script's Parent write: the class lock does not stop it. A
-        // handler's write during that Destroy is still a script's.
         if !destroy_detach && is_class_parent_locked(class_str, is_service_root(w.d(), old), security::internal(lua)) {
             return Err(rt_err(format!("Cannot change Parent of type {class_str}")));
         }
-        // Assigning the existing parent is a no-op, including nil after
-        // Destroy(). Index cleanup repeats Parent=nil on stripped book parts.
         if old == new_parent {
             return Ok(());
         }
-        // Preserve last laid-out placement when a GuiObject (or Folder holding GuiObjects)
-        // leaves a LayerCollector hierarchy for a non-LayerCollector parent (gui_detached).
-        if old.is_some() {
-            let under_lc = |d: &Document, mut cur: Ref| -> bool {
-                for _ in 0..64 {
-                    let Some(i) = d.dom.get_by_ref(cur) else { break };
-                    if doc::is_a(&i.class, "LayerCollector") {
-                        return true;
-                    }
-                    cur = i.parent();
-                }
-                false
-            };
-            let old_lc = under_lc(w.d(), old);
-            let new_lc = new_parent.is_some() && under_lc(w.d(), new_parent);
-            if old_lc && !new_lc {
-                ext::record_detached_gui_placements(&mut w, r, old);
-            }
+        let ws = w.d().workspace();
+        let old_walk = ParentWalk::walk(w.d(), old, root, ws, Ref::none(), false);
+        let new_walk = ParentWalk::walk(w.d(), new_parent, root, ws, r, true);
+        if old_walk.under_lc && !new_walk.under_lc {
+            ext::record_detached_gui_placements(&mut w, r, old);
         }
         let parent_name = |d: &Document, p: Ref| -> String {
             if p.is_none() {
@@ -6280,7 +6611,6 @@ fn set_parent_opts(
                 let shown = if full.is_empty() { inst_name(w.d()) } else { full };
                 return Err(rt_err(format!("Attempt to set {shown} as its own parent")));
             }
-            // The settings roots take a new parent only with RobloxScript; the label is Roblox's.
             const ROOT_PARENT_LABELS: &[(&str, &str)] =
                 &[("UserSettings", "UserSettings parent"), ("GlobalSettings", "settings parent")];
             if let Some((_, label)) = ROOT_PARENT_LABELS.iter().find(|(c, _)| *c == class_str) {
@@ -6290,8 +6620,7 @@ fn set_parent_opts(
                     )));
                 }
             }
-            if w.d().is_ancestor(r, new_parent) {
-                // Studio 0.747 (REE hierarchy, animation_lists).
+            if new_walk.hits_target {
                 return Err(rt_err(format!(
                     "Attempt to set parent of {} to {} would result in circular reference",
                     w.full_name(r),
@@ -6299,8 +6628,6 @@ fn set_parent_opts(
                 )));
             }
             if !security::internal(lua) && domains::services::settings::in_settings_tree(w.d(), new_parent) {
-                // (REE tools/parity/expected/global_settings_tree.txt "add root
-                // error Not allowed to add that under settings")
                 return Err(rt_err("Not allowed to add that under settings"));
             }
             let Some(p_inst) = w.d().dom.get_by_ref(new_parent) else {
@@ -6361,40 +6688,116 @@ fn set_parent_opts(
                 )));
             }
         }
-        let parent_denial = if new_parent.is_some() {
-            instance_access_denial(w.d(), new_parent)
-        } else {
-            None
-        };
-        if let Some(target) = parent_denial {
+        if let Some(target) = new_walk.access_denial {
             if !matches!(pose, domains::world::part::EnterPose::Replicated) && security::hides_core_services(lua) {
                 return Err(rt_err(format!(
                     "The current thread cannot access '{target}' (lacking capability Plugin)"
                 )));
             }
         }
-        let enters_protected = parent_denial.is_some();
+        let enters_protected = new_walk.access_denial.is_some();
         let was_in = w.mode == RunMode::Edit && w.d().records_change(r);
-        let in_ws = |d: &Document, p: Ref| p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p));
-        let enters_ws = !in_ws(w.d(), old) && in_ws(w.d(), new_parent);
-        let lost = primary_parts_leaving(&w, r, old, new_parent);
-        let root = w.d().dom.root_ref();
+        let enters_ws = !old_walk.in_ws && new_walk.in_ws;
+        let lost = if old_walk.has_model {
+            primary_parts_leaving(&w, r, old, new_parent)
+        } else {
+            Vec::new()
+        };
 
-        if replicate && w.mode != RunMode::Edit && (w.side == Side::Client || !w.has_peer)
-            && w.d().is_ancestor(root, r) && new_parent != root && !w.d().is_ancestor(root, new_parent)
+        // Collect subtree into stack buffer (<= 4 nodes, e.g. MeshPart + SurfaceAppearance)
+        // and compute class/tag flags in one pass so non-matching hooks skip in O(1).
+        let tags_key = rustudio_core::ukey!("Tags");
+        let mut flags = SubtreeFlags {
+            is_team_or_player: matches!(class_str, "Team" | "Teams" | "Players" | "Player"),
+            is_tool_root: doc::is_a(class_str, "Tool"),
+            ..SubtreeFlags::default()
+        };
+        let note_inst = |i: &rbx_dom_weak::Instance, flags: &mut SubtreeFlags| {
+            let c = i.class.as_str();
+            if doc::is_a(c, "BasePart") {
+                flags.has_part = true;
+            } else if c == "SurfaceAppearance" {
+                // Common leaf child on streamed MeshParts: none of the flags apply.
+            } else {
+                if c == "WeldConstraint" {
+                    flags.has_weld_constraint = true;
+                    flags.has_joint = true;
+                } else if (doc::is_a(c, "JointInstance") && c != "VelocityMotor")
+                    || (doc::is_a(c, "Constraint") && c != "NoCollisionConstraint")
+                {
+                    flags.has_joint = true;
+                }
+                if doc::is_a(c, "Tool") {
+                    flags.has_tool = true;
+                }
+                if c == "Sound" {
+                    flags.has_sound = true;
+                } else if c == "Explosion" {
+                    flags.has_explosion = true;
+                } else if c == "Humanoid" {
+                    flags.has_humanoid = true;
+                } else if c == "Script" || c == "LocalScript" {
+                    flags.has_script = true;
+                }
+            }
+            if !flags.has_tags
+                && matches!(i.properties.get(&tags_key), Some(Variant::Tags(t)) if t.iter().next().is_some())
+            {
+                flags.has_tags = true;
+            }
+        };
+        let descendants = {
+            let d = w.d();
+            let simple_small = d.dom.get_by_ref(r).filter(|inst| {
+                inst.children().len() <= 3
+                    && inst
+                        .children()
+                        .iter()
+                        .all(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.children().is_empty()))
+            });
+            if let Some(inst) = simple_small {
+                let mut buf = [Ref::none(); 4];
+                buf[0] = r;
+                note_inst(inst, &mut flags);
+                let mut n = 1u8;
+                for &ch in inst.children() {
+                    buf[n as usize] = ch;
+                    n += 1;
+                    if let Some(ci) = d.dom.get_by_ref(ch) {
+                        note_inst(ci, &mut flags);
+                    }
+                }
+                Desc::Small(buf, n)
+            } else {
+                let mut v = Vec::new();
+                for inst in d.dom.descendants_of(r) {
+                    note_inst(inst, &mut flags);
+                    v.push(inst.referent());
+                }
+                Desc::Tree(v)
+            }
+        };
+        let desc_slice = descendants.as_slice();
+
+        if flags.has_sound
+            && replicate
+            && w.mode != RunMode::Edit
+            && (w.side == Side::Client || !w.has_peer)
+            && old_walk.in_dm
+            && !new_walk.in_dm
         {
-            let removed: Vec<_> = w.d().dom.descendants_of(r)
-                .filter_map(|instance| crate::audio_scene::on_remove(w.d(), instance.referent(), w.input.sound_listener))
+            let removed: Vec<_> = desc_slice
+                .iter()
+                .filter_map(|&cand| crate::audio_scene::on_remove(w.d(), cand, w.input.sound_listener))
                 .collect();
             w.requests.removed_sounds.extend(removed);
         }
         if old.is_some() {
-            let class = w.d().class_of(r);
-            let component = class.is_some_and(|c| doc::is_a(&c, "UIComponent"));
-            if component || class.is_some_and(|c| doc::is_a(&c, "GuiBase2d")) {
+            let component = doc::is_a(class_str, "UIComponent");
+            if component || doc::is_a(class_str, "GuiBase2d") {
                 ext::invalidate_layout_parent(&mut w, old, component);
-            } else {
-                // (a Folder or Model of GUI objects leaving a GUI object)
+            } else if old_walk.under_lc {
+                // Only notify GUI layout cache when leaving a LayerCollector hierarchy.
                 ext::note_child_left(&mut w, old, false);
             }
         }
@@ -6414,41 +6817,25 @@ fn set_parent_opts(
             }
         }
         if replicate {
-            // (a move made while it is out of the containers never arrives:
-            // REE loopback/replicate.rs "Hierarchy")
             let (was, inside) = w.note_rep_rank(r, old);
             if was || inside {
                 w.record(RepOp::ParentTo(r, new_parent, inside));
             }
         }
-        w.dm().mark_tree(r);
-        w.structure_changed = true;
-        enum Desc {
-            Leaf(Ref),
-            Tree(Vec<Ref>),
-        }
-        impl Desc {
-            fn as_slice(&self) -> &[Ref] {
-                match self {
-                    Desc::Leaf(r) => std::slice::from_ref(r),
-                    Desc::Tree(v) => v.as_slice(),
-                }
-            }
-        }
-        let is_leaf = w.d().dom.get_by_ref(r).is_some_and(|i| i.children().is_empty());
-        let descendants = if is_leaf {
-            Desc::Leaf(r)
+        if !old_walk.in_dm
+            && !new_walk.in_dm
+            && !old_walk.plugin
+            && !new_walk.plugin
+            && !matches!(class_str, "Camera" | "Plugin")
+        {
+            w.dm().mark_tree_detached();
         } else {
-            Desc::Tree(w.d().dom.descendants_of(r).map(|i| i.referent()).collect())
-        };
-        let desc_slice = descendants.as_slice();
-        // Keep physics touch-interest in sync when a loose Tool or its Handle
-        // enters/leaves Workspace (e.g. Instance.new("Tool", workspace) or Backspace drop).
+            w.dm().mark_tree(r);
+        }
+        w.structure_changed = true;
         if w.mode != RunMode::Edit {
             let d = w.d();
-            let touches_tool = desc_slice
-                .iter()
-                .any(|&cand| d.class_of(cand).is_some_and(|c| doc::is_a(&c, "Tool")))
+            let touches_tool = flags.has_tool
                 || (d
                     .dom
                     .get_by_ref(r)
@@ -6459,17 +6846,14 @@ fn set_parent_opts(
                 w.touch_rev = w.touch_rev.wrapping_add(1);
             }
         }
-        // An Explosion entering Workspace (directly or via an ancestor) subscribes
-        // to IStepped and detonates on the next step.
-        // (`descendants_of(r)` already includes `r` itself.)
-        if enters_ws {
+        if enters_ws && flags.has_explosion {
             for &cand in desc_slice {
                 if w.d().class_of(cand).is_some_and(|c| c == "Explosion") {
                     w.requests.explosions.push(cand);
                 }
             }
         }
-        let snaps = if enters_ws {
+        let snaps = if enters_ws && flags.has_weld_constraint {
             let (snaps, activated) = weld_snaps(w.d(), desc_slice);
             for (weld, rel) in activated {
                 set_weld_offset(w.dm(), weld, Some(rel));
@@ -6478,44 +6862,39 @@ fn set_parent_opts(
         } else {
             Vec::new()
         };
-        // A legacy Script moved from Workspace into ReplicatedStorage
-        // stops. LocalScripts also stop on leaving a runnable container.
-        let stopped = if stop_scripts && w.mode != RunMode::Edit && !w.started.is_empty() {
+        let stopped = if flags.has_script && stop_scripts && w.mode != RunMode::Edit && !w.started.is_empty() {
             desc_slice.iter().copied().filter(|d| {
                 w.started.contains(d) && !w.runs_here(*d)
             }).collect()
         } else {
             HashSet::new()
         };
-        // Sounds that moved: Studio loads a Sound (or a Clone of one) as it
-        // enters the DataModel, its descendants too, and unloads it on
-        // leaving, in Edit and in Play alike (checks/sound-clone-load).
-        let moved_sounds: Vec<Ref> = {
+        let moved_sounds: Vec<Ref> = if flags.has_sound {
             let d = w.d();
             desc_slice
                 .iter()
                 .copied()
                 .filter(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound"))
                 .collect()
+        } else {
+            Vec::new()
         };
-        let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old) } else { Vec::new() };
-        let mut ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
-        // (a Play client's own move takes away only its own grip, and only as
-        // the tool goes elsewhere in the DataModel than the Workspace (its
-        // Backpack, ReplicatedStorage); a drop's grip and any of the server's
-        // its server's removal takes, a tool gone to nil keeps it: REE
-        // services/tools.rs `left`)
+        let gripped = if flags.has_tool && w.mode != RunMode::Edit {
+            crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old)
+        } else {
+            Vec::new()
+        };
+        let mut ungripped = if flags.is_tool_root && w.mode != RunMode::Edit {
+            crate::tool_grip::ungripped_welds(w.d(), r, old)
+        } else {
+            Vec::new()
+        };
         if w.side == Side::Client && w.has_peer && !matches!(pose, domains::world::part::EnterPose::Replicated) && !ungripped.is_empty() {
-            let d = w.d();
-            let elsewhere = new_parent.is_some()
-                && d.is_ancestor(d.dom.root_ref(), new_parent)
-                && !d.workspace().is_some_and(|ws| ws == new_parent || d.is_ancestor(ws, new_parent));
+            let elsewhere = new_walk.in_dm && !new_walk.in_ws;
             let own = &w.own_grips;
             ungripped.retain(|g| elsewhere && own.contains(g));
         }
-        let (tool_equip, tool_unequip) = if w.mode != RunMode::Edit
-            && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool"))
-        {
+        let (tool_equip, tool_unequip) = if flags.is_tool_root && w.mode != RunMode::Edit {
             let d = w.d();
             let is_char_model = |m: Ref| -> bool {
                 m.is_some()
@@ -6526,7 +6905,6 @@ fn set_parent_opts(
                             .any(|&ch| d.class_of(ch).is_some_and(|kc| doc::is_a(&kc, "Humanoid")))
                     })
             };
-            let in_ws = |m: Ref| d.workspace().is_some_and(|ws| d.is_ancestor(ws, m));
             let has_handle_ok = matches!(d.prop(r, "RequiresHandle"), Some(Variant::Bool(false)))
                 || d.dom.get_by_ref(r).is_some_and(|ti| {
                     ti.children().iter().any(|&ch| {
@@ -6535,9 +6913,6 @@ fn set_parent_opts(
                             .is_some_and(|hi| hi.name == "Handle" && doc::is_a(&hi.class, "BasePart"))
                     })
                 });
-            // (a Play client's own move equips only in its own character, and
-            // unequips a tool it held: one it puts in an NPC is no equip; REE
-            // services/tools.rs `entered`)
             let own_move = w.side == Side::Client && w.has_peer && !matches!(pose, domains::world::part::EnterPose::Replicated);
             let local_character = || {
                 let lp = d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
@@ -6550,17 +6925,37 @@ fn set_parent_opts(
                 }
             };
             let holds = |m: Ref| is_char_model(m) && (!own_move || local_character() == Some(m));
-            let eq = (holds(new_parent) && in_ws(new_parent) && has_handle_ok).then_some(r);
+            let eq = (holds(new_parent) && new_walk.in_ws && has_handle_ok).then_some(r);
             let un = (is_char_model(old)
                 && !holds(new_parent)
                 && (!own_move || local_character() == Some(old) || w.equipped_fired.contains(&r))
-                && (in_ws(old) || w.equipped_fired.contains(&r)))
+                && (old_walk.in_ws || w.equipped_fired.contains(&r)))
                 .then_some(r);
             (eq, un)
         } else {
             (None, None)
         };
-        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip)
+        let not_edit = w.mode != RunMode::Edit;
+        let is_client = w.side == Side::Client;
+        (
+            old,
+            old_walk,
+            new_walk,
+            descendants,
+            flags,
+            lost,
+            snaps,
+            enters_ws,
+            enters_protected,
+            stopped,
+            gripped,
+            ungripped,
+            moved_sounds,
+            tool_equip,
+            tool_unequip,
+            not_edit,
+            is_client,
+        )
     };
     if enters_protected {
         mark_ud_protected(lua, descendants.as_slice());
@@ -6572,48 +6967,54 @@ fn set_parent_opts(
     for (part, xf) in snaps {
         store_prop(lua, part, "CFrame", Variant::CFrame(xf.to_cframe()))?;
     }
-    domains::anim::left_workspace(lua, old, new_parent, descendants.as_slice())?;
-    domains::world::part::parts_entered(lua, r, old, new_parent, descendants.as_slice())?;
-    if world(lua)?.mode != RunMode::Edit {
-        domains::world::groups::parts_moved(lua, r, old, new_parent, descendants.as_slice())?;
+    if flags.has_humanoid {
+        domains::anim::left_workspace(lua, old, new_parent, descendants.as_slice())?;
     }
-    if enters_ws {
-        let mut w = world(lua)?;
-        let moves = domains::world::part::entering_joint_moves(w.d(), descendants.as_slice(), pose);
-        apply_assembly_pose(&mut w, moves);
+    if flags.has_part || flags.has_joint {
+        domains::world::part::parts_entered_with_roots(
+            lua,
+            r,
+            old_walk.world_root,
+            new_walk.world_root,
+            new_parent,
+            descendants.as_slice(),
+            flags.has_part,
+            flags.has_joint,
+        )?;
+        if not_edit && flags.has_part {
+            domains::world::groups::parts_moved(lua, r, old, new_parent, descendants.as_slice())?;
+        }
+        if enters_ws {
+            let mut w = world(lua)?;
+            let moves = domains::world::part::entering_joint_moves(w.d(), descendants.as_slice(), pose);
+            apply_assembly_pose(&mut w, moves);
+        }
+        if old_walk.world_root != new_walk.world_root {
+            let w = world(lua)?;
+            crate::spatial_grid::on_reparent(lua, w.d(), r, old_walk.world_root, new_walk.world_root);
+        }
     }
-    let (old_in_dm, new_in_dm) = {
-        let w = world(lua)?;
-        let d = w.d();
-        let root = d.dom.root_ref();
-        let o = !old.is_none() && (old == root || d.is_ancestor(root, old));
-        let n = !new_parent.is_none() && (new_parent == root || d.is_ancestor(root, new_parent));
-        (o, n)
-    };
-    let (old_wr, new_wr) = {
-        let w = world(lua)?;
-        let d = w.d();
-        let ow = if old.is_some() { crate::spatial_grid::world_root_of_parent(d, old) } else { None };
-        let nw = if new_parent.is_some() { crate::spatial_grid::world_root_of_parent(d, new_parent) } else { None };
-        (ow, nw)
-    };
-    if old_wr != new_wr {
-        let w = world(lua)?;
-        crate::spatial_grid::on_reparent(lua, w.d(), r, old_wr, new_wr);
+    if old_walk.in_dm != new_walk.in_dm {
+        domains::media::on_parent_changed(lua, r, old_walk.in_dm, new_walk.in_dm, descendants.as_slice())?;
     }
-    if old_in_dm != new_in_dm {
-        domains::media::on_parent_changed(lua, r, old_in_dm, new_in_dm, descendants.as_slice())?;
-    }
-    // (a server removes a leaving tool's grip before its Unequipped, a
-    // client its own and its copy of the server's after the tool's
-    // AncestryChanged: REE services/tools.rs "Its removal")
-    let ungrip_late = tool_unequip.is_none() || world(lua).is_ok_and(|w| w.side == Side::Client);
-    if tool_unequip.is_some() {
-        let early: &[Ref] = if ungrip_late { &[] } else { &ungripped };
-        fire_parent_signals_slice_ex(lua, r, old, new_parent, descendants.as_slice(), true, early, tool_unequip, replicate)?;
-    } else {
-        fire_parent_signals_slice(lua, r, old, new_parent, descendants.as_slice(), true)?;
-    }
+    let ungrip_late = tool_unequip.is_none() || is_client;
+    let early: &[Ref] = if tool_unequip.is_some() && !ungrip_late { &ungripped } else { &[] };
+    fire_parent_signals_fast(
+        lua,
+        r,
+        old,
+        new_parent,
+        descendants.as_slice(),
+        true,
+        early,
+        tool_unequip,
+        replicate,
+        old_walk.as_slice(),
+        old_walk.in_dm,
+        new_walk.as_slice(),
+        new_walk.in_dm,
+        flags,
+    )?;
     for s in moved_sounds {
         domains::media::touch_sound(lua, s)?;
     }
@@ -6867,7 +7268,7 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
             if p0 == p1 || !live(p0) || !live(p1) {
                 continue;
             }
-            match weld_offset(d, *x) {
+            match rustudio_core::body::weld_offset(d, *x) {
                 Some(off) => welds.push((p0, p1, off)),
                 None => {
                     let (Some(a), Some(b)) = (cf(p0), cf(p1)) else { continue };
@@ -6928,27 +7329,6 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
         queue.push_back(start);
     }
     (out, activated)
-}
-
-/// A WeldConstraint's offset (Part0⁻¹ · Part1) if it has one: once a weld
-/// has been active Studio keeps the offset in CFrame0 and sets State bit 2
-/// (saved: 3 enabled, 0 disabled; a weld that was never in the Workspace
-/// saves State 1 and an identity CFrame0, which holds nothing). A stored
-/// CFrame0 that isn't identity counts too (the live wire carries State 1).
-pub(crate) fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
-    let i = d.dom.get_by_ref(j)?;
-    let stored = match i.properties.get(&ustr("CFrame0")) {
-        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
-        _ => None,
-    };
-    let active = matches!(i.properties.get(&ustr("State")), Some(Variant::Int32(s)) if s & 2 != 0);
-    let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-    match stored {
-        Some(x) if active => Some(x),
-        None if active => Some(ident),
-        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
-        _ => None,
-    }
 }
 
 /// Records a WeldConstraint's offset (`Some`: CFrame0 and State bit 2, as
@@ -7116,34 +7496,72 @@ fn fire_parent_signals_slice_ex(
     pre_ancestry_unequip: Option<Ref>,
     replicate: bool,
 ) -> mlua::Result<()> {
-    // The ancestor chains the subtree left and joined, and whether each
-    // reaches the DataModel: tagged instances entering or leaving it fire
-    // CollectionService's InstanceAdded / InstanceRemoved signals (Roblox
-    // does this for parenting, cloning in and replication, not only AddTag).
-    let chain = |w: &World, from: Ref| -> (Vec<Ref>, bool) {
-        if from.is_none() {
-            return (Vec::new(), false);
-        }
+    let (old_walk, new_walk, flags) = {
+        let w = world(lua)?;
         let d = w.d();
         let root = d.dom.root_ref();
-        let mut out = Vec::new();
-        let mut cur = from;
-        while cur.is_some() {
-            out.push(cur);
-            if cur == root {
-                return (out, true);
+        let ws = d.workspace();
+        let ow = ParentWalk::walk(d, old, root, ws, Ref::none(), false);
+        let nw = ParentWalk::walk(d, new_parent, root, ws, Ref::none(), false);
+        let tags_key = rustudio_core::ukey!("Tags");
+        let r_cls = d.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
+        let mut flags = SubtreeFlags {
+            is_team_or_player: matches!(r_cls, "Team" | "Teams" | "Players" | "Player"),
+            is_tool_root: doc::is_a(r_cls, "Tool"),
+            ..SubtreeFlags::default()
+        };
+        for &cand in descendants {
+            if let Some(i) = d.dom.get_by_ref(cand) {
+                if i.class == "Script" || i.class == "LocalScript" {
+                    flags.has_script = true;
+                }
+                if !flags.has_tags
+                    && matches!(i.properties.get(&tags_key), Some(Variant::Tags(t)) if t.iter().next().is_some())
+                {
+                    flags.has_tags = true;
+                }
             }
-            cur = d.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or_else(Ref::none);
         }
-        (out, false)
+        (ow, nw, flags)
     };
-    let ((old_chain, was_in), (new_chain, now_in)) = {
+    fire_parent_signals_fast(
+        lua,
+        r,
+        old,
+        new_parent,
+        descendants,
+        removing,
+        pre_ancestry_ungripped,
+        pre_ancestry_unequip,
+        replicate,
+        old_walk.as_slice(),
+        old_walk.in_dm,
+        new_walk.as_slice(),
+        new_walk.in_dm,
+        flags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_parent_signals_fast(
+    lua: &Lua,
+    r: Ref,
+    old: Ref,
+    new_parent: Ref,
+    descendants: &[Ref],
+    removing: bool,
+    pre_ancestry_ungripped: &[Ref],
+    pre_ancestry_unequip: Option<Ref>,
+    replicate: bool,
+    old_chain: &[Ref],
+    was_in: bool,
+    new_chain: &[Ref],
+    now_in: bool,
+    flags: SubtreeFlags,
+) -> mlua::Result<()> {
+    let tagged_moved: Vec<(Ref, Vec<String>)> = if flags.has_tags && was_in != now_in {
         let w = world(lua)?;
-        (chain(&w, old), chain(&w, new_parent))
-    };
-    let tagged_moved: Vec<(Ref, Vec<String>)> = if was_in != now_in {
-        let w = world(lua)?;
-        let key = ustr("Tags");
+        let key = rustudio_core::ukey!("Tags");
         descendants
             .iter()
             .filter_map(|d| match w.d().dom.get_by_ref(*d)?.properties.get(&key) {
@@ -7161,14 +7579,142 @@ fn fire_parent_signals_slice_ex(
     } else {
         get_service(lua, "CollectionService", false)?
     };
-    // DescendantRemoving / DescendantAdded go to the ancestors the subtree
-    // left / joined (not those above the common ancestor of both chains:
-    // a move within Root fires neither on Root), node by node in pre-order,
-    // nearest ancestor first, and CollectionService's tag signals for a
-    // node right after its ancestors' (Studio's order, hierarchy and
-    // collection_updates in REE). Values are only made for ancestors
-    // someone listens to (maps move thousands).
-    let mut values: HashMap<Ref, Value> = HashMap::new();
+    // Stack-backed ancestor listener list (most trees have <= 8 listening ancestors).
+    struct ListenList {
+        small: [Ref; 8],
+        len: usize,
+        overflow: Vec<Ref>,
+    }
+    impl ListenList {
+        fn new() -> Self {
+            Self { small: [Ref::none(); 8], len: 0, overflow: Vec::new() }
+        }
+        fn push(&mut self, r: Ref) {
+            if self.overflow.is_empty() && self.len < self.small.len() {
+                self.small[self.len] = r;
+                self.len += 1;
+            } else {
+                if self.overflow.is_empty() {
+                    self.overflow.extend_from_slice(&self.small[..self.len]);
+                }
+                self.overflow.push(r);
+            }
+        }
+        fn as_slice(&self) -> &[Ref] {
+            if self.overflow.is_empty() { &self.small[..self.len] } else { &self.overflow }
+        }
+        fn is_empty(&self) -> bool {
+            self.len == 0 && self.overflow.is_empty()
+        }
+    }
+    let old_only = old_chain.iter().position(|a| new_chain.contains(a)).unwrap_or(old_chain.len());
+    let new_only = new_chain.iter().position(|a| old_chain.contains(a)).unwrap_or(new_chain.len());
+    let (old_listen, new_listen, leaving, server, watched, root, fires_any, starts_any, needs_child_base, needs_property) = {
+        let w = world(lua)?;
+        let mut ol = ListenList::new();
+        if removing {
+            for &a in &old_chain[..old_only] {
+                if w.listening.contains(&a) && hears(lua, a, "DescendantRemoving") {
+                    ol.push(a);
+                }
+            }
+        }
+        let mut nl = ListenList::new();
+        for &a in &new_chain[..new_only] {
+            if w.listening.contains(&a) && hears(lua, a, "DescendantAdded") {
+                nl.push(a);
+            }
+        }
+        let leaving = r.is_some() && w.leaving_player == r;
+        let server = w.side == Side::Server;
+        let watched = !w.class_watches.is_empty();
+        let root = w.d().dom.root_ref();
+        let fires_any = descendants
+            .iter()
+            .any(|d| w.listening.contains(d) && hears(lua, *d, "AncestryChanged"));
+        let starts_any = new_parent.is_some() && flags.has_script;
+        let needs_child_base = fires_any || w.listening.contains(&old) || w.listening.contains(&new_parent);
+        let needs_property = w.item_changed || w.listening.contains(&r);
+        (ol, nl, leaving, server, watched, root, fires_any, starts_any, needs_child_base, needs_property)
+    };
+    let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tagged_moved.is_empty();
+    let mut values: rustc_hash::FxHashMap<Ref, Value> = rustc_hash::FxHashMap::default();
+    let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
+    let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
+    if busy {
+        let preorder: Vec<Ref>;
+        let nodes: &[Ref] = if descendants.len() > 1 {
+            // `Desc::Small` is already in pre-order (root followed by its direct
+            // leaf children), so avoid a Vec allocation when depth <= 1.
+            let already_preorder = {
+                let w = world(lua)?;
+                let d = w.d();
+                descendants.len() <= 4
+                    && d.dom.get_by_ref(r).is_some_and(|ri| {
+                        ri.children().len() + 1 == descendants.len()
+                            && descendants[1..].iter().zip(ri.children()).all(|(a, b)| a == b)
+                    })
+            };
+            if already_preorder {
+                descendants
+            } else {
+                let w = world(lua)?;
+                let d = w.d();
+                let mut out = Vec::with_capacity(descendants.len());
+                let mut stack = vec![r];
+                while let Some(x) = stack.pop() {
+                    out.push(x);
+                    if let Some(i) = d.dom.get_by_ref(x) {
+                        stack.extend(i.children().iter().rev().copied());
+                    }
+                }
+                preorder = out;
+                &preorder
+            }
+        } else {
+            descendants
+        };
+        let node_vals = inst_values_subtree(lua, nodes, new_chain)?;
+        if !watched && !needs_child_base && !leaving {
+            // Avoid populating `values` when nothing below needs it.
+        } else {
+            values.reserve(nodes.len());
+            for (&d, v) in nodes.iter().zip(&node_vals) {
+                values.insert(d, v.clone());
+            }
+        }
+        let tag_map: rustc_hash::FxHashMap<Ref, &[String]> = if tagged_moved.is_empty() {
+            rustc_hash::FxHashMap::default()
+        } else {
+            tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect()
+        };
+        let old_slice = old_listen.as_slice();
+        let new_slice = new_listen.as_slice();
+        if !old_slice.is_empty() {
+            fires.reserve(nodes.len() * old_slice.len());
+        }
+        if !new_slice.is_empty() {
+            add_fires.reserve(nodes.len() * new_slice.len());
+        }
+        for (&d, v) in nodes.iter().zip(&node_vals) {
+            for &a in old_slice {
+                if leaving && server && d == r && a == old {
+                    continue;
+                }
+                fires.push((a, std::borrow::Cow::Borrowed("DescendantRemoving"), v.clone()));
+            }
+            for &a in new_slice {
+                add_fires.push((a, std::borrow::Cow::Borrowed("DescendantAdded"), v.clone()));
+            }
+            if let (Some(cs), Some(tags)) = (cs, tag_map.get(&d)) {
+                let tags: &[String] = tags;
+                let (ev, out) = if now_in { ("TagAdded:", &mut add_fires) } else { ("TagRemoved:", &mut fires) };
+                for t in tags {
+                    out.push((cs, format!("{ev}{t}").into(), v.clone()));
+                }
+            }
+        }
+    }
     let mut value_of = |d: Ref| -> mlua::Result<Value> {
         if let Some(v) = values.get(&d) {
             return Ok(v.clone());
@@ -7177,149 +7723,68 @@ fn fire_parent_signals_slice_ex(
         values.insert(d, v.clone());
         Ok(v)
     };
-    // Only ancestors with a connection or waiter on that very event: `game`
-    // always has some (engine domains), and a 20k-part model made 20k
-    // DescendantRemoving fires there for nobody.
-    let listening = |chain: &[Ref], event: &str| -> mlua::Result<Vec<Ref>> {
-        let w = world(lua)?;
-        Ok(chain
-            .iter()
-            .copied()
-            .filter(|a| w.listening.contains(a) && hears(lua, *a, event))
-            .collect())
-    };
-    let old_only = old_chain.iter().position(|a| new_chain.contains(a)).unwrap_or(old_chain.len());
-    let new_only = new_chain.iter().position(|a| old_chain.contains(a)).unwrap_or(new_chain.len());
-    let old_listen = if removing { listening(&old_chain[..old_only], "DescendantRemoving")? } else { Vec::new() };
-    let new_listen = listening(&new_chain[..new_only], "DescendantAdded")?;
-    let preorder: Vec<Ref>;
-    let nodes: &[Ref] = if descendants.len() > 1 && (!old_listen.is_empty() || !new_listen.is_empty() || cs.is_some()) {
-        let w = world(lua)?;
-        let d = w.d();
-        let mut out = Vec::with_capacity(descendants.len());
-        let mut stack = vec![r];
-        while let Some(x) = stack.pop() {
-            out.push(x);
-            if let Some(i) = d.dom.get_by_ref(x) {
-                stack.extend(i.children().iter().rev().copied());
-            }
-        }
-        preorder = out;
-        &preorder
-    } else {
-        descendants
-    };
-    let tag_map: HashMap<Ref, &[String]> = tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect();
-    let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
-    let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
-    let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tag_map.is_empty();
-    let (leaving, server) = {
-        let w = world(lua)?;
-        (r.is_some() && w.leaving_player == r, w.side == Side::Server)
-    };
-    for &d in if busy { nodes } else { &[] } {
-        for a in &old_listen {
-            // (a server's leave fired the player's Players.DescendantRemoving
-            // first: players_chat.rs player_leaving)
-            if leaving && server && d == r && *a == old {
-                continue;
-            }
-            fires.push((*a, "DescendantRemoving".into(), value_of(d)?));
-        }
-        for a in &new_listen {
-            add_fires.push((*a, "DescendantAdded".into(), value_of(d)?));
-        }
-        if let (Some(cs), Some(tags)) = (cs, tag_map.get(&d)) {
-            let tags: &[String] = tags;
-            let (ev, out) = if now_in { ("TagAdded:", &mut add_fires) } else { ("TagRemoved:", &mut fires) };
-            for t in tags {
-                out.push((cs, format!("{ev}{t}").into(), value_of(d)?));
-            }
-        }
-    }
-    // Class watches (`class_signals`): DescendantRemoving / Added on game
-    // for the instances of the watched classes only.
     let mut watch_out: Vec<(Ref, String, Value)> = Vec::new();
     let mut watch_in: Vec<(Ref, String, Value)> = Vec::new();
-    let watched = !world(lua)?.class_watches.is_empty();
     if watched && (was_in || now_in) {
-        let root = world(lua)?.d().dom.root_ref();
-        for d in descendants {
-            let hits = class_watch_hits(&mut *world(lua)?, *d);
-            for i in hits {
-                if was_in {
-                    watch_out.push((root, format!("ClassRemoving:{i}"), value_of(*d)?));
-                }
-                if now_in {
-                    watch_in.push((root, format!("ClassAdded:{i}"), value_of(*d)?));
+        let mut small_hits = [0usize; 16];
+        let mut overflow_hits = Vec::new();
+        for &d in descendants {
+            let n = class_watch_hits_into(&mut *world(lua)?, d, &mut small_hits, &mut overflow_hits);
+            if n > 0 {
+                let v = value_of(d)?;
+                for &i in small_hits[..n].iter().chain(overflow_hits.iter()) {
+                    if was_in {
+                        watch_out.push((root, format!("ClassRemoving:{i}"), v.clone()));
+                    }
+                    if now_in {
+                        watch_in.push((root, format!("ClassAdded:{i}"), v.clone()));
+                    }
                 }
             }
         }
     }
-    // AncestryChanged runs children first, with siblings in tree order; a
-    // script arriving where it runs queues its start right after its own
-    // AncestryChanged, so a tree's scripts start in that post-order (REE
-    // script_starts "s.AncestryChanged EvFolder / Ev start /
-    // f.AncestryChanged EvFolder", "Ta, Tb1, Tb2, Tb, Tc start").
-    // Skip the traversal entirely when the subtree has neither.
     let is_script = |w: &World, d: Ref| {
         w.d().dom.get_by_ref(d).is_some_and(|i| i.class == "Script" || i.class == "LocalScript")
     };
-    let (ancestry, fires_any) = {
+    let ancestry = if fires_any || starts_any {
         let w = world(lua)?;
-        let fires_any = descendants.iter().any(|d| w.listening.contains(d) && hears(lua, *d, "AncestryChanged"));
-        let starts_any = new_parent.is_some() && descendants.iter().any(|&d| is_script(&*w, d));
-        if fires_any || starts_any {
-            let mut targets = Vec::new();
-            let mut stack = vec![(r, false)];
-            while let Some((d, visited)) = stack.pop() {
-                if visited {
-                    let fire = w.listening.contains(&d) && hears(lua, d, "AncestryChanged");
-                    let start = starts_any && is_script(&*w, d);
-                    if fire || start {
-                        targets.push((d, fire, start));
-                    }
-                } else {
-                    stack.push((d, true));
-                    if let Some(i) = w.d().dom.get_by_ref(d) {
-                        stack.extend(i.children().iter().rev().map(|&c| (c, false)));
-                    }
+        let mut targets = Vec::new();
+        let mut stack = vec![(r, false)];
+        while let Some((d, visited)) = stack.pop() {
+            if visited {
+                let fire = w.listening.contains(&d) && hears(lua, d, "AncestryChanged");
+                let start = starts_any && is_script(&*w, d);
+                if fire || start {
+                    targets.push((d, fire, start));
+                }
+            } else {
+                stack.push((d, true));
+                if let Some(i) = w.d().dom.get_by_ref(d) {
+                    stack.extend(i.children().iter().rev().map(|&c| (c, false)));
                 }
             }
-            (targets, fires_any)
-        } else {
-            (Vec::new(), false)
         }
+        targets
+    } else {
+        Vec::new()
     };
-    let (needs_child, needs_property) = {
-        let w = world(lua)?;
-        (
-            fires_any || w.listening.contains(&old) || w.listening.contains(&new_parent),
-            w.item_changed || w.listening.contains(&r),
-        )
-    };
-    let me = if needs_child { value_of(r)? } else { Value::Nil };
+    let me = if needs_child_base { value_of(r)? } else { Value::Nil };
     let pname = if needs_property { Value::String(lua.create_string("Parent")?) } else { Value::Nil };
     let parent = if fires_any { inst_value(lua, new_parent)? } else { Value::Nil };
     domains::services::note_collection_event(lua, "move", r, Some("Parent"));
-    // (a WaitForChild on the new parent for this child's name ends now)
-    if sched(lua).is_ok_and(|s| !s.wfc_targets.is_empty()) {
+    if new_parent.is_some() && sched(lua).is_ok_and(|s| !s.wfc_targets.is_empty()) {
         let name = world(lua)?.d().dom.get_by_ref(r).map(|i| i.name.clone());
         if let Some(name) = name {
             child_wait_named(lua, new_parent, r, &name);
         }
     }
-    let cas_out = if old.is_some() { cas_tool_event(lua, r, old)? } else { None };
-    let cas_in = if new_parent.is_some() { cas_tool_event(lua, r, new_parent)? } else { None };
+    let cas_out = if flags.is_tool_root && old.is_some() { cas_tool_event(lua, r, old)? } else { None };
+    let cas_in = if flags.is_tool_root && new_parent.is_some() { cas_tool_event(lua, r, new_parent)? } else { None };
     let removing_player = if leaving { Some(value_of(r)?) } else { None };
     let mut w = world(lua)?;
-    // A rule's owner changes at reparent time. Waiting for a class-watch
-    // callback would put this signal a full round behind the Parent write.
     if (w.listening.contains(&old) || w.listening.contains(&new_parent))
         && w.d().dom.get_by_ref(r).is_some_and(|i| i.class == "StyleRule")
     {
-        // (InsertStyleRule / SetStyleRules fire their sheet's once
-        // themselves: `__rs_style_batch` names that sheet meanwhile.)
         let batch = lua.globals().raw_get::<Value>("__rs_style_batch").ok().as_ref().and_then(opt_inst);
         for owner in [old, new_parent] {
             if batch != Some(owner)
@@ -7330,12 +7795,17 @@ fn fire_parent_signals_slice_ex(
             }
         }
     }
-    // Studio's order: the subtree's DescendantRemoving (and tag removals),
-    // ChildRemoved, its DescendantAdded (and tag additions), ChildAdded,
-    // AncestryChanged, then Changed("Parent") (REE hierarchy).
     if old.is_some() {
+        let k_dr = rustudio_core::ukey!("DescendantRemoving");
+        if w.signal_mode == signal_timing::SignalMode::Deferred && !w.hold_events && !w.drop_deferred {
+            w.events.reserve(fires.len());
+        }
         for (a, name, v) in fires {
-            w.fire(a, &name, vec![v]);
+            if name.as_ref() == "DescendantRemoving" {
+                w.fire_key(a, k_dr, vec![v]);
+            } else {
+                w.fire(a, &name, vec![v]);
+            }
         }
         for (a, name, v) in watch_out {
             w.fire(a, &name, vec![v]);
@@ -7346,11 +7816,21 @@ fn fire_parent_signals_slice_ex(
         if let Some(p) = removing_player {
             w.fire(old, "PlayerRemoving", vec![p]);
         }
-        w.fire(old, "ChildRemoved", vec![me.clone()]);
+        if w.listening.contains(&old) {
+            w.fire(old, "ChildRemoved", vec![me.clone()]);
+        }
     }
     if new_parent.is_some() {
+        let k_da = rustudio_core::ukey!("DescendantAdded");
+        if w.signal_mode == signal_timing::SignalMode::Deferred && !w.hold_events && !w.drop_deferred {
+            w.events.reserve(add_fires.len());
+        }
         for (a, name, v) in add_fires {
-            w.fire(a, &name, vec![v]);
+            if name.as_ref() == "DescendantAdded" {
+                w.fire_key(a, k_da, vec![v]);
+            } else {
+                w.fire(a, &name, vec![v]);
+            }
         }
         for (a, name, v) in watch_in {
             w.fire(a, &name, vec![v]);
@@ -7358,7 +7838,9 @@ fn fire_parent_signals_slice_ex(
         if let Some((cas, tool)) = cas_in {
             w.fire(cas, "LocalToolEquipped", vec![tool]);
         }
-        w.fire(new_parent, "ChildAdded", vec![me.clone()]);
+        if w.listening.contains(&new_parent) {
+            w.fire(new_parent, "ChildAdded", vec![me.clone()]);
+        }
     }
     if pre_ancestry_unequip.is_some() || !pre_ancestry_ungripped.is_empty() {
         drop(w);
@@ -7383,9 +7865,14 @@ fn fire_parent_signals_slice_ex(
             w.queue_subtree_scripts(&[d]);
         }
     }
-    w.property_changed(r, "Parent", pname);
+    if needs_property {
+        w.property_changed(r, "Parent", pname);
+    }
     drop(w);
-    domains::players_chat::team_link_after_parent(lua, r, old, new_parent)
+    if flags.is_team_or_player {
+        domains::players_chat::team_link_after_parent(lua, r, old, new_parent)?;
+    }
+    Ok(())
 }
 
 /// ContextActionService.LocalToolEquipped / LocalToolUnequipped for `tool`
@@ -7523,7 +8010,7 @@ fn store_prop_in_world(
             }
         }
     }
-    let is_float_val = matches!(
+    let is_eq_skippable = matches!(
         v,
         Variant::Float32(_)
             | Variant::Float64(_)
@@ -7533,8 +8020,18 @@ fn store_prop_in_world(
             | Variant::CFrame(_)
             | Variant::UDim(_)
             | Variant::UDim2(_)
-    );
-    if is_float_val {
+            | Variant::Bool(_)
+            | Variant::Int32(_)
+            | Variant::Int64(_)
+            | Variant::Enum(_)
+            | Variant::String(_)
+            | Variant::ColorSequence(_)
+            | Variant::NumberSequence(_)
+    ) && !name.ends_with("Content")
+        && name != "FontFace"
+        && name != "ScreenInsets"
+        && doc::content_twin(name).is_none();
+    if is_eq_skippable {
         let existing_prop = w.d().prop_key(r, key);
         if existing_prop.as_ref() == Some(&v) {
             return Ok(());
@@ -8193,6 +8690,19 @@ pub(crate) fn note_script_prop(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, o
 fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result<()> {
     let mut w = world(lua)?;
     let key = rustudio_core::ukey!("Attributes");
+    // Check unchanged attribute via immutable borrow before touching `w.dm()`.
+    {
+        let Some(inst) = w.d().dom.get_by_ref(r) else {
+            return Err(rt_err("the Instance no longer exists"));
+        };
+        let same = match inst.properties.get(&key) {
+            Some(Variant::Attributes(a)) => a.get(name) == var.as_ref(),
+            _ => var.is_none(),
+        };
+        if same {
+            return Ok(());
+        }
+    }
     let record_edit = w.mode == RunMode::Edit && w.d().records_change(r);
     let old_prop = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
@@ -8203,11 +8713,6 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
             Some(Variant::Attributes(a)) => a,
             _ => &empty,
         };
-        // The value it already has: nothing changes and nothing fires
-        // (Roblox fires AttributeChanged only on a change).
-        if old.get(name) == var.as_ref() {
-            return Ok(());
-        }
         if !record_edit {
             if let Some(var) = var {
                 match inst.properties.get_mut(&key) {
@@ -8643,6 +9148,8 @@ fn newindex_routed(
                 let v =
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
+                let read_base = w.velocity_reads.remove(&r);
+                w.note_guest_velocity_assign(r, read_base);
                 w.velocities.insert(r, v.0);
                 w.velocity_requests.push((r, v.0));
                 return Ok(());
@@ -9557,6 +10064,23 @@ fn arg_str_lua(lua: &Lua, args: &MultiValue, i: usize) -> mlua::Result<String> {
     string_param(lua, &v, i, true, args.len())
 }
 
+/// Zero-allocation fast path for `arg_str_lua` when argument `i` is a valid UTF-8 Lua string.
+fn with_arg_str_lua<T>(
+    lua: &Lua,
+    args: &MultiValue,
+    i: usize,
+    f: impl FnOnce(&str) -> mlua::Result<T>,
+) -> mlua::Result<T> {
+    if let Some(Value::String(s)) = args.get(i) {
+        let b = s.as_bytes();
+        if let Ok(t) = std::str::from_utf8(&b) {
+            return f(t);
+        }
+    }
+    let owned = arg_str_lua(lua, args, i)?;
+    f(&owned)
+}
+
 /// GetDescendants follows a recursive GetChildren walk. Keep slices of
 /// pending siblings rather than copying every child into a second stack.
 /// Both the bulk namecall and the general method must use this order.
@@ -9609,13 +10133,17 @@ fn children_of(lua: &Lua, r: Ref) -> mlua::Result<Vec<Ref>> {
 }
 
 fn list(lua: &Lua, refs: Vec<Ref>) -> mlua::Result<Table> {
-    if domains::assets_cloud::scene::any_access_blocked(lua, &refs) {
+    list_slice(lua, &refs)
+}
+
+fn list_slice(lua: &Lua, refs: &[Ref]) -> mlua::Result<Table> {
+    if domains::assets_cloud::scene::any_access_blocked(lua, refs) {
         return Err(rt_err("The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)"));
     }
     let t = lua.create_table_with_capacity(refs.len(), 0)?;
     let mut c = cache(lua)?;
     let weak = c.weak.clone();
-    for (i, r) in refs.into_iter().enumerate() {
+    for (i, &r) in refs.iter().enumerate() {
         if r.is_none() {
             t.raw_set(i + 1, Value::Nil)?;
             continue;
@@ -10708,13 +11236,34 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         (order, listens, item_changed)
     };
     // (a Tool leaving the LocalPlayer's Character with it: cas_tool_event)
+    let cas_candidates: Vec<(usize, Ref, Ref)> = {
+        let w = world(lua)?;
+        if w.side == Side::Client {
+            let char_ref = w.local_character().or(w.cas_character);
+            if let Some(ch) = char_ref {
+                let d = w.d();
+                let mut out = Vec::new();
+                for (idx, &(desc_r, parent_r)) in order.iter().enumerate() {
+                    if parent_r == ch && d.dom.get_by_ref(desc_r).is_some_and(|i| doc::is_a(&i.class, "Tool")) {
+                        out.push((idx, desc_r, parent_r));
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    };
     let mut cas: Vec<Option<(Ref, Value)>> = Vec::new();
-    if world(lua)?.side == Side::Client {
-        for (d, p) in &order {
-            cas.push(cas_tool_event(lua, *d, *p)?);
+    if !cas_candidates.is_empty() {
+        cas.resize(order.len(), None);
+        for (idx, desc_r, parent_r) in cas_candidates {
+            cas[idx] = cas_tool_event(lua, desc_r, parent_r)?;
         }
     }
-    let any_cas = cas.iter().any(Option::is_some);
+    let any_cas = !cas.is_empty() && cas.iter().any(Option::is_some);
     if !item_changed && !any_cas && !listens.iter().any(|x| *x) {
         return Ok(order);
     }
@@ -11176,24 +11725,23 @@ fn call_method_routed(
             one(prop_get(lua, this, &class, key)?.unwrap_or(Value::Nil))
         }
         "FindFirstChild" => {
-            let n = arg_str_lua(lua, &args, 1)?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
-            let r = if rec {
-                find_named_descendant(lua, this, &n)?
-            } else {
-                find_named_child(lua, this, &n)?
-            };
+            let r = with_arg_str_lua(lua, &args, 1, |n| {
+                if rec {
+                    find_named_descendant(lua, this, n)
+                } else {
+                    find_named_child(lua, this, n)
+                }
+            })?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstChildOfClass" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            let r = find_child(lua, this, |i| i.class == c.as_str(), false)?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_child(lua, this, |i| i.class == c, false))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstChildWhichIsA" => {
-            let c = arg_str_lua(lua, &args, 1)?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
-            let r = find_child(lua, this, |i| doc::is_a(&i.class, &c), rec)?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_child(lua, this, |i| doc::is_a(&i.class, c), rec))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstDescendant" => {
@@ -11201,23 +11749,40 @@ fn call_method_routed(
             Err(rt_err("FindFirstDescendant is not enabled"))
         }
         "FindFirstAncestor" => {
-            let n = arg_str_lua(lua, &args, 1)?;
-            let r = find_ancestor(lua, this, |i| i.name == n)?;
+            let r = with_arg_str_lua(lua, &args, 1, |n| find_ancestor(lua, this, |i| i.name == n))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstAncestorOfClass" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            let r = find_ancestor(lua, this, |i| i.class == c.as_str())?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_ancestor(lua, this, |i| i.class == c))?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstAncestorWhichIsA" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            let r = find_ancestor(lua, this, |i| doc::is_a(&i.class, &c))?;
+            let r = with_arg_str_lua(lua, &args, 1, |c| find_ancestor(lua, this, |i| doc::is_a(&i.class, c)))?;
             one(opt_ref_value(lua, r)?)
         }
         "GetChildren" => {
-            let kids = children_of(lua, this)?;
-            one(Value::Table(list(lua, kids)?))
+            let w = lua.app_data_ref::<World>().ok_or_else(|| rt_err("the play session has ended"))?;
+            let d = w.d();
+            let hide_core = d.dom.root_ref() == this && security::hides_core_services(lua);
+            let tbl = if hide_core {
+                let kids: Vec<Ref> = d
+                    .dom
+                    .get_by_ref(this)
+                    .map(|i| {
+                        i.children()
+                            .iter()
+                            .copied()
+                            .filter(|c| d.dom.get_by_ref(*c).is_none_or(|ci| !security::is_hidden_service_class(&ci.class)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                drop(w);
+                list(lua, kids)?
+            } else {
+                let slice = d.dom.get_by_ref(this).map_or(&[][..], |i| i.children());
+                list_slice(lua, slice)?
+            };
+            one(Value::Table(tbl))
         }
         "GetDescendants" => {
             let w = world(lua)?;
@@ -11226,8 +11791,8 @@ fn call_method_routed(
             one(Value::Table(list(lua, refs)?))
         }
         "IsA" => {
-            let c = arg_str_lua(lua, &args, 1)?;
-            one(Value::Boolean(doc::is_a(&class, &c)))
+            let ok = with_arg_str_lua(lua, &args, 1, |c| Ok(doc::is_a(&class, c)))?;
+            one(Value::Boolean(ok))
         }
         "IsDescendantOf" => {
             if args.len() < 2 {
@@ -11371,7 +11936,7 @@ fn call_method_routed(
             // Ref properties do (REE tools/parity/expected/datatype_edges.txt `clone-attribute`).
             {
                 let mut w = world(lua)?;
-                let key = ustr("Attributes");
+                let key = rustudio_core::ukey!("Attributes");
                 let holds_ref = |i: &rbx_dom_weak::Instance| {
                     matches!(i.properties.get(&key), Some(Variant::Attributes(a)) if a.iter().any(|(_, v)| matches!(v, Variant::Ref(_))))
                 };
@@ -11421,6 +11986,7 @@ fn call_method_routed(
                 // Cloning copies Content properties directly, outside store_prop.
                 // Gather their references during the existing Archivable walk.
                 let has_assets = w.editable_budget.has_assets();
+                let arch_key = rustudio_core::ukey!("Archivable");
                 let mut objects = Vec::new();
                 let skip: Vec<Ref> = w
                     .d()
@@ -11440,7 +12006,7 @@ fn call_method_routed(
                     .filter(|i| {
                         i.referent() != r
                             && (omitted_from_clone(i.class.as_str())
-                                || matches!(i.properties.get(&ustr("Archivable")), Some(Variant::Bool(false))))
+                                || matches!(i.properties.get(&arch_key), Some(Variant::Bool(false))))
                     })
                     .map(|i| i.referent())
                     .collect();
@@ -11511,17 +12077,16 @@ fn call_method_routed(
             one(Value::String(lua.create_string(&bytes)?))
         }
         "GetAttribute" => {
-            let n = arg_str_lua(lua, &args, 1)?;
             // Borrowed: only the one value is cloned (round 27: cloning the
             // whole map per call made GetAttribute 3.5 µs in Place A's nav build).
-            let v = {
+            let v = with_arg_str_lua(lua, &args, 1, |n| {
                 let w = world(lua)?;
                 let d = w.d();
-                match d.dom.get_by_ref(this).and_then(|i| i.properties.get(&rustudio_core::ukey!("Attributes"))) {
-                    Some(Variant::Attributes(a)) => a.get(n.as_str()).cloned(),
+                Ok(match d.dom.get_by_ref(this).and_then(|i| i.properties.get(&rustudio_core::ukey!("Attributes"))) {
+                    Some(Variant::Attributes(a)) => a.get(n).cloned(),
                     _ => None,
-                }
-            };
+                })
+            })?;
             one(match v {
                 Some(Variant::Ref(r)) => {
                     instance_handle::make_handle(lua, (!r.is_none()).then_some(r))?
@@ -11550,18 +12115,19 @@ fn call_method_routed(
             one(Value::Table(t))
         }
         "SetAttribute" => {
-            let n = arg_str_lua(lua, &args, 1)?;
-            if n.starts_with("RBX") && !security::has_roblox_script(lua) {
-                return Err(rt_err(format!(
-                    "Attempt to assign attribute {n}. CoreScript permission required"
-                )));
-            }
-            let var = attribute_value(&arg(&args, 2))?;
-            // (Server Authority's limits on the server come first, with
-            // Studio's 50-character message for a long name.)
-            check_server_attribute_limits(lua, this, &n, var.as_ref())?;
-            check_attribute_name(&n)?;
-            set_attr(lua, this, &n, var)?;
+            with_arg_str_lua(lua, &args, 1, |n| {
+                if n.starts_with("RBX") && !security::has_roblox_script(lua) {
+                    return Err(rt_err(format!(
+                        "Attempt to assign attribute {n}. CoreScript permission required"
+                    )));
+                }
+                let var = attribute_value(&arg(&args, 2))?;
+                // (Server Authority's limits on the server come first, with
+                // Studio's 50-character message for a long name.)
+                check_server_attribute_limits(lua, this, n, var.as_ref())?;
+                check_attribute_name(n)?;
+                set_attr(lua, this, n, var)
+            })?;
             none()
         }
         "GetPropertyChangedSignal" => {
@@ -11671,6 +12237,7 @@ fn call_method_routed(
             let mass = (s.x * s.y * s.z * mech::PART_DENSITY).max(1e-4);
             let mut w = world(lua)?;
             let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
+            w.note_guest_velocity_impulse(this, v);
             w.velocity_requests.push((this, v + imp.0 / mass));
             none()
         }
@@ -13028,11 +13595,19 @@ impl Runtime {
         // On mobile (iOS/wasm32 Jetsam caps), tighten Luau's GC goal so the
         // heap collects early instead of doubling before sweeping.
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        let tuning = if rustudio_core::rustudio_settings::mobile_ui() { Some((120, 300, None)) } else { None };
+        // Desktop keeps the heap nearer its live size; `gc_step` paces the
+        // remaining work from the allocation rate.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        let tuning = Some((150, 200, Some(1)));
+        if let Some((goal, step_mul, step_kb)) = tuning {
             let _ = unsafe {
                 lua.exec_raw::<()>((), |state| {
-                    mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETGOAL, 120);
-                    mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETSTEPMUL, 300);
+                    mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETGOAL, goal);
+                    mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETSTEPMUL, step_mul);
+                    if let Some(kb) = step_kb {
+                        mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETSTEPSIZE, kb);
+                    }
                 })
             };
         }
@@ -16493,9 +17068,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let _flush = crate::float_mode::FloatFlushGuard::enter();
         let lua = &self.lua;
         let (now, realtime) = {
-            let Some(w) = lua.app_data_ref::<World>() else {
+            let Some(mut w) = lua.app_data_mut::<World>() else {
                 return;
             };
+            w.step_seq = w.step_seq.wrapping_add(1).max(1);
             (w.time, w.realtime)
         };
         // RUSTUDIO_FIXED_DT Play (test runs): no wall clock in what resumes when.
@@ -16841,13 +17417,25 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         w.gc_cut = false;
         if w.orphans.is_empty() {
             w.gc_queue.clear();
+            w.gc_held.clear();
             w.orphans_seen = 0;
             w.gc_busy = false;
             return Vec::new();
         }
+        // Slot 0 of the weak cache holds an otherwise unreachable table. Its
+        // disappearance proves that a collection cleared weak values after
+        // every orphan in `gc_held` was found held.
+        if let Some(weak) = c.weak.as_ref() {
+            if matches!(weak.raw_get::<Value>(0), Ok(Value::Nil)) {
+                w.gc_held.clear();
+                if let Ok(probe) = lua.create_table() {
+                    let _ = weak.raw_set(0, probe);
+                }
+            }
+        }
         if w.gc_queue.is_empty() {
-            let World { gc_queue, orphans, .. } = &mut *w;
-            gc_queue.extend(orphans.iter().copied());
+            let World { gc_queue, orphans, gc_held, .. } = &mut *w;
+            gc_queue.extend(orphans.iter().copied().filter(|r| !gc_held.contains(r)));
         }
         let root = w.d().dom.root_ref();
         let mut looked = 0usize;
@@ -16893,6 +17481,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             };
             looked += 1;
             if held(r) {
+                w.gc_held.insert(r);
                 continue;
             }
             // The same list also queues the next nodes in breadth-first
@@ -16969,6 +17558,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.abs_holders.remove(x);
                 w.started.remove(x);
                 w.orphans.remove(x);
+                w.stub_written.remove(x);
                 w.input.sound_pos.remove(x);
                 if let Some(edges) = w.prop_ref_edges.remove(x) {
                     for (_, target) in edges {
@@ -16986,6 +17576,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         w.orphans_seen = w.orphans.len();
         w.gc_busy = arrived || freed.len() >= mech::GC_BUSY_ORPHANS;
+        if !freed.is_empty() {
+            for r in &freed {
+                w.gc_held.remove(r);
+            }
+        }
         if freed.is_empty() {
             return freed;
         }
@@ -17048,33 +17643,41 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let _ = self.lua.gc_collect();
     }
 
-    /// Nothing to do while no unparented instance is watched (except on mobile
-    /// browsers, where incremental GC keeps transient Luau heap growth flat).
+    /// Mobile and desktop step every frame. A web build waits for an
+    /// unparented instance unless mobile mode is on.
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let every_frame = rustudio_core::rustudio_settings::mobile_ui();
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        let mobile = false;
+        let every_frame = true;
         let Some(busy) = lua
             .app_data_ref::<World>()
-            .filter(|w| w.doc.is_some() && (mobile || !w.orphans.is_empty()))
+            .filter(|w| w.doc.is_some() && (every_frame || !w.orphans.is_empty()))
             .map(|w| w.gc_busy)
         else {
             return;
         };
         let heap_kb = (lua.used_memory() / 1024) as f64;
-        let kb = if busy {
+        let share = if busy {
             let pass_kb = (heap_kb / mech::GC_CYCLE_PASSES as f64)
                 .clamp(mech::GC_STEP_MIN_KB as f64, mech::GC_STEP_MAX_KB as f64);
             pass_kb * (dt / mech::GC_INTERVAL).clamp(0.0, 1.0)
         } else {
             heap_kb * (dt / mech::GC_IDLE_CYCLE_S).clamp(0.0, 1.0)
         };
-        let frame_max_kb = if cfg!(any(target_os = "ios", target_os = "android")) && heap_kb > 150_000.0 {
-            // Allow up to 1 MiB/frame of incremental GC when a large iOS place's
-            // Luau heap exceeds 150 MiB so GC keeps pace at 15–30 FPS.
-            1024.0
+        // Luau measures bytes per second since its last cycle (-1 for an
+        // interval under 1 ms). Doing a little more than this frame allocated
+        // keeps the collector ahead without a large catch-up step later.
+        let rate = unsafe { lua.exec_raw::<i64>((), |state| {
+            mlua::ffi::lua_pushnumber(state, mlua::ffi::lua_allocationrate(state) as f64);
+        }) }
+        .unwrap_or(-1);
+        let paced = if rate > 0 { rate as f64 / 1024.0 * dt * 1.25 } else { 0.0 };
+        let kb = share.max(paced);
+        let frame_max_kb = if heap_kb > 150_000.0 {
+            // A large heap gets proportionally more per frame, up to 1 MiB.
+            (mech::GC_FRAME_MAX_KB * heap_kb / 150_000.0).min(1024.0)
         } else {
             mech::GC_FRAME_MAX_KB
         };
@@ -22722,6 +23325,48 @@ mod legacy_tests {
     /// ClearAllChildren destroys the last child first, as Studio's
     /// Instance::clearAllChildren; Destroy cuts the whole
     /// subtree loose, parent before children, and locks every Parent.
+    #[test]
+    fn streamed_part_fast_paths_keep_script_results() {
+        let out = run(r#"
+            local part = Instance.new("MeshPart")
+            part:SetAttribute("Kind", "Musical")
+            part:SetAttribute("Kind", "Musical")
+            part:SetAttribute("Gone", 1)
+            part:SetAttribute("Gone", nil)
+            part:SetAttribute("Missing", nil)
+            print("attrs", part:GetAttribute("Kind"), part:GetAttribute("Gone"), part:GetAttribute("Missing"))
+            print("rbx", pcall(function() part:SetAttribute("RBXSecret", "x") end))
+            part.Size = Vector3.new(2, 3, 4)
+            part.CFrame = CFrame.new(5, 6, 7) * CFrame.Angles(0, math.rad(90), 0)
+            print("pose", part.Size, part.Position)
+            local sa = Instance.new("SurfaceAppearance")
+            sa.Color = Color3.new(2, -1, 0.5)
+            print("tint", sa.Color.R, sa.Color.G, sa.Color.B)
+            sa.Parent = part
+            print("found", part:FindFirstChildWhichIsA("SurfaceAppearance") == sa,
+                part:FindFirstChildWhichIsA("Instance") == sa, part:FindFirstChildWhichIsA("BasePart"))
+            local copy = sa:Clone()
+            print("clone", copy ~= sa, copy.Parent, copy.Color.R, copy.ClassName)
+            local folder = Instance.new("Folder", workspace)
+            local added = 0
+            folder.ChildAdded:Connect(function() added += 1 end)
+            part.Parent = folder
+            task.wait()
+            print("added", added, part.Parent == folder, sa.Parent == part)
+        "#);
+        for line in [
+            "attrs Musical nil nil",
+            "pose 2, 3, 4 5, 6, 7",
+            "tint 1 0 0.5",
+            "found true true nil",
+            "clone true nil 1 SurfaceAppearance",
+            "added 1 true true",
+        ] {
+            assert!(out.iter().any(|(_, t)| t.starts_with(line)), "{line}: {out:?}");
+        }
+        assert!(out.iter().any(|(_, t)| t.starts_with("rbx false")), "{out:?}");
+    }
+
     #[test]
     fn clear_all_children_last_first_and_destroy_detaches_all() {
         let out = run("local f = Instance.new('Folder', workspace)\n\

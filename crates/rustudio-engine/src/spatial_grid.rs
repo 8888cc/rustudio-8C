@@ -1350,6 +1350,61 @@ pub fn on_reparent(
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
     sg.reset_if_doc_changed(d.id);
 
+    // Fast path for a lone unlinked BasePart (with 0 or small non-part/non-joint
+    // leaf children such as a MeshPart + SurfaceAppearance): zero heap Vec,
+    // FxHashSet, or FxHashMap allocations.
+    let single_simple_part = d.dom.get_by_ref(r).is_some_and(|inst| {
+        let c = inst.class.as_str();
+        is_base_part(c)
+            && inst.children().len() <= 4
+            && inst.children().iter().all(|&ch| {
+                d.dom.get_by_ref(ch).is_some_and(|ci| {
+                    let cc = ci.class.as_str();
+                    ci.children().is_empty()
+                        && !is_base_part(cc)
+                        && !is_rigid_joint_class(cc)
+                        && cc != "WorldModel"
+                        && cc != "Terrain"
+                })
+            })
+    });
+    if single_simple_part && !sg.part_links.contains_key(&r) {
+        let mut handled = true;
+        if let Some(oroot) = old_root {
+            if sg.holder.get(&r) == Some(&oroot) {
+                if let Some(wg) = sg.worlds.get_mut(&oroot) {
+                    if let Some(&uid) = wg.unit_of.get(&r) {
+                        if wg.units[uid as usize].as_ref().is_some_and(|u| u.parts.len() == 1) {
+                            wg.take_unit(uid);
+                            wg.free_unit(uid);
+                            wg.unit_of.remove(&r);
+                            sg.holder.remove(&r);
+                        } else {
+                            handled = false;
+                        }
+                    } else {
+                        sg.holder.remove(&r);
+                    }
+                }
+            }
+        }
+        if handled {
+            if let Some(nroot) = new_root {
+                if !world_part::with_graph(d, |g| g.has_joints(r)) {
+                    sg.ensure_world(d, nroot);
+                    if sg.holder.get(&r) != Some(&nroot) {
+                        sg.queue_part(lua, d, nroot, r);
+                    }
+                    return;
+                }
+                // Part has incident joints in the graph; fall through for the
+                // entering half only (old_root already removed above).
+            } else {
+                return;
+            }
+        }
+    }
+
     let mut moved_parts = Vec::new();
     let mut walked_joints = Vec::new();
     collect_taken_up(d, r, &mut moved_parts, &mut walked_joints);

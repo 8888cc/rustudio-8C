@@ -428,10 +428,8 @@ pub(crate) mod util {
         rustudio_render::scene::vec3_of(d.prop(r, name))
     }
     /// An attachment's world frame (walking nested Attachment / Bone chains
-    /// up to its hosting BasePart, applying Bone.Transform). None when it
-    /// isn't under a BasePart.
+    /// up to its hosting BasePart, Model, or Camera, applying Bone.Transform).
     pub fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
-        rustudio_core::body::attachment_part(d, a)?;
         rustudio_core::attachment::world(d, a, true)
     }
     /// Whether `r` is under Workspace.

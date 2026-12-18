@@ -1646,6 +1646,25 @@ impl Editor {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|l.place)
     }
 
+    /// True when the open document has an active, healthy Team Create session
+    /// (transport open and no prior unrecoverable sync failure).
+    pub(crate) fn live_team_create_healthy(&self) -> bool {
+        self.cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+            .is_some_and(|l| !l.sync_failed && !l.session.is_transport_closed())
+    }
+
+    /// Approximate queued outgoing bytes waiting in the Team Create worker.
+    pub(crate) fn live_team_create_pending_bytes(&self) -> usize {
+        self.cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+            .map_or(0, |l| l.session.pending_bytes())
+    }
+
     pub fn live_script_has_draft(&self,reference:rbx_types::Ref)->Option<bool> {
         let live=self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id))?;
         let id=live.model.server_id(reference)?;

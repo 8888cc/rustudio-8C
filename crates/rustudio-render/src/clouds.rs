@@ -589,21 +589,42 @@ impl CloudsGpu {
         // (W + 1) >> 2 and >> 1, as Studio sizes them.
         let quarter = [((full[0] + 1) >> 2).max(1), ((full[1] + 1) >> 2).max(1)];
         let half = [((full[0] + 1) >> 1).max(1), ((full[1] + 1) >> 1).max(1)];
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let make = |label: &str, s: [u32; 2]| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: s[0], height: s[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.work_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: s[0], height: s[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.work_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         };
-        self.sized = Some(Sized { full, quarter, half, quarter_view: make("clouds quarter", quarter), half_view: make("clouds half", half) });
+        let quarter_tex = make("clouds quarter", quarter);
+        let half_tex = make("clouds half", half);
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("clouds", &err.to_string());
+            self.sized = None;
+            return;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "clouds target allocation failed ({}x{}): {err}", full[0], full[1]);
+            self.sized = None;
+            return;
+        }
+        self.sized = Some(Sized {
+            full,
+            quarter,
+            half,
+            quarter_view: quarter_tex.create_view(&Default::default()),
+            half_view: half_tex.create_view(&Default::default()),
+        });
     }
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
@@ -716,7 +737,9 @@ impl CloudsGpu {
         self.offset.x = (self.offset.x - WIND_KM * wind.x * dt) % WIND_WRAP;
         self.offset.z = (self.offset.z - WIND_KM * wind.z * dt) % WIND_WRAP;
         self.ensure_size(device, full);
-        let s = self.sized.as_ref().unwrap();
+        let Some(s) = self.sized.as_ref() else {
+            return;
+        };
         let v = |a: [u32; 2]| [a[0] as f32, a[1] as f32, 1.0 / a[0] as f32, 1.0 / a[1] as f32];
         let cdq = [look.cover * look.cover, look.density, QUALITY_STEPS, QUALITY_W];
         let raw = CloudsRaw {

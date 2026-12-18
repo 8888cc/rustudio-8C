@@ -407,10 +407,12 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
     };
     let old: Value = t.get(key)?;
     t.set(key, value.clone())?;
-    if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
-        let mut w = world(lua)?;
-        w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
-        w.fire(r, &format!("Changed:{key}"), vec![]);
+    if let Ok(mut w) = world(lua) {
+        w.stub_written.insert(r);
+        if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
+            w.fire(r, &format!("Changed:{key}"), vec![]);
+        }
     }
     Ok(true)
 }

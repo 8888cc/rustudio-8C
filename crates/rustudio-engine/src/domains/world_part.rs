@@ -767,25 +767,66 @@ impl Graph {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    if walked.contains(&r) {
+                    if !walked.is_empty() && walked.contains(&r) {
                         continue;
                     }
-                    // `r` first, then its descendants.
-                    for x in d.subtree(r) {
-                        if !walked.insert(x) {
-                            continue;
+                    // Fast inline path for leaves and tiny 1-level subtrees
+                    // (e.g. a streamed MeshPart + SurfaceAppearance) when only
+                    // one Tree mark is present: avoids `d.subtree(r)` Vec alloc
+                    // and `walked` FxHashSet alloc.
+                    let single_tree_mark = marks.len() == 1;
+                    let simple_small = d.dom.get_by_ref(r).filter(|inst| {
+                        inst.children().len() <= 4
+                            && inst
+                                .children()
+                                .iter()
+                                .all(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.children().is_empty()))
+                    });
+                    if let Some(inst) = simple_small {
+                        let mut small = [Ref::none(); 5];
+                        small[0] = r;
+                        let mut n = 1usize;
+                        for &ch in inst.children() {
+                            small[n] = ch;
+                            n += 1;
                         }
-                        self.masses.get_mut().remove(&x);
-                        if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
-                            && !self.part_stamp.contains_key(&x)
-                        {
-                            self.next_stamp += 1;
-                            self.part_stamp.insert(x, self.next_stamp);
+                        for &x in &small[..n] {
+                            if !single_tree_mark && !walked.insert(x) {
+                                continue;
+                            }
+                            self.masses.get_mut().remove(&x);
+                            if let Some(xi) = d.dom.get_by_ref(x) {
+                                if doc::is_a(xi.class.as_str(), "BasePart")
+                                    && !self.part_stamp.contains_key(&x)
+                                {
+                                    self.next_stamp += 1;
+                                    self.part_stamp.insert(x, self.next_stamp);
+                                }
+                            }
+                            let at = dj_order.len();
+                            self.touch(d, x, &mut dj, &mut dj_order, &mut dp);
+                            if !moved_parts.is_empty() && moved_parts.contains(&x) {
+                                reversed.push((at, dj_order.len()));
+                            }
                         }
-                        let at = dj_order.len();
-                        self.touch(d, x, &mut dj, &mut dj_order, &mut dp);
-                        if moved_parts.contains(&x) {
-                            reversed.push((at, dj_order.len()));
+                    } else {
+                        // `r` first, then its descendants.
+                        for x in d.subtree(r) {
+                            if !walked.insert(x) {
+                                continue;
+                            }
+                            self.masses.get_mut().remove(&x);
+                            if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
+                                && !self.part_stamp.contains_key(&x)
+                            {
+                                self.next_stamp += 1;
+                                self.part_stamp.insert(x, self.next_stamp);
+                            }
+                            let at = dj_order.len();
+                            self.touch(d, x, &mut dj, &mut dj_order, &mut dp);
+                            if !moved_parts.is_empty() && moved_parts.contains(&x) {
+                                reversed.push((at, dj_order.len()));
+                            }
                         }
                     }
                 }
@@ -1239,13 +1280,13 @@ fn joint_class(class: &str) -> bool {
 pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
     GRAPHS.with(|gs| {
         let mut gs = gs.borrow_mut();
-        let marks = d.graph_marks();
+        let marks = d.take_graph_marks_slice();
         let i = match gs.iter().position(|(id, _)| *id == d.id) {
             Some(i) => {
-                match &marks {
-                    doc::Marks::All => gs[i].1 = build(d),
-                    doc::Marks::Some(m) if m.is_empty() => {}
-                    doc::Marks::Some(m) => {
+                match marks {
+                    None => gs[i].1 = build(d),
+                    Some([]) => {}
+                    Some(m) => {
                         gs[i].1.update(d, m);
                         if graph_check() {
                             let full = build(d);
@@ -1940,6 +1981,13 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
         return Vec::new();
     }
     with_graph(d, |g| {
+        if !has_joint
+            && !tree
+                .iter()
+                .any(|r| g.joints.contains_key(r) || g.recs.contains_key(r))
+        {
+            return Vec::new();
+        }
         let mut joints = HashSet::new();
         for &r in tree {
             if g.recs.contains_key(&r) {
@@ -1948,6 +1996,9 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
             if let Some(incident) = g.joints.get(&r) {
                 joints.extend(incident.iter().copied());
             }
+        }
+        if joints.is_empty() {
+            return Vec::new();
         }
         let edits: HashMap<Ref, JointPoseEdit> = joints
             .into_iter()
@@ -2292,6 +2343,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                         .map(|(_, v)| *v)
                         .or_else(|| w.velocities.get(&this).copied())
                         .unwrap_or(Vec3::ZERO);
+                    w.note_guest_velocity_impulse(this, v);
                     w.velocity_requests.push((this, v + lin / m));
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
@@ -2589,84 +2641,104 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 inst_value(lua, root)?
             }
             "AssemblyLinearVelocity" => {
-                let w = world(lua)?;
-                let d = w.d();
-                let in_world = world_root_of(d, r).is_some();
-                let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
-                let dom_com = v3p(d, root, "AssemblyLinearVelocity");
-                let live_v = w.velocities.get(&root).copied();
-                let phys_moved = matches!((live_v, dom_com), (Some(lv), Some(dc)) if lv != dc)
-                    || (live_v.is_some() && dom_com.is_none());
-                // Otherwise compute from root-position velocity & spin (adapted from roblox-engine-emulator world/gravity.rs).
-                let v = if phys_moved {
-                    live_v.unwrap_or(Vec3::ZERO)
-                } else if let Some(at_root) = v3p(d, root, "Velocity") {
-                    if in_world {
-                        let spin = v3p(d, root, "RotVelocity")
-                            .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
-                            .unwrap_or(Vec3::ZERO);
-                        if spin != Vec3::ZERO {
-                            let offset = assembly_com_offset(d, r);
-                            at_root + spin.cross(offset)
+                let mut w = world(lua)?;
+                let (root, v) = {
+                    let d = w.d();
+                    let in_world = world_root_of(d, r).is_some();
+                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                    // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
+                    let dom_com = v3p(d, root, "AssemblyLinearVelocity");
+                    let live_v = w.velocities.get(&root).copied();
+                    let phys_moved = matches!((live_v, dom_com), (Some(lv), Some(dc)) if lv != dc)
+                        || (live_v.is_some() && dom_com.is_none());
+                    // Otherwise compute from root-position velocity & spin (adapted from roblox-engine-emulator world/gravity.rs).
+                    let v = if phys_moved {
+                        live_v.unwrap_or(Vec3::ZERO)
+                    } else if let Some(at_root) = v3p(d, root, "Velocity") {
+                        if in_world {
+                            let spin = v3p(d, root, "RotVelocity")
+                                .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                                .unwrap_or(Vec3::ZERO);
+                            if spin != Vec3::ZERO {
+                                let offset = assembly_com_offset(d, r);
+                                at_root + spin.cross(offset)
+                            } else {
+                                at_root
+                            }
                         } else {
                             at_root
                         }
                     } else {
-                        at_root
-                    }
-                } else {
-                    // (another part's own body is not its root's: REE
-                    // assembly_reads "reroot anchor none X root=Z velocity=0 0 0")
-                    live_v.or(dom_com).unwrap_or(Vec3::ZERO)
+                        // (another part's own body is not its root's: REE
+                        // assembly_reads "reroot anchor none X root=Z velocity=0 0 0")
+                        live_v.or(dom_com).unwrap_or(Vec3::ZERO)
+                    };
+                    (root, v)
                 };
+                if w.guest_writes.is_some() {
+                    w.velocity_reads.entry(root).or_insert(v);
+                    if r != root {
+                        w.velocity_reads.entry(r).or_insert(v);
+                    }
+                }
+                drop(w);
                 vec3(lua, v)?
             }
             "Velocity" => {
                 if bodies_kept() {
                     keep_motion(&mut *world(lua)?, r);
                 }
-                let w = world(lua)?;
-                let d = w.d();
-                let in_world = world_root_of(d, r).is_some();
-                let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                let live_spin = rustudio_physics::physics::live::with_stats(d.id, |s| {
-                    s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
-                })
-                .flatten()
-                .filter(|&(w, _)| w != Vec3::ZERO);
-                let live_v = w.velocities.get(&root).copied();
-                let dom_com = v3p(d, root, "AssemblyLinearVelocity");
-                let v = if let Some((omega, com)) = live_spin {
-                    let v_com = live_v.or(dom_com).unwrap_or(Vec3::ZERO);
-                    let pos = xf(d, r, "CFrame").map_or(com, |x| x.pos);
-                    v_com + omega.cross(pos - com)
-                } else if let Some(v) = live_v.filter(|v| Some(*v) != dom_com) {
-                    // Physics advanced beyond the property snapshot. With no
-                    // live spin the point and center-of-mass velocities agree.
-                    v
-                } else if let Some(at_root) = v3p(d, root, "Velocity") {
-                    if in_world && root != r {
-                        let spin = v3p(d, root, "RotVelocity")
-                            .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
-                            .unwrap_or(Vec3::ZERO);
-                        if spin != Vec3::ZERO {
-                            let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
-                            let pos = xf(d, r, "CFrame").map_or(root_pos, |x| x.pos);
-                            at_root + spin.cross(pos - root_pos)
+                let mut w = world(lua)?;
+                let (root, v) = {
+                    let d = w.d();
+                    let in_world = world_root_of(d, r).is_some();
+                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                    let live_spin = rustudio_physics::physics::live::with_stats(d.id, |s| {
+                        s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
+                    })
+                    .flatten()
+                    .filter(|&(w, _)| w != Vec3::ZERO);
+                    let live_v = w.velocities.get(&root).copied();
+                    let dom_com = v3p(d, root, "AssemblyLinearVelocity");
+                    let v = if let Some((omega, com)) = live_spin {
+                        let v_com = live_v.or(dom_com).unwrap_or(Vec3::ZERO);
+                        let pos = xf(d, r, "CFrame").map_or(com, |x| x.pos);
+                        v_com + omega.cross(pos - com)
+                    } else if let Some(v) = live_v.filter(|v| Some(*v) != dom_com) {
+                        // Physics advanced beyond the property snapshot. With no
+                        // live spin the point and center-of-mass velocities agree.
+                        v
+                    } else if let Some(at_root) = v3p(d, root, "Velocity") {
+                        if in_world && root != r {
+                            let spin = v3p(d, root, "RotVelocity")
+                                .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                                .unwrap_or(Vec3::ZERO);
+                            if spin != Vec3::ZERO {
+                                let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                                let pos = xf(d, r, "CFrame").map_or(root_pos, |x| x.pos);
+                                at_root + spin.cross(pos - root_pos)
+                            } else {
+                                at_root
+                            }
                         } else {
                             at_root
                         }
                     } else {
-                        at_root
-                    }
-                } else {
-                    w.velocities
-                        .get(&root)
-                        .copied()
-                        .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
-                        .unwrap_or(Vec3::ZERO)
+                        w.velocities
+                            .get(&root)
+                            .copied()
+                            .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
+                            .unwrap_or(Vec3::ZERO)
+                    };
+                    (root, v)
                 };
+                if w.guest_writes.is_some() {
+                    w.velocity_reads.entry(root).or_insert(v);
+                    if r != root {
+                        w.velocity_reads.entry(r).or_insert(v);
+                    }
+                }
+                drop(w);
                 vec3(lua, v)?
             }
             "AssemblyAngularVelocity" | "RotVelocity" => {
@@ -2805,6 +2877,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
                     (root, at_root, spin, v_com, root_pos)
                 };
+                let read_base = w.velocity_reads.remove(&root).or_else(|| w.velocity_reads.remove(&r));
+                w.note_guest_velocity_assign(root, read_base);
                 w.velocities.insert(root, v_com);
                 if root != r {
                     w.velocities.insert(r, v_com);
@@ -4088,14 +4162,9 @@ struct EntryOrder {
 /// A,D,E,C", "P at C's place with child Q at A's, at once -> P,Q", "made
 /// A,C,D, A to another Folder -> A,C,D").
 pub fn parts_entered(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
-    // (None: out of every world, forgotten)
-    let order: Option<Vec<Ref>> = {
+    let (before, after) = {
         let w = world(lua)?;
         let d = w.d();
-        joints_left(d, r, new_parent, moved);
-        if !std::iter::once(r).chain(moved.iter().copied()).any(|x| is_part(d, x)) {
-            return Ok(());
-        }
         let root_at = |n: Ref| {
             let mut cur = n;
             while let Some(i) = d.dom.get_by_ref(cur) {
@@ -4106,50 +4175,106 @@ pub fn parts_entered(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]
             }
             None
         };
-        let after = root_at(new_parent);
-        let before = root_at(old);
+        (root_at(old), root_at(new_parent))
+    };
+    parts_entered_with_roots(lua, r, before, after, new_parent, moved, true, true)
+}
+
+/// Optimized `parts_entered` reusing precomputed `WorldRoot` ancestors and
+/// subtree flags from `set_parent_opts` (avoids redundant ancestor walks and
+/// single-part `Vec` allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn parts_entered_with_roots(
+    lua: &Lua,
+    r: Ref,
+    before: Option<Ref>,
+    after: Option<Ref>,
+    new_parent: Ref,
+    moved: &[Ref],
+    has_part: bool,
+    has_joint: bool,
+) -> mlua::Result<()> {
+    if !has_part && !has_joint {
+        return Ok(());
+    }
+    enum Entered {
+        None,
+        Single(Ref),
+        Many(Vec<Ref>),
+    }
+    let entered = {
+        let w = world(lua)?;
+        let d = w.d();
+        if has_joint {
+            joints_left(d, r, new_parent, moved);
+        }
+        if !has_part {
+            return Ok(());
+        }
         if after.is_some() && after == before {
             return Ok(());
         }
         if before.is_some() {
             parts_left(d, r, moved);
         }
-        fn post(d: &Document, x: Ref, out: &mut Vec<Ref>) {
-            let Some(i) = d.dom.get_by_ref(x) else { return };
-            for &c in i.children() {
-                post(d, c, out);
-                if is_part(d, c) {
-                    out.push(c);
+        if after.is_none() {
+            Entered::None
+        } else if moved.len() <= 4
+            && is_part(d, r)
+            && moved.iter().all(|&x| x == r || !is_part(d, x))
+        {
+            Entered::Single(r)
+        } else {
+            fn post(d: &Document, x: Ref, out: &mut Vec<Ref>) {
+                let Some(i) = d.dom.get_by_ref(x) else { return };
+                for &c in i.children() {
+                    post(d, c, out);
+                    if is_part(d, c) {
+                        out.push(c);
+                    }
                 }
             }
-        }
-        after.map(|_| {
             let mut order = Vec::new();
             if is_part(d, r) {
                 order.push(r);
             }
             post(d, r, &mut order);
-            order
-        })
-    };
-    let Some(order) = order else {
-        if let Some(mut e) = lua.app_data_mut::<EntryOrder>() {
-            for x in std::iter::once(r).chain(moved.iter().copied()) {
-                e.at.remove(&x);
-            }
+            Entered::Many(order)
         }
-        return Ok(());
     };
-    if lua.app_data_ref::<EntryOrder>().is_none() {
-        lua.set_app_data(EntryOrder::default());
+    match entered {
+        Entered::None => {
+            if let Some(mut e) = lua.app_data_mut::<EntryOrder>() {
+                for &x in moved {
+                    e.at.remove(&x);
+                }
+                e.at.remove(&r);
+            }
+            Ok(())
+        }
+        Entered::Single(p) => {
+            if lua.app_data_ref::<EntryOrder>().is_none() {
+                lua.set_app_data(EntryOrder::default());
+            }
+            let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
+            e.next += 1;
+            let at = e.next;
+            e.at.insert(p, at);
+            Ok(())
+        }
+        Entered::Many(order) => {
+            if lua.app_data_ref::<EntryOrder>().is_none() {
+                lua.set_app_data(EntryOrder::default());
+            }
+            let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
+            for p in order {
+                e.next += 1;
+                let at = e.next;
+                e.at.insert(p, at);
+            }
+            Ok(())
+        }
     }
-    let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
-    for p in order {
-        e.next += 1;
-        let at = e.next;
-        e.at.insert(p, at);
-    }
-    Ok(())
 }
 
 /// Joints carried out of every world and JointsService leave their parts'

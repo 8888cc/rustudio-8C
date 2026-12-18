@@ -270,6 +270,11 @@ pub struct Tracks {
     first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
     animated: rustc_hash::FxHashMap<Ref, RigBindings>,
+    /// Cached `has_joint(d, rig)` results keyed by rig, invalidated whenever
+    /// the document's `tree_revision` changes.
+    rig_has_joint: rustc_hash::FxHashMap<Ref, bool>,
+    rig_has_joint_doc_id: u64,
+    rig_has_joint_tree_rev: u64,
     /// The order in which rigs began posing.
     animated_order: Vec<Ref>,
     /// rig → the rig Studio builds from it for retargeting (None: not an R15
@@ -2591,7 +2596,23 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     let on = owner.is_none() || {
                         let w = world(lua)?;
                         let d = w.d();
-                        under_world_root(d, owner) && (rig.is_none() || has_joint(d, rig))
+                        if !under_world_root(d, owner) {
+                            false
+                        } else if rig.is_none() {
+                            true
+                        } else {
+                            let mut t = tracks(lua);
+                            if t.animated.get(&rig).is_some_and(|b| !b.joints.is_empty()) {
+                                true
+                            } else {
+                                if t.rig_has_joint_doc_id != d.id || t.rig_has_joint_tree_rev != d.tree_revision {
+                                    t.rig_has_joint.clear();
+                                    t.rig_has_joint_doc_id = d.id;
+                                    t.rig_has_joint_tree_rev = d.tree_revision;
+                                }
+                                *t.rig_has_joint.entry(rig).or_insert_with(|| has_joint(d, rig))
+                            }
+                        }
                     };
                     in_world.insert(owner, on);
                     on

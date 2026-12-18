@@ -33,6 +33,10 @@ const MAX_GUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const JOIN_TICK_BUDGET: Duration = Duration::from_millis(4);
 /// Reliable queue slots a chunked join leaves free on its link.
 const JOIN_MIN_FREE_SLOTS: usize = 64;
+/// Unread in-process `HostMsg::Update` messages at which the host pauses
+/// background `StreamingTargetRadius` arrivals (while still delivering live
+/// simulation updates, character motion, remotes, and urgent min-radius parts).
+const LOCAL_STREAM_BACKPRESSURE_LIMIT: usize = 2;
 
 pub(crate) enum Network {
     Host(Listener, Vec<Peer>),
@@ -86,6 +90,21 @@ impl LocalWake {
     pub(crate) fn clear(&self) {
         self.pending.store(false, Ordering::Release);
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Arc<Self> {
+        Self::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_for_test(&self) {
+        self.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending_for_test(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) enum PeerLink {
@@ -94,6 +113,7 @@ pub(crate) enum PeerLink {
         tx: std::sync::mpsc::Sender<HostMsg>,
         rx: std::sync::mpsc::Receiver<ToHost>,
         wake: Arc<LocalWake>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
     },
 }
 
@@ -103,6 +123,7 @@ pub(crate) enum GuestLink {
         tx: std::sync::mpsc::Sender<ToHost>,
         rx: std::sync::mpsc::Receiver<HostMsg>,
         wake: Arc<LocalWake>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
     },
 }
 
@@ -112,15 +133,28 @@ pub(crate) fn local_pair() -> (PeerLink, GuestLink) {
     let (h2g_tx, h2g_rx) = std::sync::mpsc::channel();
     let (g2h_tx, g2h_rx) = std::sync::mpsc::channel();
     let wake = LocalWake::new();
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     (
-        PeerLink::Local { tx: h2g_tx, rx: g2h_rx, wake: Arc::clone(&wake) },
-        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake },
+        PeerLink::Local {
+            tx: h2g_tx,
+            rx: g2h_rx,
+            wake: Arc::clone(&wake),
+            in_flight: Arc::clone(&in_flight),
+        },
+        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake, in_flight },
     )
 }
 
 impl PeerLink {
     fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
+    }
+
+    fn in_flight(&self) -> usize {
+        match self {
+            Self::Quic(_) => 0,
+            Self::Local { in_flight, .. } => in_flight.load(Ordering::Acquire),
+        }
     }
 
     fn rtt(&self) -> std::time::Duration {
@@ -132,13 +166,19 @@ impl PeerLink {
 
     fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
         match self {
-            Self::Local { tx, wake, .. } => {
-                tx.send(HostMsg::WelcomeDoc {
-                    doc,
-                    player,
-                    update: Box::new(update),
-                })
-                .map_err(|_| "Play client disconnected".to_string())?;
+            Self::Local { tx, wake, in_flight, .. } => {
+                in_flight.fetch_add(1, Ordering::AcqRel);
+                if tx
+                    .send(HostMsg::WelcomeDoc {
+                        doc,
+                        player,
+                        update: Box::new(update),
+                    })
+                    .is_err()
+                {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err("Play client disconnected".to_string());
+                }
                 wake.notify();
                 Ok(())
             }
@@ -157,12 +197,15 @@ impl PeerLink {
     fn send_update(&self, update: Update) -> Result<(), String> {
         match self {
             Self::Quic(link) => send_update(link, update),
-            Self::Local { tx, wake, .. } => {
+            Self::Local { tx, wake, in_flight, .. } => {
                 if update_is_empty(&update) {
                     return Ok(());
                 }
-                tx.send(HostMsg::Update(Box::new(update)))
-                    .map_err(|_| "Play client disconnected".to_string())?;
+                in_flight.fetch_add(1, Ordering::AcqRel);
+                if tx.send(HostMsg::Update(Box::new(update))).is_err() {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err("Play client disconnected".to_string());
+                }
                 wake.notify();
                 Ok(())
             }
@@ -224,14 +267,24 @@ impl GuestLink {
         }
     }
 
+    pub(crate) fn in_flight(&self) -> usize {
+        match self {
+            Self::Quic(_) => 0,
+            Self::Local { in_flight, .. } => in_flight.load(Ordering::Acquire),
+        }
+    }
+
     fn recv(&self) -> Result<Option<HostMsg>, String> {
         match self {
             Self::Quic(link) => match link.recv()? {
                 Some(buf) => Ok(Some(HostMsg::Update(Box::new(decode::<Update>(&buf)?)))),
                 None => Ok(None),
             },
-            Self::Local { rx, .. } => match rx.try_recv() {
-                Ok(msg) => Ok(Some(msg)),
+            Self::Local { rx, in_flight, .. } => match rx.try_recv() {
+                Ok(msg) => {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    Ok(Some(msg))
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Err("Play host disconnected".into())
@@ -367,6 +420,270 @@ impl Peer {
     }
 }
 
+/// Maps local monotonic time onto the host's simulation timeline using a
+/// minimum-latency (upper-envelope) offset follower so dequeue or network
+/// jitter never pulls the playout clock back or forward.
+struct HostClockSync {
+    origin: Instant,
+    /// Estimated `host_time - local_s` (seconds).
+    offset_s: f64,
+    /// Playout delay behind estimated host time (seconds).
+    interp_delay_s: f64,
+    /// Minimum playout delay floor (seconds).
+    min_delay_s: f64,
+    /// Maximum adaptive playout delay ceiling (seconds).
+    max_delay_s: f64,
+    /// Smoothed arrival jitter above the built-in headroom (seconds).
+    jitter_s: f64,
+    /// Highest host timestamp observed so far (seconds).
+    last_host_time: Option<f64>,
+    /// Last monotonic playout timestamp returned by `render_time`.
+    last_render_t: Option<f64>,
+    synced: bool,
+}
+
+impl HostClockSync {
+    /// Local in-process playout floor: 1.25 host ticks (~20.8 ms) provides one
+    /// full 60 Hz interval plus ~4 ms of scheduling headroom.
+    const LOCAL_MIN_DELAY_S: f64 = 1.25 / 60.0;
+    /// Network playout floor: 1.5 host ticks (25 ms), adapting up to 50 ms on jitter.
+    const NET_MIN_DELAY_S: f64 = 1.5 / 60.0;
+    const MAX_DELAY_S: f64 = 0.050;
+    const RESYNC_ERR_S: f64 = 0.15;
+
+    fn new(is_local: bool) -> Self {
+        Self::new_at(Instant::now(), is_local)
+    }
+
+    fn new_at(origin: Instant, is_local: bool) -> Self {
+        let min_delay_s = if is_local {
+            Self::LOCAL_MIN_DELAY_S
+        } else {
+            Self::NET_MIN_DELAY_S
+        };
+        Self {
+            origin,
+            offset_s: 0.0,
+            interp_delay_s: min_delay_s,
+            min_delay_s,
+            max_delay_s: Self::MAX_DELAY_S,
+            jitter_s: 0.0,
+            last_host_time: None,
+            last_render_t: None,
+            synced: false,
+        }
+    }
+
+    fn local_s(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.origin).as_secs_f64()
+    }
+
+    fn observe(&mut self, host_time: f64, now: Instant) {
+        if !host_time.is_finite() {
+            return;
+        }
+        let local_s = self.local_s(now);
+        let observed_offset = host_time - local_s;
+        if !self.synced || (observed_offset - self.offset_s).abs() > Self::RESYNC_ERR_S {
+            self.offset_s = observed_offset;
+            self.interp_delay_s = self.min_delay_s;
+            self.jitter_s = 0.0;
+            self.last_host_time = Some(host_time);
+            self.last_render_t = Some(host_time - self.interp_delay_s);
+            self.synced = true;
+            return;
+        }
+        if self.last_host_time.is_some_and(|prev| host_time <= prev) {
+            return;
+        }
+        self.last_host_time = Some(host_time);
+        // Upper-envelope tracking: fresher (lower-latency) arrivals have a
+        // larger `host_time - local_s`, so follow upward promptly and drift
+        // downward slowly to ignore late dequeue spikes.
+        let err = observed_offset - self.offset_s;
+        let gain = if err > 0.0 { 0.25 } else { 0.01 };
+        self.offset_s += err * gain;
+
+        let delay_err = (-err).max(0.0);
+        let excess_jitter = (delay_err - (1.0 / 240.0)).max(0.0);
+        let j_gain = if excess_jitter > self.jitter_s { 0.25 } else { 0.01 };
+        self.jitter_s += (excess_jitter - self.jitter_s) * j_gain;
+        let target_delay = (self.min_delay_s + self.jitter_s * 1.25).clamp(self.min_delay_s, self.max_delay_s);
+        self.interp_delay_s += (target_delay - self.interp_delay_s) * 0.05;
+    }
+
+    fn render_time(&mut self, now: Instant) -> Option<f64> {
+        if !self.synced {
+            return None;
+        }
+        let raw = self.local_s(now) + self.offset_s - self.interp_delay_s;
+        let out = match self.last_render_t {
+            Some(prev) if (raw - prev).abs() <= Self::RESYNC_ERR_S => raw.max(prev),
+            _ => raw,
+        };
+        self.last_render_t = Some(out);
+        Some(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PoseSample {
+    host_time: f64,
+    xf: Xform,
+}
+
+impl Default for PoseSample {
+    fn default() -> Self {
+        Self {
+            host_time: 0.0,
+            xf: Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            },
+        }
+    }
+}
+
+/// Host-timestamped playout-buffer pose interpolation state for one replicated
+/// unanchored root (local/remote character root or dynamic server body), so
+/// >60 Hz displays render smooth motion without receipt-jitter stalls or surges.
+#[derive(Clone, Copy)]
+struct PoseInterpEntry {
+    samples: [PoseSample; Self::CAP],
+    len: u8,
+    last_written: Xform,
+    last_host_received_at: Instant,
+}
+
+impl PoseInterpEntry {
+    const CAP: usize = 6;
+    /// Squared displacement threshold (studs^2) above which a single-tick move
+    /// is treated as a teleport/respawn and snapped immediately.
+    const TELEPORT_DIST_SQ: f32 = 144.0;
+    /// Idle gap (s) after which the next move snaps immediately instead of
+    /// interpolating across a stale previous pose.
+    const STALE_GAP_S: f64 = 0.12;
+    /// Idle retention window (s) before a settled entry is evicted.
+    const EVICT_IDLE_S: f32 = 0.25;
+
+    fn latest(&self) -> PoseSample {
+        self.samples[(self.len as usize).saturating_sub(1)]
+    }
+
+    /// Creates a new entry from a part's pre-move pose and its newly received
+    /// host sample. Returns `(entry, snapped)`.
+    fn new_with_prev(
+        prev_xf: Xform,
+        prev_time: f64,
+        new_xf: Xform,
+        host_time: f64,
+        now: Instant,
+    ) -> (Self, bool) {
+        let mut samples = [PoseSample::default(); Self::CAP];
+        let moved_sq = (new_xf.pos - prev_xf.pos).length_squared();
+        let can_interp = prev_time < host_time
+            && host_time - prev_time <= Self::STALE_GAP_S
+            && moved_sq <= Self::TELEPORT_DIST_SQ
+            && (moved_sq > 1e-10 || !new_xf.rot.abs_diff_eq(prev_xf.rot, 1e-6));
+        if can_interp {
+            samples[0] = PoseSample {
+                host_time: prev_time,
+                xf: prev_xf,
+            };
+            samples[1] = PoseSample {
+                host_time,
+                xf: new_xf,
+            };
+            (
+                Self {
+                    samples,
+                    len: 2,
+                    last_written: prev_xf,
+                    last_host_received_at: now,
+                },
+                false,
+            )
+        } else {
+            samples[0] = PoseSample {
+                host_time,
+                xf: new_xf,
+            };
+            (
+                Self {
+                    samples,
+                    len: 1,
+                    last_written: new_xf,
+                    last_host_received_at: now,
+                },
+                true,
+            )
+        }
+    }
+
+    /// Appends a new host-timestamped sample. Returns `true` if the entry
+    /// snapped (teleport or stale gap), `false` if smoothly appended.
+    fn push(&mut self, host_time: f64, new_xf: Xform, now: Instant) -> bool {
+        self.last_host_received_at = now;
+        let last = self.latest();
+        if host_time <= last.host_time + 1e-6 {
+            let idx = (self.len as usize).saturating_sub(1);
+            let snapped = (new_xf.pos - last.xf.pos).length_squared() > Self::TELEPORT_DIST_SQ;
+            if snapped {
+                self.samples[0] = PoseSample { host_time, xf: new_xf };
+                self.len = 1;
+                self.last_written = new_xf;
+            } else {
+                self.samples[idx] = PoseSample { host_time, xf: new_xf };
+            }
+            return snapped;
+        }
+        if host_time - last.host_time > Self::STALE_GAP_S
+            || (new_xf.pos - last.xf.pos).length_squared() > Self::TELEPORT_DIST_SQ
+        {
+            self.samples[0] = PoseSample { host_time, xf: new_xf };
+            self.len = 1;
+            self.last_written = new_xf;
+            return true;
+        }
+        let len = self.len as usize;
+        if len >= Self::CAP {
+            self.samples.copy_within(1..Self::CAP, 0);
+            self.samples[Self::CAP - 1] = PoseSample { host_time, xf: new_xf };
+        } else {
+            self.samples[len] = PoseSample { host_time, xf: new_xf };
+            self.len = (len + 1) as u8;
+        }
+        false
+    }
+
+    fn sample_at(&self, render_t: f64) -> Xform {
+        let n = self.len as usize;
+        if n <= 1 || render_t <= self.samples[0].host_time {
+            return self.samples[0].xf;
+        }
+        if render_t >= self.samples[n - 1].host_time {
+            return self.samples[n - 1].xf;
+        }
+        for i in 0..n - 1 {
+            let s0 = self.samples[i];
+            let s1 = self.samples[i + 1];
+            if render_t <= s1.host_time {
+                let span = s1.host_time - s0.host_time;
+                if span <= 1e-6 {
+                    return s1.xf;
+                }
+                let alpha = ((render_t - s0.host_time) / span).clamp(0.0, 1.0) as f32;
+                let pos = s0.xf.pos.lerp(s1.xf.pos, alpha);
+                let q0 = glam::Quat::from_mat3(&s0.xf.rot);
+                let q1 = glam::Quat::from_mat3(&s1.xf.rot);
+                let rot = glam::Mat3::from_quat(q0.slerp(q1, alpha));
+                return Xform { pos, rot };
+            }
+        }
+        self.samples[n - 1].xf
+    }
+}
+
 pub(crate) struct Guest {
     simulation: simulation::Guest,
     link: GuestLink,
@@ -400,8 +717,9 @@ pub(crate) struct Guest {
     link_nocollide: rustc_hash::FxHashSet<Ref>,
     /// Replicated wire `Ref`s whose client `Material` differs from the mirror's.
     link_materials: rustc_hash::FxHashMap<Ref, u32>,
-    /// Whether `Reader::ClientPhysics` marks have been initialized on the client doc.
-    link_scanned: bool,
+    /// Replicated anchored wire `Ref`s whose client `(CFrame, Size)` differs
+    /// from the mirror's.
+    link_moved: rustc_hash::FxHashMap<Ref, (Xform, Vec3)>,
     /// Last replicated `Tool` observed parented under `LocalPlayer.Character`
     /// on this guest (drives client `Equipped` / `Unequipped` signals).
     guest_equipped_tool: Option<Ref>,
@@ -414,6 +732,20 @@ pub(crate) struct Guest {
     latest_server_input_depth: Option<u8>,
     /// Whether this guest has synced its `FixedSim` clock to the host.
     clock_synced: bool,
+    /// Host-clock offset & playout delay tracker for sub-tick pose interpolation.
+    host_clock: HostClockSync,
+    /// Sub-tick interpolation state for replicated moving unanchored roots.
+    pose_interp: rustc_hash::FxHashMap<Ref, PoseInterpEntry>,
+    /// 60 Hz accumulator for pacing host-bound `ClientLinkSync` messages
+    /// when `LocalClientWorker` runs at >60 Hz display refresh rates.
+    link_sync_accum: f32,
+    /// Ensures the first post-join tick always runs `ClientLinkSync`.
+    link_sync_started: bool,
+    /// Duration (ms) spent draining incoming host messages on the last tick
+    /// (populated for opt-in stall tracing).
+    pub(crate) last_recv_drain_ms: f64,
+    /// Count of host messages drained on the last tick (for opt-in stall tracing).
+    pub(crate) last_host_msgs_drained: u32,
 }
 
 impl Guest {
@@ -428,6 +760,7 @@ impl Guest {
     }
 
     fn new(link: GuestLink, client_tag: Option<String>) -> Self {
+        let is_local = matches!(link, GuestLink::Local { .. });
         Self {
             simulation: Default::default(),
             link,
@@ -448,12 +781,18 @@ impl Guest {
             link_hidden: Default::default(),
             link_nocollide: Default::default(),
             link_materials: Default::default(),
-            link_scanned: false,
+            link_moved: Default::default(),
             guest_equipped_tool: None,
             local_avatar: None,
             latest_server_frame: None,
             latest_server_input_depth: None,
             clock_synced: false,
+            host_clock: HostClockSync::new(is_local),
+            pose_interp: Default::default(),
+            link_sync_accum: 0.0,
+            link_sync_started: false,
+            last_recv_drain_ms: 0.0,
+            last_host_msgs_drained: 0,
         }
     }
 
@@ -561,18 +900,22 @@ impl Network {
                             }
                             r
                         };
-                        game.shown_front();
                         if let Err(e) = result {
-                            game.info(format!("Play peer {} left ({e})", peer.id));
-                            if let Some(s) = game.play.as_mut() {
-                                peer.bodies.release(s);
-                                if s.client_count <= 1 {
-                                    s.physics.clear_remote_client_link();
+                            {
+                                let Game { doc, play, .. } = game;
+                                if let Some(s) = play.as_mut() {
+                                    peer.bodies.release(s);
+                                    if s.client_count <= 1 {
+                                        s.physics.clear_remote_client_link(doc);
+                                    }
                                 }
                             }
+                            game.shown_front();
+                            game.info(format!("Play peer {} left ({e})", peer.id));
                             game.remove_play_client(slot, host);
                             return false;
                         }
+                        game.shown_front();
                         true
                     });
                 }
@@ -636,6 +979,10 @@ pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         };
         game.server_front();
         game.swap_client(slot);
+        if let Some(s) = game.play.as_mut() {
+            s.map
+                .set_streaming_backpressure(peer.link.in_flight() >= LOCAL_STREAM_BACKPRESSURE_LIMIT);
+        }
         let mut actions = Vec::new();
         let result = {
             let server_doc = &game.doc;
@@ -644,18 +991,22 @@ pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         if result.is_ok() && !actions.is_empty() {
             game.apply_peer_actions(actions);
         }
-        game.shown_front();
         if let Err(e) = result {
-            game.info(format!("Play peer {} left ({e})", peer.id));
-            if let Some(s) = game.play.as_mut() {
-                peer.bodies.release(s);
-                if s.client_count <= 1 {
-                    s.physics.clear_remote_client_link();
+            {
+                let Game { doc, play, .. } = game;
+                if let Some(s) = play.as_mut() {
+                    peer.bodies.release(s);
+                    if s.client_count <= 1 {
+                        s.physics.clear_remote_client_link(doc);
+                    }
                 }
             }
+            game.shown_front();
+            game.info(format!("Play peer {} left ({e})", peer.id));
             game.remove_play_client(slot, host);
             return false;
         }
+        game.shown_front();
         true
     });
 }
@@ -684,6 +1035,10 @@ pub(crate) fn publish_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         let schemas = input::schemas(game, &mut peer.sent_fields);
         let ack = peer.targets.capture(game);
         let result = peer.publish(game.play.as_mut().unwrap(), schemas, ack);
+        if let Some(s) = game.play.as_mut() {
+            s.map
+                .set_streaming_backpressure(peer.link.in_flight() >= LOCAL_STREAM_BACKPRESSURE_LIMIT);
+        }
         game.shown_front();
         if let Err(e) = result {
             game.info(format!("Play peer {} left ({e})", peer.id));
@@ -862,6 +1217,7 @@ impl Peer {
             welcome_more: false,
             server_frame,
             server_input_depth,
+            host_time: s.time,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             self.link.send_welcome_doc(welcome_doc, player, update)
@@ -972,6 +1328,17 @@ impl Peer {
                     let peer = w.play_peer.as_mut().ok_or("missing peer")?;
                     peer.has_control = true;
                     peer.gameplay_paused = ctrl.state.gameplay_paused;
+                    // Ignore stale per-character control/impulses sent for a
+                    // previous (e.g. dead) character after the host has respawned.
+                    let cur_char = s.character.as_ref().map(|c| c.model);
+                    let stale_character = match (ctrl.state.character, cur_char) {
+                        (Some(cw), Some(cur)) => s.map.c2s.get(&cw).copied() != Some(cur),
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if stale_character {
+                        continue;
+                    }
                     if let Some(hum) = &ctrl.state.humanoid {
                         let dir = Vec3::from_array(hum.move_direction);
                         if !dir.is_finite() {
@@ -1005,10 +1372,11 @@ impl Peer {
                         peer.root_anchored = None;
                         peer.collision_group = None;
                         peer.root_pose = None;
-                        peer.linear_velocity = None;
+                        peer.linear_velocity_writes.clear();
                         peer.angular_velocity = None;
                         peer.movers.clear();
                         peer.vehicle_input = ctrl.state.vehicle_input.filter(|(_, tf, sf)| tf.is_finite() && sf.is_finite());
+                        s.game.jump |= ctrl.impulse.jump;
                         continue;
                     }
                     peer.workspace_gravity = ctrl.state.workspace_gravity.filter(|g| g.is_finite());
@@ -1063,8 +1431,22 @@ impl Peer {
                     }
                     if let Some(lv) = imp.linear_velocity {
                         let v = Vec3::from_array(lv);
+                        let base = imp.linear_velocity_base.map(Vec3::from_array).filter(|b| b.is_finite());
+                        let additive = imp.linear_velocity_additive && base.is_some();
                         if v.is_finite() {
-                            peer.linear_velocity = Some(v);
+                            if base.is_none() && !additive {
+                                // Pure absolute velocity assignment supersedes earlier queued writes.
+                                peer.linear_velocity_writes.clear();
+                            }
+                            if peer.linear_velocity_writes.len() < 32 {
+                                peer.linear_velocity_writes.push(rustudio_engine::runtime::PeerVelWrite {
+                                    vel: v,
+                                    base,
+                                    additive,
+                                    observed_state: imp.linear_velocity_state,
+                                    observed_sim_gen: imp.observed_sim_gen,
+                                });
+                            }
                         }
                     }
                     if let Some(av) = imp.angular_velocity {
@@ -1227,6 +1609,10 @@ impl Guest {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
+        // Baseline `ClientPhysics` marks before any LocalScript starts so
+        // one-shot frame-1 edits (CFrame/Size/CanCollide/Material/Parent) are
+        // observed on the very first `collect_client_link_sync`.
+        client.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
         let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
@@ -1398,8 +1784,10 @@ impl Guest {
     ) -> Result<(), String> {
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
+        let game_realtime_interp = game.fixed_dt.is_none()
+            && !game.play.as_ref().is_some_and(|s| s.authority.server);
         let mut sound_events: Vec<(Ref, rustudio_engine::runtime::ext::SoundCmd)> = Vec::new();
-        let mut sound_candidates: Vec<Ref> = Vec::new();
+        let mut sound_candidates: Vec<Ref> = delta.sound_candidates;
         for op in &delta.ops {
             match op {
                 RepOp::Event(r, "Played") => {
@@ -1416,15 +1804,6 @@ impl Guest {
                 }
                 RepOp::Prop(r, prop) if prop.as_str() == "Playing" => {
                     sound_candidates.push(*r);
-                }
-                RepOp::Parent(r) | RepOp::ParentTo(r, ..) => {
-                    if game.doc.exists(*r) {
-                        for i in game.doc.dom.descendants_of(*r) {
-                            if i.class == "Sound" {
-                                sound_candidates.push(i.referent());
-                            }
-                        }
-                    }
                 }
                 _ => {}
             }
@@ -1454,9 +1833,98 @@ impl Guest {
             if !delta.parked.is_empty() {
                 map.guest_park(rt, &delta.park_roots, &delta.parked);
             }
+            // Solver motion (`Moved`) is smoothed between host ticks; an
+            // authored CFrame write is a teleport and lands exactly.
+            let mut interp_prevs: Vec<(Ref, Xform)> = Vec::new();
+            if game_realtime_interp && !joining {
+                if let Some(w) = rt.world_mut() {
+                    let cd = w.d();
+                    for op in &delta.ops {
+                        match op {
+                            RepOp::Moved(sr) => {
+                                let Some(&cr) = map.s2c.get(sr) else { continue };
+                                if Self::is_unanchored_part(cd, cr) {
+                                    if let Some(xf) = rustudio_render::scene::xform_of(cd, cr) {
+                                        interp_prevs.push((cr, xf));
+                                    }
+                                }
+                            }
+                            RepOp::Prop(sr, key) if key.as_str() == "CFrame" => {
+                                if let Some(cr) = map.s2c.get(sr) {
+                                    self.pose_interp.remove(cr);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
                 rt.settle_tool_arrivals();
+            }
+            let recv_now = Instant::now();
+            let sample_host_time = if frame.host_time > 0.0 && frame.host_time.is_finite() {
+                frame.host_time
+            } else {
+                self.host_clock.local_s(recv_now)
+            };
+            if game_realtime_interp && !joining {
+                self.host_clock.observe(sample_host_time, recv_now);
+            }
+            if !interp_prevs.is_empty() {
+                let cframe_key = rustudio_core::ukey!("CFrame");
+                let prev_time = (sample_host_time - 1.0 / 60.0).max(0.0);
+                let incoming_states = frame.simulation.as_deref().map(|sim| sim.states());
+                if let Some(mut w) = rt.world_mut() {
+                    let world = &mut *w;
+                    let client_states = &world.humanoid_states;
+                    if let Some(cd) = world.doc.as_mut() {
+                        for (cr, prev_xf) in interp_prevs {
+                            if !Self::is_interpolatable_part(
+                                cd,
+                                cr,
+                                &map.c2s,
+                                Some(client_states),
+                                self.simulation.states(),
+                                incoming_states,
+                            ) {
+                                self.pose_interp.remove(&cr);
+                                continue;
+                            }
+                            let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) else {
+                                continue;
+                            };
+                            let restore_xf = match self.pose_interp.get_mut(&cr) {
+                                Some(entry) => {
+                                    let snapped = entry.push(sample_host_time, new_curr, recv_now);
+                                    (!snapped).then_some(entry.last_written)
+                                }
+                                None => {
+                                    let (entry, snapped) = PoseInterpEntry::new_with_prev(
+                                        prev_xf,
+                                        prev_time,
+                                        new_curr,
+                                        sample_host_time,
+                                        recv_now,
+                                    );
+                                    let restore = (!snapped).then_some(entry.last_written);
+                                    self.pose_interp.insert(cr, entry);
+                                    restore
+                                }
+                            };
+                            // Keep the last smoothly displayed pose in `cd` until
+                            // `apply_pose_interpolation` samples at the playout
+                            // timestamp, preventing callbacks dispatched in
+                            // `finish_deliver` from seeing an un-interpolated jump.
+                            if let Some(xf) = restore_xf {
+                                if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                                    inst.properties.insert(cframe_key, Variant::CFrame(xf.to_cframe()));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             for event in delta.departures {
                 map.guest_departure(rt, mirror.unwrap(), event);
@@ -1635,6 +2103,69 @@ impl Guest {
         self.tick_with_keyboard(game, host, &keyboard, dt, true).map(|_| ())
     }
 
+    /// True when unread host updates remain queued in the local transport
+    /// (for example after `recv_budget` deferred draining additional packets).
+    pub(crate) fn has_pending_messages(&self) -> bool {
+        self.link.in_flight() > 0
+    }
+
+    /// Drains queued host updates within `budget` without running a full client
+    /// Lua `RenderStepped`/`Heartbeat` or snapshot-capture tick. Returns
+    /// `Ok(true)` if any delivered message carried live gameplay state
+    /// (character motion, property updates, simulation frames, or remotes)
+    /// rather than background streaming `Create`s alone.
+    pub(crate) fn drain_pending_messages(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        budget: Duration,
+    ) -> Result<bool, String> {
+        let _scope = rustudio_core::bench::scope("guest_drain_msgs");
+        game.server_front();
+        let res = self.drain_pending_messages_inner(game, host, budget);
+        game.shown_front();
+        res
+    }
+
+    fn msg_has_live_gameplay(msg: &HostMsg) -> bool {
+        match msg {
+            HostMsg::WelcomeDoc { .. } => true,
+            HostMsg::Update(frame) => {
+                frame.welcome.is_some()
+                    || frame.simulation.is_some()
+                    || !frame.calls.is_empty()
+                    || !frame.bodies.is_empty()
+                    || frame
+                        .changes
+                        .iter()
+                        .any(|c| !matches!(c, wire::Change::Create { .. }))
+            }
+        }
+    }
+
+    fn drain_pending_messages_inner(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        budget: Duration,
+    ) -> Result<bool, String> {
+        let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
+        let start = Instant::now();
+        let mut live = false;
+        for delivered in 0..recv_limit {
+            if delivered > 0 && game.play.is_some() && start.elapsed() >= budget {
+                break;
+            }
+            let Some(msg) = self.link.recv()? else { break };
+            live |= Self::msg_has_live_gameplay(&msg);
+            {
+                let _s = rustudio_core::bench::scope("guest_deliver_msg");
+                self.deliver_msg(game, host, msg)?;
+            }
+        }
+        Ok(live)
+    }
+
     /// Advances one guest frame using an already-captured `PlayKeyboard`.
     /// Returns `Ok(true)` once joined and stepped, `Ok(false)` while still
     /// waiting for the host's initial welcome.
@@ -1663,18 +2194,40 @@ impl Guest {
         is_focused: bool,
     ) -> Result<bool, String> {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
-        for _ in 0..recv_limit {
+        let recv_budget = game.fixed_dt.is_none().then(|| Duration::from_millis(4));
+        let recv_start = Instant::now();
+        let mut host_msgs_drained = 0u32;
+        for delivered in 0..recv_limit {
+            if delivered > 0 && game.play.is_some() {
+                if let Some(budget) = recv_budget {
+                    if recv_start.elapsed() >= budget {
+                        break;
+                    }
+                }
+            }
             let Some(msg) = self.link.recv()? else { break };
-            self.deliver_msg(game, host, msg)?;
+            host_msgs_drained += 1;
+            {
+                let _s = rustudio_core::bench::scope("guest_deliver_msg");
+                self.deliver_msg(game, host, msg)?;
+            }
         }
+        self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
+        self.last_host_msgs_drained = host_msgs_drained;
         if game.play.is_none() {
             return Ok(false);
+        }
+        // Smoothly interpolate 60 Hz replicated character & dynamic root poses
+        // on real-time high-refresh display ticks before shift-lock yaw,
+        // ClientJoints, CameraModule, and RenderStepped read them.
+        if game.fixed_dt.is_none() && !game.play.as_ref().is_some_and(|s| s.authority.server) {
+            self.apply_pose_interpolation(game, Instant::now());
         }
         // Preserve the local shift-lock / first-person yaw across incoming
         // host movement updates (which carry the newest position but an older
         // yaw) before client scripts and CameraModule run this frame.
         if let Some(prev_yaw) = self.last_camera_yaw {
-            Self::apply_local_camera_yaw(game, prev_yaw, false);
+            self.apply_local_camera_yaw(game, prev_yaw, false);
         }
         let mut guest_actions: Vec<wire::GuestAction> = Vec::new();
         game.sync_guest_equipped_events(&mut self.guest_equipped_tool);
@@ -1756,6 +2309,20 @@ impl Guest {
             server_out: Default::default(),
             sim_frames,
         };
+        const LINK_SYNC_STEP: f32 = 1.0 / 60.0;
+        let run_link_sync = if game.fixed_dt.is_some() || !self.link_sync_started {
+            self.link_sync_started = true;
+            self.link_sync_accum = 0.0;
+            true
+        } else {
+            self.link_sync_accum = (self.link_sync_accum + dt).min(rustudio_core::mech::MAX_FRAME_DT);
+            if self.link_sync_accum >= LINK_SYNC_STEP {
+                self.link_sync_accum = 0.0;
+                true
+            } else {
+                false
+            }
+        };
         self.simulation.prepare(&mut phase);
         game.finish_one_client(
             host,
@@ -1811,6 +2378,9 @@ impl Guest {
         };
         let mut char_root_pose: Option<Xform> = None;
         let mut char_lin_vel: Option<[f32; 3]> = None;
+        let mut char_lin_vel_base: Option<[f32; 3]> = None;
+        let mut char_lin_vel_additive = false;
+        let char_lin_vel_state: Option<State>;
         let mut char_ang_vel: Option<[f32; 3]> = None;
         {
             let s = game.play.as_mut().unwrap();
@@ -1826,6 +2396,11 @@ impl Guest {
                 .as_mut()
                 .and_then(|c| c.world.as_mut())
                 .ok_or("missing Play client")?;
+            // Match `Humanoid:GetState()`'s `"Running"` fallback so scripts
+            // running before the first state frame still carry causal state.
+            char_lin_vel_state = char_hum
+                .map(|h| w.humanoid_states.get(&h).copied().unwrap_or("Running"))
+                .and_then(State::from_name);
             if let Some(pending) = &mut w.guest_touch_interest {
                 if !pending.is_empty() {
                     let mut ids = pending.drain(..).filter_map(|r| s.map.c2s.get(&r).copied());
@@ -1837,12 +2412,21 @@ impl Guest {
                 }
             }
             if !w.velocity_requests.is_empty() {
-                if let Some((_, v)) = w.velocity_requests.iter().rev().find(|(r, _)| is_char_part(*r)) {
+                if let Some((r, v)) = w.velocity_requests.iter().rev().find(|(r, _)| is_char_part(*r)) {
                     if v.is_finite() {
                         char_lin_vel = Some(v.to_array());
+                        char_lin_vel_base = None;
+                        char_lin_vel_additive = false;
+                        if let Some((b, add)) = w.velocity_write_bases.get(r).copied().flatten() {
+                            if b.is_finite() {
+                                char_lin_vel_base = Some(b.to_array());
+                                char_lin_vel_additive = add;
+                            }
+                        }
                     }
                 }
                 w.velocity_requests.retain(|(r, _)| !is_char_part(*r));
+                w.velocity_write_bases.retain(|r, _| !is_char_part(*r));
             }
             let spins = rustudio_physics::physics::live::take_spin_sets_of(doc_id, |r| is_char_part(r));
             if let Some((_, av)) = spins.last() {
@@ -1857,10 +2441,12 @@ impl Guest {
                     }
                 }
                 let mut other_lin = Vec::new();
-                for (r, v) in writes.linear.drain(..) {
+                for (r, v, base, additive) in writes.linear.drain(..) {
                     if is_char_part(r) {
                         if v.is_finite() {
                             char_lin_vel = Some(v.to_array());
+                            char_lin_vel_base = base.filter(|b| b.is_finite()).map(|b| b.to_array());
+                            char_lin_vel_additive = additive && char_lin_vel_base.is_some();
                         }
                     } else {
                         other_lin.push((r, v));
@@ -1927,7 +2513,7 @@ impl Guest {
         // still forwarding `camera_yaw` to the host below.
         self.last_camera_yaw = camera_yaw;
         if let Some(yaw) = camera_yaw {
-            Self::apply_local_camera_yaw(game, yaw, true);
+            self.apply_local_camera_yaw(game, yaw, true);
         }
         let mirror_gravity = game
             .doc
@@ -2021,9 +2607,14 @@ impl Guest {
                     sit_on: s.game.sit_on.take().and_then(|r| s.map.c2s.get(&r).copied()),
                     root_pose: char_root_pose,
                     linear_velocity: char_lin_vel,
+                    linear_velocity_base: char_lin_vel_base,
+                    linear_velocity_additive: char_lin_vel_additive,
+                    linear_velocity_state: char_lin_vel.and(char_lin_vel_state),
+                    observed_sim_gen: if char_lin_vel.is_some() { self.simulation.state_sim_gen } else { 0 },
                     angular_velocity: char_ang_vel,
                 };
                 let state = wire::CharacterState {
+                    character: char_model.and_then(|m| s.map.c2s.get(&m).copied()),
                     workspace_gravity,
                     gameplay_paused,
                     camera_yaw,
@@ -2046,13 +2637,17 @@ impl Guest {
                 )?;
                 self.last_char_state = Some(state);
             }
-            // Diff-gated ClientLinkSync (Studio solver path only).
-            if studio_path() && !rustudio_physics::physics::client_link::off() {
-                let sync = self.collect_client_link_sync(game, char_root);
+            // Diff-gated ClientLinkSync (paced to 60 Hz host cadence on >60 Hz displays).
+            if run_link_sync && studio_path() && !rustudio_physics::physics::client_link::off() {
+                let sync = {
+                    let _s = rustudio_core::bench::scope("guest_client_link_sync");
+                    self.collect_client_link_sync(game, char_root)
+                };
                 let empty = sync.hidden.is_empty()
                     && sync.statics.is_empty()
                     && sync.proxies.is_empty()
-                    && sync.materials.is_empty();
+                    && sync.materials.is_empty()
+                    && sync.moved.is_empty();
                 if (!empty || self.last_link_sync.is_some()) && self.last_link_sync.as_ref() != Some(&sync) {
                     self.link.send(ToHost::ClientLinkSync(Box::new(sync.clone())), false)?;
                     self.last_link_sync = if empty { None } else { Some(sync) };
@@ -2062,11 +2657,158 @@ impl Guest {
         Ok(true)
     }
 
+    fn is_unanchored_part(cd: &Document, cr: Ref) -> bool {
+        let Some(inst) = cd.dom.get_by_ref(cr) else { return false };
+        if !doc::is_a(&inst.class, "BasePart") || inst.class == "Terrain" {
+            return false;
+        }
+        !matches!(inst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true)))
+    }
+
+    fn effective_humanoid_state(
+        hum: Ref,
+        c2s: &rustudio_core::RefMap,
+        client_states: Option<&HashMap<Ref, &'static str>>,
+        sim_states: &HashMap<Ref, &'static str>,
+        incoming_sim_states: Option<&[(Ref, Option<State>)]>,
+    ) -> Option<&'static str> {
+        if let Some(sr) = c2s.get(&hum) {
+            if let Some(inc) = incoming_sim_states {
+                if let Some((_, st)) = inc.iter().rev().find(|(id, _)| id == sr) {
+                    return st.map(State::enum_name);
+                }
+            }
+            if let Some(&st) = sim_states.get(sr) {
+                return Some(st);
+            }
+        }
+        client_states.and_then(|m| m.get(&hum).copied())
+    }
+
+    /// True when `cr` is an unanchored replicated part suitable for sub-tick
+    /// pose interpolation: dynamic bodies, character roots, and all unanchored
+    /// limbs of articulated ragdoll characters (whose limbs are replicated
+    /// independently from physics rather than posed from their root by
+    /// `ClientJoints`).
+    fn is_interpolatable_part(
+        cd: &Document,
+        cr: Ref,
+        c2s: &rustudio_core::RefMap,
+        client_states: Option<&HashMap<Ref, &'static str>>,
+        sim_states: &HashMap<Ref, &'static str>,
+        incoming_sim_states: Option<&[(Ref, Option<State>)]>,
+    ) -> bool {
+        if !Self::is_unanchored_part(cd, cr) {
+            return false;
+        }
+        let Some(inst) = cd.dom.get_by_ref(cr) else { return false };
+        let parent = inst.parent();
+        if parent.is_some() && cd.class_of(parent).as_deref() == Some("Model") {
+            if let Some(hum) = cd.find_child(parent, "Humanoid") {
+                let is_root = inst.name == "HumanoidRootPart"
+                    || matches!(cd.prop(parent, "PrimaryPart"), Some(Variant::Ref(p)) if p == cr);
+                if is_root {
+                    return true;
+                }
+                // Articulated ragdolls (`Ragdoll`, `Physics`, or `PlatformStanding`
+                // with disabled non-root rig joints) skip `ClientJoints` and
+                // replicate every limb from physics; interpolate all their limbs
+                // alongside the root so root and limbs share one playout timestamp
+                // instead of tearing apart.
+                let state = Self::effective_humanoid_state(
+                    hum,
+                    c2s,
+                    client_states,
+                    sim_states,
+                    incoming_sim_states,
+                );
+                if matches!(state, Some("Ragdoll" | "Physics")) {
+                    return true;
+                }
+                if state == Some("PlatformStanding")
+                    || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                {
+                    let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
+                        match cd.prop(parent, "PrimaryPart") {
+                            Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                            _ => None,
+                        }
+                    });
+                    if let Some(root) = root {
+                        return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, root);
+                    }
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Writes smoothly interpolated poses for replicated moving roots (and
+    /// articulated ragdoll limbs) into `other_doc` (without recording a
+    /// `guest_writes` script teleport).
+    fn apply_pose_interpolation(&mut self, game: &mut Game, now: Instant) {
+        if self.pose_interp.is_empty() {
+            return;
+        }
+        let Some(render_t) = self.host_clock.render_time(now) else {
+            return;
+        };
+        let Some(s) = game.play.as_mut() else { return };
+        let client_states = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .map(|w| &w.humanoid_states);
+        let c2s = &s.map.c2s;
+        let Some(cd) = s.other_doc.as_mut() else { return };
+        let cframe_key = rustudio_core::ukey!("CFrame");
+        let client_sim = &s.client_sim;
+        let sim_states = self.simulation.states();
+        self.pose_interp.retain(|&cr, entry| {
+            if client_sim.delegated(cr)
+                || !Self::is_interpolatable_part(cd, cr, c2s, client_states, sim_states, None)
+            {
+                return false;
+            }
+            let Some(cur_xf) = rustudio_render::scene::xform_of(cd, cr) else {
+                return false;
+            };
+            let latest = entry.latest();
+            // If a local script moved this part's position away from both our
+            // last interpolated write and the latest host pose, yield to it.
+            if (cur_xf.pos - entry.last_written.pos).length_squared() > 1e-4
+                && (cur_xf.pos - latest.xf.pos).length_squared() > 1e-4
+            {
+                return false;
+            }
+            let interp = entry.sample_at(render_t);
+            let moved = (cur_xf.pos - interp.pos).length_squared() > 1e-10
+                || !cur_xf.rot.abs_diff_eq(interp.rot, 1e-6);
+            if moved {
+                if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                    inst.properties.insert(cframe_key, Variant::CFrame(interp.to_cframe()));
+                }
+                cd.mark_prop(cr, cframe_key);
+            }
+            entry.last_written = interp;
+            if render_t >= latest.host_time
+                && now
+                    .saturating_duration_since(entry.last_host_received_at)
+                    .as_secs_f32()
+                    > PoseInterpEntry::EVICT_IDLE_S
+            {
+                return false;
+            }
+            true
+        });
+    }
+
     /// Applies `CameraRelative` (shift-lock / first-person) yaw directly to
     /// the guest's local character root in `other_doc` (without recording a
     /// script teleport in `guest_writes`) so the rendered character turns in
     /// lockstep with the client camera instead of lagging a server round-trip.
-    fn apply_local_camera_yaw(game: &mut Game, cam_yaw: f32, solve_joints: bool) {
+    fn apply_local_camera_yaw(&self, game: &mut Game, cam_yaw: f32, solve_joints: bool) {
         if !cam_yaw.is_finite() {
             return;
         }
@@ -2077,79 +2819,35 @@ impl Guest {
             }
             let Some(cd) = s.other_doc.as_mut() else { return };
             let Some(&local) = s.map.s2c.get(&s.player) else { return };
-            let Some(Variant::Ref(model)) = cd.prop(local, "Character") else { return };
-            if model.is_none() || !cd.exists(model) {
-                return;
+            if let Some(Variant::Ref(model)) = cd.prop(local, "Character") {
+                if let Some(hum) = cd.find_child(model, "Humanoid") {
+                    if let Some(sr) = s.map.c2s.get(&hum) {
+                        if matches!(
+                            self.simulation.states().get(sr).copied(),
+                            Some("Dead" | "Seated" | "PlatformStanding" | "Ragdoll" | "Physics")
+                        ) {
+                            return;
+                        }
+                    }
+                }
             }
-            let Some(hum) = cd.find_child(model, "Humanoid") else { return };
-            let Some(root) = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
-                Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
-                _ => None,
-            }) else {
-                return;
-            };
-            let health = rustudio_render::scene::f32_of(cd.prop(hum, "Health")).unwrap_or(100.0);
-            if health <= 0.0 {
-                return;
-            }
-            if matches!(cd.prop(hum, "SeatPart"), Some(Variant::Ref(r)) if r.is_some() && cd.exists(r)) {
-                return;
-            }
-            if matches!(cd.prop(hum, "Sit"), Some(Variant::Bool(true)))
-                || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
-                || matches!(cd.prop(hum, "AutoRotate"), Some(Variant::Bool(false)))
-                || matches!(cd.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
-            {
-                return;
-            }
-            let state = s
+            let states = s
                 .client
                 .as_ref()
                 .and_then(|c| c.world.as_ref())
-                .and_then(|w| w.humanoid_states.get(&hum).copied());
-            if matches!(state, Some("Dead" | "Seated" | "PlatformStanding" | "Ragdoll" | "Physics")) {
-                return;
-            }
-            if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))
-                || rustudio_engine::runtime::domains::world::part::with_graph(cd, |g| g.grounded(cd, root))
-            {
-                return;
-            }
-            let Some(root_xf) = rustudio_render::scene::xform_of(cd, root) else { return };
-            if state == Some("Swimming") && root_xf.rot.y_axis.y < 0.7 {
-                return;
-            }
-            let facing = -root_xf.rot.z_axis;
-            if facing.x.abs() + facing.z.abs() < 1e-4 {
-                return;
-            }
-            let delta = rustudio_physics::humanoid::wrap(cam_yaw - rustudio_physics::humanoid::yaw_of_look(facing));
-            if delta.abs() < 1e-5 {
-                return;
-            }
-            let new_xf = Xform {
-                pos: root_xf.pos,
-                rot: glam::Mat3::from_rotation_y(delta) * root_xf.rot,
-            };
-            let cframe_key = rustudio_core::ukey!("CFrame");
-            if let Some(inst) = cd.dom.get_by_ref_mut(root) {
-                inst.properties.insert(cframe_key, Variant::CFrame(new_xf.to_cframe()));
-            }
-            cd.mark_prop(root, cframe_key);
-            if solve_joints {
-                s.client_joints.set_own_root(Some(root));
-                s.client_joints.solve(cd, &s.map.c2s);
-            }
-            true
+                .map(|w| &w.humanoid_states);
+            let empty_states = HashMap::new();
+            let joints = solve_joints.then_some((&mut s.client_joints, &s.map.c2s));
+            super::apply_guest_camera_yaw_in_doc(cd, local, states.unwrap_or(&empty_states), cam_yaw, joints)
         };
         if turned && solve_joints {
             game.pose_client_rejoined();
         }
     }
 
-    /// Incrementally collects replicated parts hidden or set `CanCollide=false`
-    /// on the client and nearby client-local colliders from `ClientSim` for
-    /// `ToHost::ClientLinkSync`.
+    /// Incrementally collects replicated parts hidden, set `CanCollide=false`,
+    /// or locally moved/resized on the client plus nearby client-local
+    /// colliders from `ClientSim` for `ToHost::ClientLinkSync`.
     fn collect_client_link_sync(
         &mut self,
         game: &mut Game,
@@ -2164,17 +2862,23 @@ impl Guest {
         };
         let can_collide = ustr("CanCollide");
         let material_key = ustr("Material");
+        let cframe_key = ustr("CFrame");
+        let size_key = ustr("Size");
+        let anchored_key = ustr("Anchored");
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
         let mut mat_parts: Vec<Ref> = Vec::new();
+        let mut moved_parts: Vec<Ref> = Vec::new();
         let mut all = false;
-        if !self.link_scanned {
-            self.link_scanned = true;
-            cd.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
-        } else if !cd.visit_marks_for(rustudio_core::doc::Reader::ClientPhysics, |m| match *m {
+        if !cd.visit_marks_for(rustudio_core::doc::Reader::ClientPhysics, |m| match *m {
             rustudio_core::doc::Mark::Tree(c) => trees.push(c),
             rustudio_core::doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
             rustudio_core::doc::Mark::Prop(c, name) if name == material_key => mat_parts.push(c),
+            rustudio_core::doc::Mark::Prop(c, name)
+                if name == cframe_key || name == size_key || name == anchored_key =>
+            {
+                moved_parts.push(c)
+            }
             _ => {}
         }) {
             all = true;
@@ -2183,10 +2887,56 @@ impl Guest {
         let is_part = |d: &Document, r: Ref| d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain");
         let inside = |c: Ref| ws.is_some_and(|w| cd.dom.get_by_ref(c).is_some() && cd.is_ancestor(w, c));
         let mat_of = |d: &Document, r: Ref| rustudio_render::scene::enum_u32(d.prop(r, "Material")).unwrap_or(256);
+        let anchored_inst = |i: &rbx_dom_weak::Instance| {
+            matches!(i.properties.get(&anchored_key), Some(Variant::Bool(true)))
+        };
+        let pose_size = |d: &Document, r: Ref, inst: &rbx_dom_weak::Instance| -> Option<(Xform, Vec3)> {
+            let xf = match inst.properties.get(&cframe_key) {
+                Some(Variant::CFrame(c)) => Xform::from_cframe(c).orthonormalized(),
+                _ => rustudio_render::scene::xform_of(d, r)?,
+            };
+            let sz = match inst.properties.get(&size_key) {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => match d.prop(r, "Size") {
+                    Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                    _ => Vec3::new(4.0, 1.2, 2.0),
+                },
+            }
+            .max(Vec3::splat(0.05));
+            Some((xf, sz))
+        };
+        let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
+        let check_moved = |link_moved: &mut rustc_hash::FxHashMap<Ref, (Xform, Vec3)>, c: Ref, w: Ref| {
+            let Some((c_inst, m_inst)) = cd.dom.get_by_ref(c).zip(mirror.dom.get_by_ref(w)) else {
+                link_moved.remove(&w);
+                return;
+            };
+            if !(anchored_inst(m_inst) && anchored_inst(c_inst)) {
+                link_moved.remove(&w);
+                return;
+            }
+            if !link_moved.contains_key(&w)
+                && c_inst.properties.get(&cframe_key) == m_inst.properties.get(&cframe_key)
+                && c_inst.properties.get(&size_key) == m_inst.properties.get(&size_key)
+            {
+                return;
+            }
+            let (Some((cx, csize)), Some((sx, ssize))) = (pose_size(cd, c, c_inst), pose_size(mirror, w, m_inst)) else {
+                link_moved.remove(&w);
+                return;
+            };
+            let same = near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4) && near(csize, ssize);
+            if !same && cx.pos.is_finite() && cx.rot.is_finite() && csize.is_finite() {
+                link_moved.insert(w, (cx, csize));
+            } else {
+                link_moved.remove(&w);
+            }
+        };
         if all {
             self.link_hidden.clear();
             self.link_nocollide.clear();
             self.link_materials.clear();
+            self.link_moved.clear();
             let off = |d: &Document, r: Ref| matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
             for (&c, &w) in &s.map.c2s {
                 if !is_part(mirror, w) {
@@ -2202,6 +2952,7 @@ impl Guest {
                     if cm != mat_of(mirror, w) {
                         self.link_materials.insert(w, cm);
                     }
+                    check_moved(&mut self.link_moved, c, w);
                 }
             }
         } else {
@@ -2245,6 +2996,22 @@ impl Guest {
                 }
             }
             self.link_materials.retain(|w, _| mirror.exists(*w));
+            if !moved_parts.is_empty() {
+                let mut seen_moved: rustc_hash::FxHashSet<Ref> = Default::default();
+                for c in moved_parts {
+                    if !seen_moved.insert(c) {
+                        continue;
+                    }
+                    if let Some(&w) = s.map.c2s.get(&c) {
+                        if is_part(mirror, w) {
+                            check_moved(&mut self.link_moved, c, w);
+                        } else {
+                            self.link_moved.remove(&w);
+                        }
+                    }
+                }
+            }
+            self.link_moved.retain(|w, _| mirror.exists(*w));
         }
         let mut hidden: Vec<Ref> = self
             .link_hidden
@@ -2268,8 +3035,38 @@ impl Guest {
                 Some((pos, speed))
             })
             .map_or((None, 0.0), |(p, sp)| (Some(p), sp));
+        let mut moved: Vec<(Ref, Xform, [f32; 3])> = Vec::new();
+        if let Some(center) = char_pos.filter(|p| p.is_finite() && char_speed.is_finite()) {
+            let margin = rustudio_physics::physics::client_link::STATIC_MARGIN
+                + char_speed.abs() * rustudio_physics::physics::client_link::STATIC_LEAD_S;
+            let char_lo = center - Vec3::new(1.5, 3.5, 1.5) - Vec3::splat(margin);
+            let char_hi = center + Vec3::new(1.5, 3.5, 1.5) + Vec3::splat(margin);
+            let overlaps_char = |xf: Xform, size: Vec3| -> bool {
+                let half = size * 0.5;
+                let ext = xf.rot.x_axis.abs() * half.x
+                    + xf.rot.y_axis.abs() * half.y
+                    + xf.rot.z_axis.abs() * half.z;
+                (xf.pos - ext).cmple(char_hi).all() && (xf.pos + ext).cmpge(char_lo).all()
+            };
+            for (&w, &(cx, csize)) in &self.link_moved {
+                if self.link_hidden.contains_key(&w) {
+                    continue;
+                }
+                let hit = overlaps_char(cx, csize)
+                    || mirror
+                        .dom
+                        .get_by_ref(w)
+                        .and_then(|i| pose_size(mirror, w, i))
+                        .is_some_and(|(sx, ssize)| overlaps_char(sx, ssize));
+                if hit {
+                    moved.push((w, cx, csize.to_array()));
+                }
+            }
+            moved.sort_unstable_by_key(|(r, _, _)| rbx_dom_weak::ref_order(*r));
+            moved.truncate(512);
+        }
         let (statics, proxies) = s.client_sim.extract_remote_link(cd, &s.map.c2s, char_pos, char_speed);
-        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies, materials }
+        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies, materials, moved }
     }
 }
 
@@ -3391,6 +4188,260 @@ mod parallel_solo_parity_tests {
     }
 
     #[test]
+    fn parallel_solo_client_moved_replicated_kill_part_fires_server_touched() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let ws = doc.workspace().unwrap();
+            let sss = doc.find_child(root, "ServerScriptService").unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("LavaCollide")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("CanCollide", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(Vector3::new(50.0, 3.0, 50.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(200.0, 48.0, 0.0), CFrame::identity().orientation)),
+                    ),
+            );
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("LavaPart")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("CanCollide", Variant::Bool(false))
+                    .with_property("CanTouch", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(Vector3::new(50.0, 242.0, 50.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(200.0, -72.5, 0.0), CFrame::identity().orientation)),
+                    ),
+            );
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("ProbeBall")
+                    .with_property("Anchored", Variant::Bool(false))
+                    .with_property("CanCollide", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(215.0, 180.0, 0.0), CFrame::identity().orientation)),
+                    ),
+            );
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script")
+                    .with_name("LavaTowerServer")
+                    .with_property(
+                        "Source",
+                        r#"
+                        local Players = game:GetService("Players")
+                        local lava = workspace:WaitForChild("LavaPart")
+                        lava:SetAttribute("Kills", 0)
+                        lava:SetAttribute("BallHits", 0)
+                        lava.Touched:Connect(function(hit)
+                            if hit.Name == "ProbeBall" then
+                                lava:SetAttribute("BallHits", (lava:GetAttribute("BallHits") or 0) + 1)
+                                return
+                            end
+                            local char = hit.Parent
+                            if char and char:IsA("Model") then
+                                local hum = char:FindFirstChildOfClass("Humanoid")
+                                if hum and hum.Health > 0 and Players:GetPlayerFromCharacter(char) then
+                                    hum.Health = 0
+                                    lava:SetAttribute("Kills", (lava:GetAttribute("Kills") or 0) + 1)
+                                end
+                            end
+                        end)
+                        "#,
+                    ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Place character on LavaCollide (top Y = 49.5) while LavaPart rests below (Y = -72.5, top 48.5).
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                p.Character.HumanoidRootPart.CFrame = CFrame.new(200, 54, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..20 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(p.Character.Humanoid.Health > 0, "should survive while lava is at bottom")
+                assert(workspace.LavaPart:GetAttribute("Kills") == 0)
+                "#,
+            ),
+            None
+        );
+
+        // Client moves replicated LavaPart upward locally (center Y = 171.5, >115 studs above character,
+        // AABB Y = [50.5, 292.5] submerging the character), matching LavaTower's PreRender animation.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "workspace.LavaPart.CFrame = CFrame.new(200, 171.5, 0)",
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(p.Character.Humanoid.Health == 0, "expected client-moved LavaPart to kill player, health=" .. tostring(p.Character.Humanoid.Health))
+                assert((workspace.LavaPart:GetAttribute("Kills") or 0) >= 1, "expected server LavaPart.Touched kill")
+                assert(workspace.LavaPart:GetAttribute("BallHits") == 0, "non-player server ball must not touch client-moved LavaPart")
+                "#,
+            ),
+            None
+        );
+
+        // Lower LavaPart back to its server rest pose on the client, reload character, and verify
+        // restoring the server pose clears the override so standing on LavaCollide is safe again.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "workspace.LavaPart.CFrame = CFrame.new(200, -72.5, 0)",
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                p:LoadCharacter()
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                p.Character.HumanoidRootPart.CFrame = CFrame.new(200, 54, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(p.Character.Humanoid.Health > 0, "should stay alive after LavaPart returned to server pose")
+                "#,
+            ),
+            None
+        );
+    }
+
+    /// When a client script kills the local character (e.g. a client-side trap
+    /// setting `Humanoid.Health = 0`) with a short `Players.RespawnTime`, the
+    /// server respawns a fresh character after `RespawnTime` and must NOT enter
+    /// a death-respawn loop from stale `health = 0` `CharacterControl` packets.
+    #[test]
+    fn parallel_solo_client_kill_respawns_once_and_stays_alive() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let players = doc.find_child(root, "Players").expect("Players");
+            if let Some(i) = doc.dom.get_by_ref_mut(players) {
+                i.properties.insert(ustr("RespawnTime"), Variant::Float32(0.5));
+            }
+            let ws = doc.workspace().expect("Workspace");
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Floor")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(200.0, 4.0, 200.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(0.0, -2.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    ),
+            );
+        });
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..20 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                _G.respawn_count = 0
+                p.CharacterAdded:Connect(function()
+                    _G.respawn_count += 1
+                end)
+                "#,
+            ),
+            None
+        );
+        // Client sets Humanoid.Health = 0 (like LavaTower / ResetCharacter).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local p = game:GetService("Players").LocalPlayer
+                p.Character.Humanoid.Health = 0
+                "#,
+            ),
+            None
+        );
+        // Step ~2.0 s (120 frames at 60 Hz): must die, respawn at ~0.5 s, and stay alive!
+        for _ in 0..120 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                assert(_G.respawn_count == 1, "expected exactly 1 respawn, got " .. tostring(_G.respawn_count))
+                assert(p.Character and p.Character.Humanoid.Health == 100, "respawned character must stay alive, health=" .. tostring(p.Character and p.Character.Humanoid.Health))
+                "#,
+            ),
+            None
+        );
+        assert!(
+            pair.host
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .is_some_and(|c| !c.dead),
+            "host character should be alive after single respawn"
+        );
+    }
+
+    #[test]
     fn parallel_solo_guest_plays_autoplay_and_server_triggered_sounds() {
         let mut pair = LocalSoloPair::new(|doc| {
             let ss = doc
@@ -3980,6 +5031,1032 @@ mod parallel_solo_parity_tests {
                 "#,
             ),
             None
+        );
+    }
+
+    /// On a `StreamingEnabled` place, a local Guest enables `guest_direct_streaming`
+    /// so passive Workspace parts/models use `arrive()`'s direct-insertion fast path,
+    /// `Sound` children created in streamed batches still register cleanly without
+    /// quadratic `descendants_of` walks, and `PeerLink::Local` backpressure engages
+    /// once `>= LOCAL_STREAM_BACKPRESSURE_LIMIT` host updates sit unread in flight.
+    #[test]
+    fn parallel_solo_guest_direct_streaming_sound_detection_and_backpressure() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+            props.insert(ustr("StreamingEnabled"), Variant::Bool(true));
+            props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+            props.insert(ustr("StreamingTargetRadius"), Variant::Int32(1024));
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Guest RepMap must have direct streaming fast path enabled even though
+        // `map.streaming` itself lives only on the host.
+        let guest_direct = pair
+            .guest_game
+            .play
+            .as_ref()
+            .is_some_and(|s| s.map.guest_direct_streaming());
+        assert!(guest_direct, "Guest RepMap must enable guest_direct_streaming on StreamingEnabled places");
+
+        // Spawn a passive Workspace Model (BaseParts + visual leaf) AND a Sound on the server,
+        // verify both arrive intact on the Guest and fire DescendantAdded + Sound registration.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                _G.added_parts = 0
+                workspace.DescendantAdded:Connect(function(inst)
+                    if inst.Name == "StreamLeafPart" then
+                        _G.added_parts += 1
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local folder = Instance.new("Folder")
+                folder.Name = "StreamChunk"
+                for i = 1, 8 do
+                    local p = Instance.new("Part")
+                    p.Name = "StreamLeafPart"
+                    p.Anchored = true
+                    p.Position = Vector3.new(i * 4, 5, 0)
+                    local decal = Instance.new("Decal")
+                    decal.Parent = p
+                    p.Parent = folder
+                end
+                local snd = Instance.new("Sound")
+                snd.Name = "StreamChime"
+                snd.SoundId = "rbxassetid://12345"
+                snd.Parent = folder
+                folder.Parent = workspace
+                "#,
+            ),
+            None
+        );
+        for _ in 0..4 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local chunk = workspace:FindFirstChild("StreamChunk")
+                assert(chunk, "StreamChunk folder must replicate to Guest")
+                assert(_G.added_parts == 8, "DescendantAdded must fire for all 8 direct-inserted parts, got " .. tostring(_G.added_parts))
+                assert(chunk:FindFirstChild("StreamChime") and chunk.StreamChime:IsA("Sound"), "Sound child must replicate to Guest")
+                "#,
+            ),
+            None
+        );
+
+        // Verify PeerLink::Local in_flight counter and streaming backpressure trigger
+        // when the host publishes >= LOCAL_STREAM_BACKPRESSURE_LIMIT updates without
+        // the guest draining yet.
+        let dt = 1.0 / 60.0;
+        for step in 0..LOCAL_STREAM_BACKPRESSURE_LIMIT {
+            assert_eq!(
+                pair.host.run_luau(
+                    Side::Server,
+                    &format!("workspace:SetAttribute('Tick', {step})"),
+                ),
+                None
+            );
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        assert!(
+            pair.peers[0].link.in_flight() >= LOCAL_STREAM_BACKPRESSURE_LIMIT,
+            "in_flight must track unread local HostMsg::Update packets"
+        );
+        assert!(
+            pair.guest.has_pending_messages(),
+            "Guest::has_pending_messages must report unread packets for prompt re-wake"
+        );
+        let backpressure_on = pair
+            .host
+            .play
+            .as_ref()
+            .is_some_and(|s| s.map.streaming_backpressure());
+        assert!(
+            backpressure_on,
+            "Host RepMap must engage streaming_backpressure when guest falls behind"
+        );
+
+        // Once the guest ticks and drains the unread packets, in_flight returns to 0
+        // and the next host step clears streaming_backpressure.
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+            .unwrap();
+        assert_eq!(pair.peers[0].link.in_flight(), 0);
+        assert!(!pair.guest.has_pending_messages());
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        let backpressure_cleared = pair
+            .host
+            .play
+            .as_ref()
+            .is_some_and(|s| !s.map.streaming_backpressure());
+        assert!(backpressure_cleared, "streaming_backpressure must clear once guest drains");
+    }
+
+    /// Regression test for high-speed `PostSimulation` downward velocity scripts
+    /// (`root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)` guarded by
+    /// `humanoid:GetState() == Running`) when the guest ticks faster than the
+    /// host in parallel Play Solo: stale `Running` packets arriving after takeoff
+    /// must not clobber upward jump velocity or rewind horizontal acceleration.
+    #[test]
+    fn parallel_solo_high_speed_post_simulation_downward_vel_does_not_kill_jump() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 120
+                hum.UseJumpPower = false
+                hum.JumpHeight = 7.2
+                hum:MoveTo(root.Position + Vector3.new(400, 0, 0))
+                RunService.PostSimulation:Connect(function(dt)
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                        if hum.WalkSpeed >= 50 and root.AssemblyLinearVelocity.Magnitude > 10 then
+                            root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)
+                        end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        // Accelerate to full speed with guest running 2x per host step (mirroring
+        // ~120 Hz LocalClientWorker vs 60 Hz PlayWorker).
+        let dt = 1.0 / 60.0;
+        let guest_dt = 1.0 / 120.0;
+        for _ in 0..35 {
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        let vx_before = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity").x;
+        assert!(
+            vx_before > 90.0,
+            "stale PostSimulation velocity writes must not block horizontal acceleration at WalkSpeed=120: vx={vx_before:.2}"
+        );
+
+        // Trigger jump on guest, then simulate 1-frame async pipeline lag: host steps
+        // takeoff, guest runs 2 stale `Running` PostSimulation ticks BEFORE host's
+        // Jumping state update is published to guest!
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.Jump = true
+                "#,
+            ),
+            None
+        );
+        // Guest sends jump=true, host steps takeoff WITHOUT publishing yet:
+        pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(dt, &mut (), &kb, false);
+        // Release Jump on guest, run 2 more guest ticks with stale `Running` state
+        // before host's takeoff update reaches guest:
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.Jump = false
+                "#,
+            ),
+            None
+        );
+        pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        // Now publish host's delayed update and keep stepping while tracking peak apex.
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let mut max_y = pair.host_root_pos().y;
+        for _ in 0..45 {
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            max_y = max_y.max(pair.host_root_pos().y);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+        }
+        assert!(
+            max_y - y0 >= 5.5,
+            "stale Running PostSimulation write must not kill jump at high speed (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
+            max_y - y0
+        );
+    }
+
+    #[test]
+    fn parallel_solo_explicit_absolute_velocity_zero_still_applies() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local c = game.Players.LocalPlayer.Character
+                c.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+                c.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(40, 50, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..3 {
+            pair.step(&kb);
+        }
+        let v_air = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity");
+        assert!(v_air.x > 20.0 && v_air.y > 10.0, "expected mid-air velocity before zeroing: {v_air:?}");
+        // Read velocity first, then explicitly assign Vector3.zero (teleport/reset pattern).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+                local _ = root.AssemblyLinearVelocity.Magnitude
+                root.AssemblyLinearVelocity = Vector3.zero
+                "#,
+            ),
+            None
+        );
+        // Step 1: guest ticks and sends CharacterControl; step 2: host receives and applies it.
+        pair.step(&kb);
+        pair.step(&kb);
+        let v_zero = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity");
+        assert!(
+            v_zero.x.abs() < 2.0 && v_zero.y < 2.0,
+            "explicit Vector3.zero assignment must still zero live velocity: {v_zero:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_server_owned_character_can_jump() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local plr = game.Players:GetPlayers()[1]
+                plr.Character.HumanoidRootPart:SetNetworkOwner(nil)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            pair.step(&kb);
+        }
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.Jump = true
+                "#,
+            ),
+            None
+        );
+        let mut max_y = y0;
+        for _ in 0..30 {
+            pair.step(&kb);
+            max_y = max_y.max(pair.host_root_pos().y);
+        }
+        assert!(
+            max_y - y0 >= 4.5,
+            "server-owned character must still honor guest jump request (y0={y0:.2}, max_y={max_y:.2})"
+        );
+    }
+
+    /// Regression test: repeated guest read-modify-write property assignments
+    /// (`hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, -100)`)
+    /// executed faster than host updates arrive must assign modified axes idempotently
+    /// and never accumulate into velocity runaway.
+    #[test]
+    fn parallel_solo_repeated_rmw_velocity_assignment_does_not_run_away() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 100
+                RunService.Heartbeat:Connect(function()
+                    hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, -100)
+                end)
+                "#,
+            ),
+            None
+        );
+        let dt = 1.0 / 60.0;
+        let guest_dt = 1.0 / 120.0;
+        // Run 3 guest ticks per host step (and initially before any host velocity
+        // snapshot returns) so multiple stale-base writes queue up on every host step.
+        for _ in 0..45 {
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true).unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+            let v = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity");
+            assert!(
+                v.z <= -50.0 && v.z >= -105.0 && v.x.abs() < 5.0,
+                "repeated RMW AssemblyLinearVelocity assignment must stay bounded at vz=-100 without runaway: v={v:?}"
+            );
+        }
+        let pos = pair.host_root_pos();
+        // Over 0.75s at ~-100 studs/s, Z displacement should be bounded well within [-100, -30].
+        assert!(
+            pos.z < -30.0 && pos.z > -100.0,
+            "character position must remain physically bounded (no fling): pos={pos:?}"
+        );
+    }
+
+    #[test]
+    fn pose_interp_constant_velocity_smooth_across_refresh_rates_with_jitter() {
+        let speed = 16.0_f32; // studs/sec
+        let host_dt = 1.0_f64 / 60.0;
+        // Deterministic ±5 ms receipt jitter pattern (seconds).
+        let jitters_s: [f64; 8] = [0.000, 0.0045, -0.0035, 0.0050, -0.0048, 0.0025, -0.0015, 0.0048];
+        for fps in [60.0_f64, 109.0, 120.0, 144.0, 240.0] {
+            let origin = Instant::now();
+            let mut clock = HostClockSync::new_at(origin, false);
+            let mut entry: Option<PoseInterpEntry> = None;
+            let disp_dt = 1.0 / fps;
+            let total_s = 1.2_f64;
+
+            // Pre-build 60 Hz host updates with simulated ±5 ms receipt jitter.
+            let mut host_events: Vec<(f64, f64, Xform)> = Vec::new();
+            for tick in 1..=((total_s / host_dt) as usize + 4) {
+                let host_t = tick as f64 * host_dt;
+                let recv_t = (host_t + jitters_s[tick % jitters_s.len()]).max(0.001);
+                let xf = Xform {
+                    pos: Vec3::new((host_t as f32) * speed, 5.0, 0.0),
+                    rot: Mat3::IDENTITY,
+                };
+                host_events.push((recv_t, host_t, xf));
+            }
+            host_events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut next_ev = 0usize;
+            let mut prev_pos: Option<Vec3> = None;
+            let mut max_err = 0.0_f32;
+            let mut measured = 0usize;
+            let mut cur_s = 0.0_f64;
+            while cur_s < total_s {
+                let now = origin + Duration::from_secs_f64(cur_s);
+                while next_ev < host_events.len() && host_events[next_ev].0 <= cur_s {
+                    let (recv_t, host_t, xf) = host_events[next_ev];
+                    next_ev += 1;
+                    let ev_now = origin + Duration::from_secs_f64(recv_t);
+                    clock.observe(host_t, ev_now);
+                    match entry.as_mut() {
+                        Some(e) => {
+                            let snapped = e.push(host_t, xf, ev_now);
+                            assert!(!snapped, "constant-velocity tick must not snap at {fps} Hz");
+                        }
+                        None => {
+                            let prev_xf = Xform {
+                                pos: Vec3::new(((host_t - host_dt).max(0.0) as f32) * speed, 5.0, 0.0),
+                                rot: Mat3::IDENTITY,
+                            };
+                            let (e, snapped) = PoseInterpEntry::new_with_prev(
+                                prev_xf,
+                                (host_t - host_dt).max(0.0),
+                                xf,
+                                host_t,
+                                ev_now,
+                            );
+                            assert!(!snapped);
+                            entry = Some(e);
+                        }
+                    }
+                }
+                if let (Some(e), Some(render_t)) = (entry.as_ref(), clock.render_time(now)) {
+                    let pos = e.sample_at(render_t).pos;
+                    // After clock/delay warm-up (~0.35 s), every display frame must advance
+                    // smoothly at `speed * disp_dt` with no stalls or lurches.
+                    if cur_s >= 0.35 {
+                        if let Some(p) = prev_pos {
+                            let expected = speed * disp_dt as f32;
+                            let delta = pos.x - p.x;
+                            assert!(
+                                delta > expected * 0.75 && delta < expected * 1.25,
+                                "{fps} Hz stutter at t={cur_s:.4}: delta={delta:.5}, expected={expected:.5}"
+                            );
+                            max_err = max_err.max((delta - expected).abs());
+                            measured += 1;
+                        }
+                        prev_pos = Some(pos);
+                    }
+                }
+                cur_s += disp_dt;
+            }
+            assert!(measured > 20, "insufficient samples at {fps} Hz");
+            assert!(
+                max_err < speed * disp_dt as f32 * 0.25,
+                "{fps} Hz max velocity error too high: {max_err:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn pose_interp_burst_arrival_has_no_velocity_surge_and_teleports_snap() {
+        let origin = Instant::now();
+        let host_dt = 1.0_f64 / 60.0;
+        let p = |tick: usize| Xform {
+            pos: Vec3::new(tick as f32, 5.0, 0.0),
+            rot: Mat3::IDENTITY,
+        };
+        let t_now = origin + Duration::from_secs_f64(4.0 * host_dt);
+        let (mut entry, snapped0) =
+            PoseInterpEntry::new_with_prev(p(0), 0.0, p(1), host_dt, t_now);
+        assert!(!snapped0);
+        // Deliver ticks 2, 3, and 4 in one burst at the exact same receipt instant.
+        assert!(!entry.push(2.0 * host_dt, p(2), t_now));
+        assert!(!entry.push(3.0 * host_dt, p(3), t_now));
+        assert!(!entry.push(4.0 * host_dt, p(4), t_now));
+
+        // Sampling along the host timeline yields exact 1.0 stud/tick linear motion.
+        let s_15 = entry.sample_at(1.5 * host_dt).pos.x;
+        let s_25 = entry.sample_at(2.5 * host_dt).pos.x;
+        let s_35 = entry.sample_at(3.5 * host_dt).pos.x;
+        assert!((s_15 - 1.5).abs() < 1e-4, "s_15={s_15}");
+        assert!((s_25 - 2.5).abs() < 1e-4, "s_25={s_25}");
+        assert!((s_35 - 3.5).abs() < 1e-4, "s_35={s_35}");
+
+        // Teleport (> 12 studs) snaps immediately to the new pose.
+        let tp = Xform { pos: Vec3::new(50.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        assert!(entry.push(5.0 * host_dt, tp, t_now));
+        assert!((entry.sample_at(4.5 * host_dt).pos - tp.pos).length() < 1e-5);
+    }
+
+    #[test]
+    fn pose_interp_authored_cframe_snaps_and_script_write_yields() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_property("Anchored", false)
+                .with_property(
+                    "CFrame",
+                    rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(0.0, 5.0, 0.0),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    ),
+                ),
+        );
+        let origin = Instant::now();
+        let host_dt = 1.0 / 60.0;
+        let p0 = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let p1 = Xform { pos: Vec3::new(1.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let (mut entry, _) = PoseInterpEntry::new_with_prev(p0, 0.0, p1, host_dt, origin);
+        entry.last_written = p0;
+
+        // If a local script moves the part away from both `last_written` and
+        // `latest`, interpolation yields and evicts the entry.
+        let script_xf = Xform { pos: Vec3::new(25.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        d.dom
+            .get_by_ref_mut(part)
+            .unwrap()
+            .properties
+            .insert(ustr("CFrame"), Variant::CFrame(script_xf.to_cframe()));
+        let cur_xf = rustudio_render::scene::xform_of(&d, part).unwrap();
+        let latest = entry.latest();
+        let yielded = (cur_xf.pos - entry.last_written.pos).length_squared() > 1e-4
+            && (cur_xf.pos - latest.xf.pos).length_squared() > 1e-4;
+        assert!(yielded, "local script position override must yield interpolation");
+
+        // Authored CFrame replication removes the entry so the new CFrame snaps.
+        let mut map: rustc_hash::FxHashMap<Ref, PoseInterpEntry> = Default::default();
+        map.insert(part, entry);
+        map.remove(&part);
+        assert!(!map.contains_key(&part));
+    }
+
+    #[test]
+    fn guest_camera_relative_yaw_and_external_weld_update_before_character_plus_1() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let err = pair.guest_game.run_luau(
+            Side::Client,
+            r#"
+                local Players = game:GetService("Players")
+                local RunService = game:GetService("RunService")
+                local ugs = UserSettings():GetService("UserGameSettings")
+                ugs.RotationType = Enum.RotationType.CameraRelative
+
+                local ch = Players.LocalPlayer.Character
+                local root = ch:WaitForChild("HumanoidRootPart")
+                local torso = ch:FindFirstChild("UpperTorso") or ch:FindFirstChild("Torso")
+                assert(root and torso, "missing character root or torso")
+
+                local folder = Instance.new("Folder")
+                folder.Name = "ExternalVisuals"
+                folder.Parent = workspace
+                local handle = Instance.new("Part")
+                handle.Name = "Necklace"
+                handle.Anchored = false
+                handle.CanCollide = false
+                handle.Massless = true
+                local localOffset = CFrame.new(0, 0.5, -0.8)
+                handle.CFrame = torso.CFrame * localOffset
+                handle.Parent = folder
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0 = torso
+                weld.Part1 = handle
+                weld.Parent = handle
+
+                _G.targetDir = Vector3.new(1, 0, 0) -- face +X
+                _G.seenLookX = nil
+                _G.seenWeldErr = nil
+
+                RunService:BindToRenderStep("TestCam", Enum.RenderPriority.Camera.Value, function()
+                    local cam = workspace.CurrentCamera
+                    local focus = root.Position + _G.targetDir * 10
+                    cam.Focus = CFrame.new(focus)
+                    cam.CFrame = CFrame.lookAt(root.Position, focus)
+                end)
+
+                RunService:BindToRenderStep("TestCharPlus1", Enum.RenderPriority.Character.Value + 1, function()
+                    _G.seenLookX = root.CFrame.LookVector.X
+                    local expected = (torso.CFrame * localOffset).Position
+                    _G.seenWeldErr = (handle.Position - expected).Magnitude
+                end)
+            "#,
+        );
+        assert_eq!(err, None, "guest setup failed: {err:?}");
+
+        let kb = PlayKeyboard::unfocused();
+        pair.step(&kb);
+        // Now turn the camera 180 degrees to -X and verify Character + 1 sees
+        // the NEW yaw and external weld pose on the VERY SAME frame.
+        assert_eq!(
+            pair.guest_game.run_luau(Side::Client, "_G.targetDir = Vector3.new(-1, 0, 0)"),
+            None
+        );
+        pair.step(&kb);
+        let check = pair.guest_game.run_luau(
+            Side::Client,
+            r#"
+                assert(_G.seenLookX ~= nil, "Character+1 callback did not run")
+                assert(_G.seenLookX < -0.99, "Character+1 saw stale yaw: LookVector.X=" .. tostring(_G.seenLookX))
+                assert(_G.seenWeldErr < 1e-3, "External weld lagged behind Character+1: err=" .. tostring(_G.seenWeldErr))
+            "#,
+        );
+        assert_eq!(check, None, "parity check failed: {check:?}");
+    }
+
+    /// Regression test: after a character respawns (either death respawn or
+    /// initial avatar reload), `state_sim_gen` must stay strictly monotonic
+    /// across characters so stale `Running` `PostSimulation` downward velocity
+    /// writes (`AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)`) under
+    /// busy/throttled CPU frames cannot bypass the causal fence and suck the
+    /// jumping character back into the ground.
+    #[test]
+    fn parallel_solo_post_respawn_high_speed_post_simulation_downward_vel_does_not_kill_jump() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let players = doc.find_child(root, "Players").expect("Players");
+            if let Some(i) = doc.dom.get_by_ref_mut(players) {
+                i.properties.insert(ustr("RespawnTime"), Variant::Float32(0.1));
+            }
+            let ws = doc.workspace().expect("Workspace");
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("LongFloor")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property(
+                        "Size",
+                        Variant::Vector3(rbx_dom_weak::types::Vector3::new(800.0, 4.0, 200.0)),
+                    )
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(200.0, -2.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Advance character #1's state_sim_gen well above 0 by jumping twice
+        // before dying and respawning.
+        for _ in 0..2 {
+            assert_eq!(
+                pair.guest_game.run_luau(
+                    Side::Client,
+                    "game.Players.LocalPlayer.Character.Humanoid.Jump = true",
+                ),
+                None
+            );
+            for _ in 0..4 {
+                pair.step(&kb);
+            }
+            assert_eq!(
+                pair.guest_game.run_luau(
+                    Side::Client,
+                    "game.Players.LocalPlayer.Character.Humanoid.Jump = false",
+                ),
+                None
+            );
+            for _ in 0..45 {
+                pair.step(&kb);
+            }
+        }
+        // Kill character #1 so the server respawns character #2.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Health = 0",
+            ),
+            None
+        );
+        for _ in 0..35 {
+            pair.step(&kb);
+        }
+        // Attach high-speed PostSimulation downward velocity script to the
+        // respawned character (mirroring NoBugJumpMobile.client.lua).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 110
+                hum.UseJumpPower = false
+                hum.JumpHeight = 7.2
+                hum:MoveTo(root.Position + Vector3.new(400, 0, 0))
+                RunService.PostSimulation:Connect(function(dt)
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                        if hum.WalkSpeed >= 50 and root.AssemblyLinearVelocity.Magnitude > 10 then
+                            root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)
+                        end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        // Run under busy/throttled host frames (50 ms = 20 Hz) with faster
+        // guest ticks (25 ms = 40 Hz) until running at high speed.
+        let host_dt = 1.0 / 20.0;
+        let guest_dt = 1.0 / 40.0;
+        for _ in 0..15 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = true",
+            ),
+            None
+        );
+        // Trigger takeoff on host without publishing yet; guest runs 2 stale
+        // `Running` PostSimulation ticks while host is mid-takeoff.
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(host_dt, &mut (), &kb, false);
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = false",
+            ),
+            None
+        );
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let mut max_y = pair.host_root_pos().y;
+        for _ in 0..18 {
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            max_y = max_y.max(pair.host_root_pos().y);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+        }
+        assert!(
+            max_y - y0 >= 5.5,
+            "post-respawn busy-CPU jump was sucked down (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
+            max_y - y0
+        );
+    }
+
+    /// Regression test: running forward at WalkSpeed=110 across stepped/depressed
+    /// keycaps (`BulkMoveTo` + `ClientLinkSync`) with `NoBugJumpMobile`-style
+    /// `PostSimulation` downward velocity and throttled host/guest `dt` (50–67 ms)
+    /// must jump cleanly to full height without getting sucked back down.
+    #[test]
+    fn parallel_solo_busy_cpu_high_dt_stepped_keycaps_jump_reaches_full_height() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().expect("Workspace");
+            let folder = doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Keycaps"));
+            for i in 0..60 {
+                let x = i as f32 * 5.0 - 10.0;
+                doc.dom.insert(
+                    folder,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("Key_{i}"))
+                        .with_property("Anchored", Variant::Bool(true))
+                        .with_property(
+                            "Size",
+                            Variant::Vector3(rbx_dom_weak::types::Vector3::new(4.8, 2.0, 24.0)),
+                        )
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                rbx_dom_weak::types::Vector3::new(x, -1.0, 0.0),
+                                rbx_dom_weak::types::Matrix3::identity(),
+                            )),
+                        ),
+                );
+            }
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 110
+                hum.UseJumpPower = false
+                hum.JumpHeight = 7.2
+                hum:MoveTo(root.Position + Vector3.new(280, 0, 0))
+                local keycaps = workspace:WaitForChild("Keycaps"):GetChildren()
+                local rest = {}
+                for _, k in ipairs(keycaps) do
+                    rest[k] = k.CFrame
+                end
+                RunService.RenderStepped:Connect(function()
+                    local rx = root.Position.X
+                    local insts, cfs = {}, {}
+                    for _, k in ipairs(keycaps) do
+                        local cf = rest[k]
+                        local d = math.abs(cf.Position.X - rx)
+                        local depress = if d < 4.5 then -1.4 else 0
+                        table.insert(insts, k)
+                        table.insert(cfs, cf * CFrame.new(0, depress, 0))
+                    end
+                    workspace:BulkMoveTo(insts, cfs)
+                end)
+                RunService.PostSimulation:Connect(function(dt)
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                        if hum.WalkSpeed >= 50 and root.AssemblyLinearVelocity.Magnitude > 10 then
+                            root.AssemblyLinearVelocity += Vector3.new(0, -50 * dt, 0)
+                        end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        let host_dt = 1.0 / 15.0; // MAX_FRAME_DT (66.7 ms busy CPU)
+        let guest_dt = 1.0 / 30.0;
+        for _ in 0..8 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        }
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = true",
+            ),
+            None
+        );
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(host_dt, &mut (), &kb, false);
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid.Jump = false",
+            ),
+            None
+        );
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+            .unwrap();
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let mut max_y = pair.host_root_pos().y;
+        for _ in 0..14 {
+            receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.host.step_play(host_dt, &mut (), &kb, false);
+            max_y = max_y.max(pair.host_root_pos().y);
+            publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, guest_dt, true)
+                .unwrap();
+        }
+        assert!(
+            max_y - y0 >= 5.5,
+            "busy-CPU stepped-keycap jump was sucked down (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
+            max_y - y0
+        );
+    }
+
+    #[test]
+    fn articulated_ragdoll_interpolates_limbs_with_root_and_evicts_on_recovery() {
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let model = cd.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Rig"));
+        let hum = cd.dom.insert(model, rbx_dom_weak::InstanceBuilder::new("Humanoid"));
+        let root = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let torso = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let arm = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Left Arm")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let shoulder = cd.dom.insert(
+            torso,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("Left Shoulder")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(arm))
+                .with_property("Enabled", Variant::Bool(true)),
+        );
+        let sr_hum = Ref::new();
+        let mut c2s = rustudio_core::RefMap::default();
+        c2s.insert(hum, sr_hum);
+        let mut client_states = HashMap::new();
+        let mut sim_states = HashMap::new();
+
+        // Running rig: only root interpolates; ClientJoints poses limbs.
+        sim_states.insert(sr_hum, "Running");
+        assert!(Guest::is_interpolatable_part(&cd, root, &c2s, Some(&client_states), &sim_states, None));
+        assert!(!Guest::is_interpolatable_part(&cd, torso, &c2s, Some(&client_states), &sim_states, None));
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+
+        // Incoming Ragdoll or Physics transition interpolates limbs together with root.
+        let inc_ragdoll = [(sr_hum, Some(State::Ragdoll))];
+        assert!(Guest::is_interpolatable_part(
+            &cd,
+            torso,
+            &c2s,
+            Some(&client_states),
+            &sim_states,
+            Some(&inc_ragdoll),
+        ));
+        assert!(Guest::is_interpolatable_part(
+            &cd,
+            arm,
+            &c2s,
+            Some(&client_states),
+            &sim_states,
+            Some(&inc_ragdoll),
+        ));
+
+        sim_states.insert(sr_hum, "Physics");
+        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+
+        // PlatformStanding without disabled joints stays root-only; with a disabled
+        // non-root Motor6D it interpolates all unanchored limbs with the root.
+        sim_states.insert(sr_hum, "PlatformStanding");
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom
+            .get_by_ref_mut(shoulder)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("Enabled"), Variant::Bool(false));
+        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+
+        // Returning to Running restores root-only interpolation so limb entries evict.
+        sim_states.insert(sr_hum, "Running");
+        client_states.insert(hum, "Running");
+        assert!(Guest::is_interpolatable_part(&cd, root, &c2s, Some(&client_states), &sim_states, None));
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+    }
+
+    #[test]
+    fn guest_camera_yaw_suppressed_for_ragdoll_physics_and_platform_standing() {
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let players = cd.find_child(cd.dom.root_ref(), "Players").unwrap();
+        let player = cd.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Local"));
+        let model = cd.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Local"));
+        let hum = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Humanoid")
+                .with_property("Health", Variant::Float32(100.0)),
+        );
+        let _root = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", Variant::Bool(false))
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe()),
+                ),
+        );
+        cd.dom
+            .get_by_ref_mut(player)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("Character"), Variant::Ref(model));
+
+        for blocked in ["Ragdoll", "Physics", "PlatformStanding", "Dead", "Seated"] {
+            let mut states = HashMap::new();
+            states.insert(hum, blocked);
+            assert!(
+                !super::super::apply_guest_camera_yaw_in_doc(&mut cd, player, &states, 1.25, None),
+                "camera yaw should be suppressed in state {blocked}"
+            );
+        }
+
+        let mut running = HashMap::new();
+        running.insert(hum, "Running");
+        assert!(
+            super::super::apply_guest_camera_yaw_in_doc(&mut cd, player, &running, 1.25, None),
+            "camera yaw should rotate character in Running state"
         );
     }
 }

@@ -709,6 +709,19 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     })
 }
 
+/// Whether `class` is a known, instantiable Roblox class (present in the
+/// reflection database and carrying neither `NotCreatable` nor `Service`).
+///
+/// Services and `NotCreatable` classes exist only when created by the engine
+/// (such as top-level `DataModel` services or `StarterPlayerScripts`) and
+/// cannot be instantiated via `Instance.new` or Team Create replication.
+pub fn is_creatable_class(class: &str) -> bool {
+    use rbx_reflection::ClassTag;
+    db().classes.get(class).is_some_and(|c| {
+        !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service)
+    })
+}
+
 /// Reflection database sanitized for `rbx_binary` serialization.
 ///
 /// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken
@@ -2249,6 +2262,15 @@ impl Document {
         self.push_mark(mark);
     }
 
+    /// Notes a tree move that stayed entirely outside the DataModel (unparented
+    /// to unparented, non-Camera): bumps document revisions without flooding
+    /// `RenderSnapshot`, `Scene`, `Query`, or `Styles` with invisible marks.
+    pub fn mark_tree_detached(&mut self) {
+        self.revision += 1;
+        self.tree_revision += 1;
+        self.structure_revision += 1;
+    }
+
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
         self.revision += 1;
@@ -2500,6 +2522,22 @@ impl Document {
         let out = match j.graph_pos.load(Relaxed).checked_sub(1) {
             Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
             _ => Marks::All,
+        };
+        j.graph_pos.store(end + 1, Relaxed);
+        out
+    }
+
+    /// Visits the unread joint-graph marks without cloning `j.marks` into a
+    /// `Vec`. Returns `None` when the reader must rebuild from scratch
+    /// (`Marks::All`), else `Some(slice)` borrowed from the journal.
+    #[inline]
+    pub fn take_graph_marks_slice(&self) -> Option<&[Mark]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let j = &self.journal;
+        let end = j.base + j.marks.len() as u64;
+        let out = match j.graph_pos.load(Relaxed).checked_sub(1) {
+            Some(pos) if pos >= j.base => Some(&j.marks[(pos - j.base) as usize..]),
+            _ => None,
         };
         j.graph_pos.store(end + 1, Relaxed);
         out
@@ -6786,8 +6824,20 @@ impl ClassIndex {
         let mut removed = false;
         for m in marks {
             let Mark::Tree(t) = m else { continue };
-            if d.dom.get_by_ref(t).is_none() {
+            let Some(inst) = d.dom.get_by_ref(t) else {
                 // Limbo and freed instances are pruned from the live list below.
+                continue;
+            };
+            if inst.children().is_empty() {
+                let r = inst.referent();
+                if want(inst.class.as_str()) {
+                    if self.set.insert(r) {
+                        self.list.push(r);
+                        changed = true;
+                    }
+                } else if self.set.remove(&r) {
+                    removed = true;
+                }
                 continue;
             }
             for instance in d.dom.descendants_of(t) {

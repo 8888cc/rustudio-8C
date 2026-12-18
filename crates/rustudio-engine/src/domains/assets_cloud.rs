@@ -361,13 +361,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     })
 }
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
-    // Studio 0.747 stores SurfaceAppearance.Color clamped to 0..1 per channel
-    // (Color3.new(2, 1.5, -1) reads back 1, 1, 0); the renderer takes it as is.
-    if class=="SurfaceAppearance" && key=="Color" {
-        let c=opt_ud::<LColor3>(value).ok_or_else(||rt_err(format!("Unable to assign property Color. Color3 expected, got {}",crate::cmeta::type_name(value))))?;
-        let [r_,g,b]=c.0.map(|v| if v.is_nan() {0.0} else {v.clamp(0.0,1.0)});
-        store_prop(lua,r,key,Variant::Color3(rbx_dom_weak::types::Color3::new(r_,g,b)))?;return Ok(true)
-    }
     if class=="SurfaceAppearance" && key=="SurfaceSlot" {
         let n=match value {Value::Integer(n)=>*n as i32,Value::Number(n)=>*n as i32,_=>return Err(rt_err("Unable to cast value to int"))};
         store_prop(lua,r,key,Variant::Int32(n))?;return Ok(true)

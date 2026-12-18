@@ -1287,6 +1287,21 @@ impl Renderer {
         self.textures.get(id)
     }
 
+    /// Runs a callback with mutable access to `callback_resources` and a
+    /// read-only `TextureLookup` over egui's uploaded textures (used to
+    /// composite offscreen world-GUI `CanvasGroup` targets before the 3D world
+    /// GUI pass runs).
+    pub fn with_callback_textures<R>(
+        &mut self,
+        f: impl FnOnce(&mut CallbackResources, &TextureLookup<'_>) -> R,
+    ) -> R {
+        let lookup = TextureLookup {
+            textures: &self.textures,
+            layout: &self.texture_bind_group_layout,
+        };
+        f(&mut self.callback_resources, &lookup)
+    }
+
     /// Registers a [`wgpu::Texture`] with a [`epaint::TextureId`].
     ///
     /// This enables the application to reference the texture inside an image ui element.
@@ -1782,7 +1797,7 @@ impl ScissorRect {
 /// `BrowserWebGpu`'s `GPUDevice.popErrorScope()` returns an async JS Promise
 /// that cannot resolve while the main thread blocks — so poll once and return
 /// `None` if pending instead of spinning forever.
-fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+pub(crate) fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
     let mut fut = std::pin::pin!(scope.pop());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     #[cfg(target_arch = "wasm32")]
