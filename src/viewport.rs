@@ -4684,12 +4684,23 @@ impl Editor {
             self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
         }
         if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
-            self.ui.addon_host.render_viewport_overlays(
-                &painter,
-                rect,
-                &self.game.cam,
-                &self.game.scene,
-            );
+            if self.game.play.is_some() || self.game.is_play_starting() {
+                self.ui.addon_host.render_viewport_overlays(
+                    &painter,
+                    rect,
+                    &self.game.cam,
+                    &self.game.scene,
+                );
+            } else {
+                self.ui.addon_host.with_doc(&self.game.doc, |h| {
+                    h.render_viewport_overlays(
+                        &painter,
+                        rect,
+                        &self.game.cam,
+                        &self.game.scene,
+                    );
+                });
+            }
             self.apply_addon_doc_commands();
         }
         if let (Some(start), Some(end), false) = (self.marquee, pointer, self.clean_view) {

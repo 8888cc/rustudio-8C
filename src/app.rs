@@ -3830,7 +3830,7 @@ impl Editor {
                     }
                 });
                 for cmd_id in triggered_addon {
-                    if let Err(err) = self.ui.addon_host.invoke_command(&cmd_id) {
+                    if let Err(err) = self.with_addon_host(|h| h.invoke_command(&cmd_id)) {
                         self.warn(err);
                     }
                 }
@@ -3863,7 +3863,8 @@ impl Editor {
     }
 
     pub fn addon_panel_ui(&mut self, ui: &mut egui::Ui, full_panel_id: &str) {
-        match self.ui.addon_host.render_panel(ui, full_panel_id) {
+        let action = self.with_addon_host(|h| h.render_panel(ui, full_panel_id));
+        match action {
             crate::addons::host::PanelUiAction::None => {}
             crate::addons::host::PanelUiAction::OpenManageAddons => {
                 self.ui.manage_addons.open = true;

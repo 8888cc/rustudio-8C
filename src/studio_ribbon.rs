@@ -1713,7 +1713,7 @@ impl Editor {
         self.ribbon_color_popup(&ctx);
         if let Some(a) = act {
             if let Some(btn_id) = a.strip_prefix("addon_toolbar:") {
-                if let Some(panel_id) = self.ui.addon_host.invoke_toolbar_button(btn_id) {
+                if let Some(panel_id) = self.with_addon_host(|h| h.invoke_toolbar_button(btn_id)) {
                     let tab = crate::app::Tab::Addon(crate::addons::intern_panel_id(&panel_id));
                     self.ui.panel_requests.push((tab, None));
                 }

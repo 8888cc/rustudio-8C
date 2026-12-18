@@ -697,7 +697,7 @@ impl Editor {
             }
             a if a.starts_with("addon_cmd:") => {
                 let cmd_id = &a["addon_cmd:".len()..];
-                if let Err(err) = self.ui.addon_host.invoke_command(cmd_id) {
+                if let Err(err) = self.with_addon_host(|h| h.invoke_command(cmd_id)) {
                     self.warn(err);
                 }
             }
@@ -1812,11 +1812,24 @@ impl Editor {
             self.ui.panel_requests.push((tab, Some(true)));
         }
         for cmd_id in reqs.run_commands {
-            if let Err(err) = self.ui.addon_host.invoke_command(&cmd_id) {
+            if let Err(err) = self.with_addon_host(|h| h.invoke_command(&cmd_id)) {
                 self.warn(err);
             }
         }
         self.apply_addon_doc_commands();
+    }
+
+    /// Runs an `AddonHost` closure with lazy access to the Edit `Document`
+    /// (skips live-doc binding while Play's transient DataModel is active).
+    pub(crate) fn with_addon_host<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::addons::host::AddonHost) -> R,
+    ) -> R {
+        if self.game.play.is_some() || self.game.is_play_starting() {
+            f(&mut self.ui.addon_host)
+        } else {
+            self.ui.addon_host.with_doc(&self.game.doc, f)
+        }
     }
 
     /// Drains any queued `rustudio.doc.*` / `rustudio.ui.open_panel` commands
@@ -1827,8 +1840,11 @@ impl Editor {
         if cmds.is_empty() {
             return;
         }
+        if self.game.play.is_some() || self.game.is_play_starting() {
+            return;
+        }
         let prev_sel = self.game.doc.selection.clone();
-        let snap = self.ui.addon_host.doc_snapshot();
+        let snap = self.ui.addon_host.doc_snapshot_for(&self.game.doc);
         let effects = crate::addons::doc_bridge::apply_doc_commands(&mut self.game.doc, &snap, cmds);
         for (script_ref, line) in effects.open_scripts {
             self.open_script.push(script_ref);
@@ -1847,17 +1863,25 @@ impl Editor {
             }
         }
         if effects.mutated {
-            self.ui.addon_host.sync_document(&self.game.doc);
+            self.ui.addon_host.sync_document_lazy(&self.game.doc);
         }
     }
 
     /// Per-frame tick for the programmable Luau addon host: reconciles VMs with
-    /// registry/enabled/permission changes, syncs document snapshots/events,
+    /// registry/enabled/permission changes, lazily syncs Edit document metadata/events,
     /// drains logs to Output, and opens `default_open` panels.
     pub fn addons_host_tick(&mut self, ctx: &egui::Context) {
+        let _prof = rustudio_core::bench::scope("addons_host_tick");
         self.ui.addon_host.sync_if_needed();
-        self.ui.addon_host.sync_document(&self.game.doc);
-        self.apply_addon_doc_commands();
+        if self.game.play.is_none() && !self.game.is_play_starting() {
+            self.ui.addon_host.sync_document_lazy(&self.game.doc);
+            self.apply_addon_doc_commands();
+        } else {
+            // While Play's transient DataModel is active, pause Edit-doc snapshot syncing
+            // so per-frame Play mutations never rebuild full DOM snapshots or fire spurious
+            // `doc.on_place_opened` events.
+            let _ = self.ui.addon_host.drain_doc_commands();
+        }
         for (is_warn, msg) in self.ui.addon_host.drain_output_lines() {
             if is_warn {
                 self.warn(msg);
@@ -1895,7 +1919,7 @@ impl Editor {
                     self.run_action(id);
                 }
                 crate::addons::palette::PaletteAction::AddonCommand(full_id) => {
-                    if let Err(err) = self.ui.addon_host.invoke_command(&full_id) {
+                    if let Err(err) = self.with_addon_host(|h| h.invoke_command(&full_id)) {
                         self.warn(err);
                     }
                     self.apply_addon_doc_commands();
@@ -1934,7 +1958,7 @@ impl Editor {
 
     /// Renders open custom addon modal dialogs (`rustudio.ui.register_modal` / `open_modal`).
     pub fn addon_modals_ui(&mut self, ctx: &egui::Context) {
-        self.ui.addon_host.render_modals(ctx);
+        self.with_addon_host(|h| h.render_modals(ctx));
         self.apply_addon_doc_commands();
     }
 

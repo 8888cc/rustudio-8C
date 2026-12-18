@@ -217,6 +217,8 @@ pub enum Capability {
     /// Apply undoable edits to the open place (create, rename, reparent, delete,
     /// properties/attributes/tags, selection, open scripts) and Explorer context actions.
     DocWrite,
+    /// Send outbound HTTP(S) requests to domains allowlisted in `permissions.http_domains`.
+    Http,
 }
 
 impl Capability {
@@ -230,6 +232,7 @@ impl Capability {
         Capability::ScriptEditorEdit,
         Capability::DocRead,
         Capability::DocWrite,
+        Capability::Http,
     ];
 
     /// Parses a manifest capability name (accepts canonical names and dotted aliases).
@@ -247,6 +250,7 @@ impl Capability {
             }
             "doc.read" | "doc_read" | "document.read" => Some(Capability::DocRead),
             "doc.write" | "doc_write" | "document.write" => Some(Capability::DocWrite),
+            "http" | "network" | "net.http" => Some(Capability::Http),
             _ => None,
         }
     }
@@ -262,6 +266,7 @@ impl Capability {
             Capability::ScriptEditorEdit => "script_editor.edit",
             Capability::DocRead => "doc.read",
             Capability::DocWrite => "doc.write",
+            Capability::Http => "http",
         }
     }
 
@@ -276,6 +281,7 @@ impl Capability {
             Capability::ScriptEditorEdit => "Edit Scripts & Keymaps",
             Capability::DocRead => "Read Place & Selection",
             Capability::DocWrite => "Modify Place (Undoable)",
+            Capability::Http => "HTTP Network Requests",
         }
     }
 
@@ -306,6 +312,9 @@ impl Capability {
             Capability::DocWrite => {
                 "Create, rename, reparent, delete, or edit instances and selection in the open place using undoable transactions."
             }
+            Capability::Http => {
+                "Send outbound HTTP(S) requests to domains explicitly allowlisted in the addon manifest."
+            }
         }
     }
 
@@ -319,7 +328,7 @@ impl Capability {
             Capability::ScriptEditorRead
             | Capability::ScriptEditorEdit
             | Capability::DocRead => "Medium",
-            Capability::DocWrite => "High",
+            Capability::DocWrite | Capability::Http => "High",
         }
     }
 }

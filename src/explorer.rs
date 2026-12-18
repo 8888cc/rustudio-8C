@@ -2072,9 +2072,9 @@ impl Editor {
                     .into_iter()
                     .map(crate::addons::doc_bridge::ref_id)
                     .collect();
-                self.ui
-                    .addon_host
-                    .invoke_explorer_context_action(&full_id, &target_id, &sel_ids);
+                self.with_addon_host(|h| {
+                    h.invoke_explorer_context_action(&full_id, &target_id, &sel_ids);
+                });
                 self.apply_addon_doc_commands();
             }
         }

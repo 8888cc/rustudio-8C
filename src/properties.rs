@@ -1418,13 +1418,15 @@ impl Editor {
                     let ui = p.ui;
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    self.ui.addon_host.render_properties_sections(
-                        ui,
-                        &primary_id,
-                        &class,
-                        &primary_name,
-                        &sel_ids,
-                    );
+                    self.with_addon_host(|h| {
+                        h.render_properties_sections(
+                            ui,
+                            &primary_id,
+                            &class,
+                            &primary_name,
+                            &sel_ids,
+                        );
+                    });
                 }
             });
         self.hud.property_rows = self.props.drawn.len();
