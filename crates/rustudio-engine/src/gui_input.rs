@@ -3715,37 +3715,75 @@ impl Gui {
             }
         }
         if touches.is_empty() && !ctx.input(|i| i.any_touches()) {
-            // Reconcile orphaned touch maps after dropped browser touchend/touchcancel
-            // so `last_over_sink` and touch hover never latch permanently.
-            if !self.touch_pressed.is_empty() {
-                self.touch_pressed.clear();
-                super::share().pressed = None;
-            }
-            if !self.touch_hovered.is_empty() {
-                let mut orphaned = HashSet::new();
-                for (_, set) in self.touch_hovered.drain() {
-                    orphaned.extend(set);
-                }
-                self.sync_hovered_union();
-                for r in orphaned {
-                    if !self.hovered.contains(&r) {
-                        self.events.push(GuiEvent::Fire(
-                            r,
-                            "MouseLeave",
-                            vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
-                        ));
-                        self.events.push(GuiEvent::GuiStateChanged(r));
-                    }
-                }
-            }
-            self.touch_scroll.clear();
-            self.touch_dragging.clear();
+            // Reconcile orphaned touch maps after dropped browser/OS touchend/touchcancel
+            // so `last_over_sink`, touch hover, and pressed buttons (e.g. JumpButton)
+            // never latch permanently.
+            self.cancel_active_touches();
         }
         self.last_over_sink = any_sink
             || !self.touch_pressed.is_empty()
             || !self.touch_scroll.is_empty()
             || !self.touch_dragging.is_empty();
         results
+    }
+
+    /// Releases any active touch presses, drags, scrolls, and touch-hover entries,
+    /// firing `InputEnded` (and `MouseButton1Up` for buttons) so held touch buttons
+    /// such as `JumpButton` never remain latched when focus shifts, menus open, or
+    /// the platform drops a `TouchPhase::End`.
+    pub fn cancel_active_touches(&mut self) {
+        if !self.touch_pressed.is_empty() {
+            let pressed: Vec<(u32, (Ref, bool))> = self.touch_pressed.drain().collect();
+            super::share().pressed = None;
+            for (id, (pr, is_button)) in pressed {
+                self.events.push(GuiEvent::Fire(
+                    pr,
+                    "InputEnded",
+                    vec![GuiArg::Touch {
+                        id,
+                        state: 2,
+                        x: 0.0,
+                        y: 0.0,
+                    }],
+                ));
+                if is_button {
+                    self.events.push(GuiEvent::Fire(
+                        pr,
+                        "MouseButton1Up",
+                        vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                    ));
+                }
+                self.events.push(GuiEvent::GuiStateChanged(pr));
+            }
+        }
+        if !self.touch_hovered.is_empty() {
+            let mut orphaned = HashSet::new();
+            for (_, set) in self.touch_hovered.drain() {
+                orphaned.extend(set);
+            }
+            self.sync_hovered_union();
+            for r in orphaned {
+                if !self.hovered.contains(&r) {
+                    self.events.push(GuiEvent::Fire(
+                        r,
+                        "MouseLeave",
+                        vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                    ));
+                    self.events.push(GuiEvent::GuiStateChanged(r));
+                }
+            }
+        }
+        if !self.touch_dragging.is_empty() {
+            let drags: Vec<(Ref, Pos2, bool)> =
+                self.touch_dragging.drain().map(|(_, v)| v).collect();
+            let mut sh = super::share();
+            sh.touch_dragging = false;
+            for (d, _, _) in drags {
+                sh.drags.push((d, 2, 0.0, 0.0));
+            }
+        }
+        self.touch_scroll.clear();
+        self.last_over_sink = false;
     }
 
     /// Recomputes `self.hovered` as `pointer_hovered ∪ touch_hovered` and mirrors
@@ -9898,6 +9936,99 @@ mod image_waiter_tests {
                 .any(|&(r, gained, enter, _)| r == tb && !gained && !enter),
             "hiding focused TextBox parent must queue FocusLost, got {:?}",
             gui.test_focus_events
+        );
+    }
+
+    #[test]
+    fn orphaned_touch_press_emits_input_ended_and_mouse_up() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = Document::new_place();
+        let sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui"));
+        let btn = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("JumpButton")
+                .with_property("Visible", true),
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let btn_rect = Rect::from_min_size(Pos2::new(300.0, 680.0), egui::vec2(72.0, 72.0));
+        let mut gui = Gui::default();
+        gui.hits.push(Hit {
+            r: btn,
+            quad: [
+                btn_rect.left_top(),
+                btn_rect.right_top(),
+                btn_rect.right_bottom(),
+                btn_rect.left_bottom(),
+            ],
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: true,
+            textbox: false,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+        });
+
+        let ctx = egui::Context::default();
+        let tap_pos = btn_rect.center();
+        let mut raw_start = egui::RawInput::default();
+        raw_start.screen_rect = Some(rect);
+        raw_start.events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Start,
+            pos: tap_pos,
+            force: None,
+        });
+        let mut out1 = ctx.run_ui(raw_start, |ui| {
+            let hits = gui.input_touches(ui.ctx(), rect, &[(10_000, 0, tap_pos)]);
+            assert_eq!(hits, vec![(10_000, true)]);
+        });
+        out1.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputBegan", _) if *r == btn)),
+            "expected InputBegan on JumpButton, got {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // Simulate a TouchPhase::Cancel/End that egui observed (so `any_touches()` is
+        // now false) but did not reach `gui.input_touches` (e.g. swallowed by an
+        // overlay/focus transition). Reconciliation must emit InputEnded +
+        // MouseButton1Up so JumpButton never stays stuck.
+        let mut raw_idle = egui::RawInput::default();
+        raw_idle.screen_rect = Some(rect);
+        raw_idle.events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Cancel,
+            pos: tap_pos,
+            force: None,
+        });
+        let mut out2 = ctx.run_ui(raw_idle, |ui| {
+            let _ = gui.input_touches(ui.ctx(), rect, &[]);
+        });
+        out2.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(
+                e,
+                GuiEvent::Fire(r, "InputEnded", args)
+                    if *r == btn && args.iter().any(|a| matches!(a, GuiArg::Touch { id: 10_000, state: 2, .. }))
+            )),
+            "expected InputEnded on orphaned JumpButton touch, got {:?}",
+            gui.events
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Up", _) if *r == btn)),
+            "expected MouseButton1Up on orphaned JumpButton touch, got {:?}",
+            gui.events
         );
     }
 }

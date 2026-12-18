@@ -517,6 +517,7 @@ local moveVector = Vector3.zero
 local touchX, touchY = 0, 0
 local touchJump = false
 local thumbTouch = nil
+local jumpTouch = nil
 local touchGui = nil
 
 local function getHumanoid()
@@ -551,6 +552,7 @@ function Controls:Disable()
 		touchX, touchY = 0, 0
 		touchJump = false
 		thumbTouch = nil
+		jumpTouch = nil
 		local hum = getHumanoid()
 		if hum then
 			hum:Move(Vector3.zero, false)
@@ -690,15 +692,35 @@ if player then
 		jumpCorner.CornerRadius = UDim.new(0.5, 0)
 		jumpCorner.Parent = jumpBtn
 
+		local function clearJump()
+			jumpTouch = nil
+			touchJump = false
+		end
+
 		jumpBtn.InputBegan:Connect(function(input)
 			if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) and controlsEnabled then
+				if input.UserInputType == Enum.UserInputType.Touch then
+					jumpTouch = input
+				end
 				touchJump = true
 			end
 		end)
 		jumpBtn.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
-				touchJump = false
+			if input == jumpTouch or input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+				clearJump()
 			end
+		end)
+		jumpBtn.MouseButton1Up:Connect(clearJump)
+		UserInputService.InputEnded:Connect(function(input)
+			if input == jumpTouch or (jumpTouch == nil and input.UserInputType == Enum.UserInputType.MouseButton1) then
+				clearJump()
+			end
+		end)
+		UserInputService.WindowFocusReleased:Connect(function()
+			clearJump()
+			thumbTouch = nil
+			touchX, touchY = 0, 0
+			knob.Position = UDim2.fromScale(0.5, 0.5)
 		end)
 
 		sg.Parent = pg
@@ -715,7 +737,7 @@ if player then
 		if gpe then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton2 then
 			mouseDrag = true
-		elseif input.UserInputType == Enum.UserInputType.Touch and input ~= thumbTouch and not camTouch then
+		elseif input.UserInputType == Enum.UserInputType.Touch and input ~= thumbTouch and input ~= jumpTouch and not camTouch then
 			camTouch = input
 			camTouchLast = input.Position
 		end

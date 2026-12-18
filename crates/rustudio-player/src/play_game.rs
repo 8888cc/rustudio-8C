@@ -544,6 +544,15 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 rt.fire(r, name, vals);
                 if matches!(name, "MouseButton1Down" | "MouseButton1Up") {
                     rustudio_engine::runtime::domains::gui_input::ui_button(lua, rt.inst(r), name == "MouseButton1Down");
+                } else if name == "InputEnded"
+                    && args.iter().any(|a| {
+                        matches!(
+                            a,
+                            GuiArg::Touch { state: 2, .. } | GuiArg::Input { button: 1, began: false, .. }
+                        )
+                    })
+                {
+                    rustudio_engine::runtime::domains::gui_input::ui_button(lua, rt.inst(r), false);
                 }
                 // UserInputService.TextBoxFocused / TextBoxFocusReleased(textBox)
                 // go with a TextBox's Focused / FocusLost.

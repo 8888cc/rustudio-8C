@@ -3846,6 +3846,7 @@ impl Game {
             took
         } else {
             if menu_open {
+                self.gui.cancel_active_touches();
                 self.gui.clear_hover();
                 self.multi_touch.clear();
                 self.hotbar_touch_slot.clear();
@@ -6460,6 +6461,15 @@ impl Game {
         let native_touch = self.native_touch_mode();
         let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
         let vm_holding_lmb = vm_active && ctx.input(|i| i.pointer.primary_down());
+        let native_safe = {
+            let s = self.active_native_safe_insets(rect);
+            (s[0] > 0.5 || s[1] > 0.5 || s[2] > 0.5 || s[3] > 0.5).then_some(s)
+        };
+        let gui_rect = if native_safe.is_some() {
+            self.native_safe_rect(rect)
+        } else {
+            rect
+        };
         let client_id = self
             .play
             .as_ref()
@@ -6512,6 +6522,11 @@ impl Game {
                 .as_mut()
                 .and_then(|s| s.client_windows.iter_mut().find(|w| w.client_id == owner_id))
             {
+                prev_win.gui.cancel_active_touches();
+                if !prev_win.gui.events.is_empty() {
+                    prev_win.pending_gui_events.append(&mut prev_win.gui.events);
+                    prev_win.pending_active = true;
+                }
                 if !canceled.is_empty() {
                     prev_win.pending_touch_input.extend(canceled);
                     prev_win.pending_active = true;
@@ -6543,7 +6558,7 @@ impl Game {
             && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
         {
             for (tid, _, gpos) in self.multi_touch.active_fingers() {
-                let win_pos = egui::pos2(rect.left() + gpos.x, rect.top() + gpos.y + mech::GUI_TOP_INSET);
+                let win_pos = egui::pos2(gui_rect.left() + gpos.x, gui_rect.top() + gpos.y + mech::GUI_TOP_INSET);
                 real_touches.push((tid, egui::TouchPhase::Cancel, win_pos));
             }
         }
@@ -6582,7 +6597,8 @@ impl Game {
                 win.gui.world_batches.clear();
                 win.gui.begin_vram_frame();
                 win.gui.pointer_override = lock_center_held.then(|| rect.center());
-                win.gui.device = None;
+                win.gui.device = native_safe
+                    .map(|_| rustudio_engine::gui::DeviceFrame { screen: rect, scale: 1.0 });
                 win.gui.pointer_map = None;
                 win.gui.touch_id = None;
                 win.gui.hide_core_gui = !show_core_gui;
@@ -6597,7 +6613,7 @@ impl Game {
                             render_state: render_state.as_ref(),
                             doc: &win.doc,
                             cam: &win.cam,
-                            rect,
+                            rect: gui_rect,
                             store: assets,
                             doc_dir: doc_dir.as_deref(),
                             playing: true,
@@ -6635,7 +6651,7 @@ impl Game {
                     } else {
                         0
                     };
-                    let hotbar_rects = rustudio_engine::gui::Gui::hotbar_rects(rect, native_hotbar_count);
+                    let hotbar_rects = rustudio_engine::gui::Gui::hotbar_rects(gui_rect, native_hotbar_count);
                     if use_multi_touch {
                         if !vm_active {
                             win.gui.clear_pointer_hover();
@@ -6699,7 +6715,7 @@ impl Game {
                                 resolved.push((*tid, *phase, *pos, id));
                             }
                         }
-                        let gui_hits = win.gui.input_touches(&ctx, rect, &gui_touches);
+                        let gui_hits = win.gui.input_touches(&ctx, gui_rect, &gui_touches);
                         let mut hit_by_id: std::collections::HashMap<u32, bool> =
                             std::collections::HashMap::with_capacity(gui_hits.len() + hotbar_claimed.len());
                         let mut any_took = !hotbar_claimed.is_empty();
@@ -6712,8 +6728,8 @@ impl Game {
                         }
                         for (tid, phase, win_pos, id) in resolved {
                             let gpos = egui::pos2(
-                                win_pos.x - rect.left(),
-                                win_pos.y - rect.top() - mech::GUI_TOP_INSET,
+                                win_pos.x - gui_rect.left(),
+                                win_pos.y - gui_rect.top() - mech::GUI_TOP_INSET,
                             );
                             let events = multi_touch.feed(tid, phase, gpos, t);
                             let mut ended_gpe: Option<bool> = None;
@@ -6753,7 +6769,7 @@ impl Game {
                             && !has_touch_edge
                             && !rustudio_engine::mouse_lock::virtual_mouse_frame_buttons().is_empty()
                         {
-                            any_took |= win.gui.input(&ctx, &resp, rect);
+                            any_took |= win.gui.input(&ctx, &resp, gui_rect);
                         }
                         took = any_took;
                     } else {
@@ -6761,7 +6777,7 @@ impl Game {
                             .hover_pos()
                             .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
                             .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
-                        took = win.gui.input(&ctx, &resp, rect) || over_hotbar;
+                        took = win.gui.input(&ctx, &resp, gui_rect) || over_hotbar;
                     }
                     if win.gui.wheel_sunk() {
                         win.pending_wheel_processed = true;
@@ -6769,6 +6785,7 @@ impl Game {
                     win.gui.keyboard(&ctx, &win.doc);
                     win.gui.navigate(&ctx, &win.doc);
                 } else if menu_shown {
+                    win.gui.cancel_active_touches();
                     win.gui.clear_hover();
                     multi_touch.clear();
                     hotbar_touch_slot.clear();
@@ -7047,7 +7064,7 @@ impl Game {
                     .is_some_and(|w| w.touch_tool_latched);
                 if !menu {
                     let make_touch_ptr = |gpos: egui::Pos2| -> crate::play::game::Pointer {
-                        let win_pos = egui::pos2(rect.left() + gpos.x, rect.top() + gpos.y + mech::GUI_TOP_INSET);
+                        let win_pos = egui::pos2(gui_rect.left() + gpos.x, gui_rect.top() + gpos.y + mech::GUI_TOP_INSET);
                         let ray = self.cam.ray(rect, win_pos);
                         crate::play::game::Pointer {
                             origin: ray.origin,
@@ -7146,7 +7163,7 @@ impl Game {
                 let pos = ctx
                     .input(|i| i.pointer.latest_pos())
                     .filter(|p| rect.contains(*p) || !self.touch.fingers().is_empty())
-                    .map(|p| egui::pos2(p.x - rect.left(), p.y - rect.top() - mech::GUI_TOP_INSET));
+                    .map(|p| egui::pos2(p.x - gui_rect.left(), p.y - gui_rect.top() - mech::GUI_TOP_INSET));
                 let (pressed, released) =
                     ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
                 let mut samples = Vec::new();
