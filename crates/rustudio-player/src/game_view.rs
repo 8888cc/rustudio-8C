@@ -5867,6 +5867,9 @@ impl Game {
             scene,
             draw_cache,
             draws_asset_gen,
+            vf_scene,
+            vf_draw_cache,
+            vf_draws_asset_gen,
             lighting,
             highlight_index,
             forcefield_index,
@@ -5883,6 +5886,9 @@ impl Game {
         std::mem::swap(scene, &mut win.scene);
         std::mem::swap(draw_cache, &mut win.draw_cache);
         std::mem::swap(draws_asset_gen, &mut win.draws_asset_gen);
+        std::mem::swap(vf_scene, &mut win.vf_scene);
+        std::mem::swap(vf_draw_cache, &mut win.vf_draw_cache);
+        std::mem::swap(vf_draws_asset_gen, &mut win.vf_draws_asset_gen);
         std::mem::swap(&mut lighting.lights, &mut win.lights);
         std::mem::swap(highlight_index, &mut win.highlight_index);
         std::mem::swap(forcefield_index, &mut win.forcefield_index);
@@ -6274,6 +6280,8 @@ impl Game {
             Some(rustudio_render::quality::Profile::at(3))
         };
         let mut extra_active = false;
+        let mut synced_vf_roots: std::collections::HashSet<Ref> = std::collections::HashSet::new();
+        let mut client_vf_snaps: Vec<(u64, Ref)> = Vec::new();
         let fx_step_dt = self.fixed_dt.unwrap_or(dt);
         if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
             win.effects_accum_dt = (win.effects_accum_dt + fx_step_dt).min(rustudio_core::mech::FX_DT_MAX);
@@ -6313,6 +6321,27 @@ impl Game {
                 if self.scene.has_deferred_sync() {
                     ctx.request_repaint();
                 }
+                // Sync parts inside the ViewportFrames this Client's GUI drew last
+                // frame (plus any pending ViewportFrame:CaptureSnapshotAsync requests
+                // targeting this Client's Document).
+                let mut vf_roots = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_windows.get(idx))
+                    .map(|w| w.gui.viewport_frames().clone())
+                    .unwrap_or_default();
+                for (snap_id, vf) in rustudio_engine::gui::vf_snap_pending() {
+                    if self.doc.dom.get_by_ref(vf).is_some_and(|i| i.class == "ViewportFrame") {
+                        vf_roots.insert(vf);
+                        client_vf_snaps.push((snap_id, vf));
+                    }
+                }
+                self.vf_scene.set_viewport_frames(&self.doc, &vf_roots);
+                self.vf_scene.sync(&mut self.doc);
+                if self.vf_scene.has_deferred_sync() {
+                    ctx.request_repaint();
+                }
+                synced_vf_roots = vf_roots;
                 self.sync_draws();
                 self.scene.terrain_dirty = false;
             }
@@ -6768,6 +6797,32 @@ impl Game {
             }
             let Game { renderer, render_state, play, cam, forcefield_clock, .. } = self;
             if let (Some(r), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) {
+                if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                    let _g = rustudio_core::bench::scope("client_win_vf_render");
+                    let mut reqs = win.gui.vf_requests(&win.doc);
+                    for &(_, vf) in &client_vf_snaps {
+                        let laid = win.gui.vf_size_of(vf);
+                        let size = rustudio_engine::gui::vf_snapshot_size(&win.doc, vf, laid);
+                        if let Some(req) = rustudio_engine::gui::vf_request_for(&win.doc, vf, size) {
+                            reqs.insert(vf, req);
+                        }
+                    }
+                    let had_new_vf_tex = reqs.keys().any(|&vf| r.vf_texture(vf).is_none());
+                    r.render_viewport_frames(rs, &reqs);
+                    win.gui.set_vf_textures(|vf| r.vf_texture(vf));
+                    if had_new_vf_tex || win.gui.viewport_frames().iter().any(|vf| !synced_vf_roots.contains(vf)) {
+                        ctx.request_repaint();
+                    }
+                    for &(snap_id, vf) in &client_vf_snaps {
+                        if !reqs.contains_key(&vf) {
+                            rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        } else if let Some(png) = r.readback_vf_png(rs, vf) {
+                            let uri = format!("rbxtemp://rustudio/vf_snap_{snap_id}.png");
+                            rustudio_core::assets::register_generated(&uri, png);
+                            rustudio_engine::gui::vf_snap_complete(snap_id, uri);
+                        }
+                    }
+                }
                 let empty_batches = Vec::new();
                 let world_batches = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                     Some(w) => &w.gui.world_batches,
@@ -7942,6 +7997,85 @@ mod decal_tests {
             win.pending_touch_input.iter().any(|(e, _)| matches!(e, crate::touch::TouchEvent::Ended { .. })),
             "expected TouchEvent::Ended in pending_touch_input, got {:?}",
             win.pending_touch_input
+        );
+    }
+
+    #[test]
+    fn multi_window_client_viewport_syncs_viewport_frame_parts() {
+        use rbx_dom_weak::{
+            types::{CFrame, Matrix3, UDim, UDim2, Variant, Vector3},
+            InstanceBuilder,
+        };
+        let mut game = crate::game::Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+
+        let mut win = crate::play::ClientWindowState::new(1, "Client".to_string());
+        let root = win.doc.dom.root_ref();
+        let players = win.doc.insert(root, InstanceBuilder::new("Players").with_name("Players"));
+        let player = win.doc.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        win.doc.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(player));
+        let pg = win.doc.insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = win.doc.insert(pg, InstanceBuilder::new("ScreenGui").with_name("SilkMarket"));
+        let vf = win.doc.insert(
+            sg,
+            InstanceBuilder::new("ViewportFrame")
+                .with_name("Lens")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200))),
+        );
+        let cam = win.doc.insert(
+            vf,
+            InstanceBuilder::new("Camera").with_property(
+                "CFrame",
+                CFrame::new(Vector3::new(0.0, 0.0, 10.0), Matrix3::identity()),
+            ),
+        );
+        win.doc.set_prop_live(vf, "CurrentCamera".into(), Variant::Ref(cam));
+        let model = win.doc.insert(vf, InstanceBuilder::new("Model").with_name("Fitting"));
+        let part = win.doc.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Armor")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0)),
+        );
+
+        {
+            let s = game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.focused_client = Some(0);
+            s.client_windows = vec![win];
+        }
+
+        let ctx = egui::Context::default();
+        let started = rustudio_core::time::Instant::now();
+        for t in [1.0, 1.02] {
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert!(
+            win.gui.viewport_frames().contains(&vf),
+            "ClientWindow GUI should track live ViewportFrame {vf:?}"
+        );
+        let synced = win
+            .vf_scene
+            .get(part)
+            .expect("ClientWindow vf_scene should sync Part inside ViewportFrame");
+        assert_eq!(synced.layer, Some(vf), "Part should be assigned to its ViewportFrame layer");
+        assert!(
+            game.vf_scene.get(part).is_none(),
+            "Main viewport vf_scene must stay isolated from ClientWindow ViewportFrames"
         );
     }
 }

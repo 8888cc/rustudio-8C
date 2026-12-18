@@ -886,6 +886,12 @@ pub struct ClientWindowState {
     pub scene: rustudio_render::scene::Scene,
     pub draw_cache: crate::game_view::DrawCache,
     pub draws_asset_gen: u64,
+    /// Per-window ViewportFrame scene + draw cache synced from `win.doc` so
+    /// `ViewportFrame`s in `win.gui` render independently of the main viewport
+    /// and other Client windows.
+    pub vf_scene: rustudio_render::scene::Scene,
+    pub vf_draw_cache: crate::game_view::DrawCache,
+    pub vf_draws_asset_gen: u64,
     pub lights: rustudio_render::lighting::LightCache,
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
     pub forcefield_index: Option<rustudio_core::doc::ClassIndex>,
@@ -952,6 +958,9 @@ impl ClientWindowState {
             scene: rustudio_render::scene::Scene::default(),
             draw_cache: crate::game_view::DrawCache::default(),
             draws_asset_gen: 0,
+            vf_scene: rustudio_render::scene::Scene::viewport_frames(),
+            vf_draw_cache: crate::game_view::DrawCache::default(),
+            vf_draws_asset_gen: 0,
             lights: rustudio_render::lighting::LightCache::default(),
             highlight_index: None,
             forcefield_index: None,

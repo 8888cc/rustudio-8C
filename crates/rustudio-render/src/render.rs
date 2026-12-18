@@ -1154,7 +1154,34 @@ pub mod gpu_check {
             background: [0.0, 0.0, 0.0, 1.0],
         };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
-        assert!(r.vf_texture(layer).is_some(), "the ViewportFrame was not drawn");
+        let main_vf_tex = r.vf_texture(layer).expect("the ViewportFrame was not drawn");
+        // Detached PlayClient extra viewports keep isolated ViewportFrame layers and
+        // targets so multiple clients and the main viewport never collide on Refs.
+        r.begin_extra_viewport(&rs.device, 1);
+        assert!(
+            r.vf_texture(layer).is_none(),
+            "extra viewport must not observe main viewport's ViewportFrame target"
+        );
+        r.render(&rs, [160, 90], &frame);
+        let client_part = Ref::new();
+        r.set_layer(client_part, Some(layer));
+        r.set_item(client_part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
+        let client_vf_tex = r.vf_texture(layer).expect("extra viewport ViewportFrame was not drawn");
+        assert_ne!(client_vf_tex.0, main_vf_tex.0, "extra viewport must allocate its own ViewportFrame texture");
+        r.finish_frame(&rs);
+        r.end_extra_viewport(1);
+        assert_eq!(
+            r.vf_texture(layer),
+            Some(main_vf_tex),
+            "ending extra viewport must restore main viewport's ViewportFrame target"
+        );
+        r.drop_extra_viewport(&rs, 1);
+        assert_eq!(
+            r.vf_texture(layer),
+            Some(main_vf_tex),
+            "dropping extra viewport must keep main viewport's ViewportFrame target intact"
+        );
         // The passes made on first use by a scene that has them.
         // (a device that cannot sample multisampled textures never builds 4x)
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };
@@ -6213,6 +6240,7 @@ struct ExtraViewportTarget {
     texture_id: Option<egui::TextureId>,
     postfx_targets: Option<crate::postfx::PostFxTargets>,
     scene: Option<ExtraViewportScene>,
+    vf: vf::ViewportFrameSlot,
 }
 
 /// Per-window 3D scene draw state for detached Client windows in multi-window
@@ -8675,7 +8703,12 @@ impl Renderer {
         let terrain_water_bytes = self.terrain_water_bytes();
         let terrain_grass_bytes: u64 = self.terrain_grass.values().map(|c| c.vbuf.size()).sum();
         let inst_bytes = self.instance_buf.size() + self.static_buf.size();
-        let (vf_cnt, vf_bytes) = self.vf.target_memory();
+        let (mut vf_cnt, mut vf_bytes) = self.vf.target_memory();
+        for ev in self.extra_viewports.values() {
+            let (c, b) = ev.vf.target_memory();
+            vf_cnt += c;
+            vf_bytes += b;
+        }
         let res = self.target.as_ref().map_or([0, 0], |t| t.size);
         let st = &self.stats;
         format!(
@@ -10137,6 +10170,7 @@ impl Renderer {
         std::mem::swap(&mut self.target, &mut entry.target);
         std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
         self.postfx.swap_targets(&mut entry.postfx_targets);
+        self.vf.swap_slot(&mut entry.vf);
         std::mem::swap(&mut self.static_buf, &mut scene.static_buf);
         std::mem::swap(&mut self.static_cap, &mut scene.static_cap);
         std::mem::swap(&mut self.items, &mut scene.items);
@@ -10157,6 +10191,7 @@ impl Renderer {
             std::mem::swap(&mut self.target, &mut entry.target);
             std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
             self.postfx.swap_targets(&mut entry.postfx_targets);
+            self.vf.swap_slot(&mut entry.vf);
             if let Some(scene) = entry.scene.as_mut() {
                 std::mem::swap(&mut self.static_buf, &mut scene.static_buf);
                 std::mem::swap(&mut self.static_cap, &mut scene.static_cap);
@@ -10198,8 +10233,12 @@ impl Renderer {
         if self.extra_viewports.is_empty() {
             return;
         }
+        let mut drained: Vec<ExtraViewportTarget> = self.extra_viewports.drain().map(|(_, d)| d).collect();
+        for d in &mut drained {
+            d.vf.clear_all(rs);
+        }
         let mut egui_renderer = rs.renderer.write();
-        for (_, d) in self.extra_viewports.drain() {
+        for d in drained {
             if let Some(id) = d.texture_id {
                 egui_renderer.free_texture(&id);
             }
@@ -10208,7 +10247,8 @@ impl Renderer {
 
     /// Frees one disconnected Client window's render target and egui texture.
     pub fn drop_extra_viewport(&mut self, rs: &egui_wgpu::RenderState, slot: u64) {
-        if let Some(d) = self.extra_viewports.remove(&slot) {
+        if let Some(mut d) = self.extra_viewports.remove(&slot) {
+            d.vf.clear_all(rs);
             if let Some(id) = d.texture_id {
                 rs.renderer.write().free_texture(&id);
             }
@@ -14404,6 +14444,9 @@ impl Renderer {
         crate::render_thread::wait();
         self.clear_layered_items();
         self.vf.clear_all(rs);
+        for ev in self.extra_viewports.values_mut() {
+            ev.vf.clear_all(rs);
+        }
         self.reset_place_gpu_resources(&rs.device, &rs.queue);
     }
 

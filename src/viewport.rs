@@ -2859,7 +2859,12 @@ impl Editor {
                 self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf));
                 for &(snap_id, vf) in &vf_snaps {
                     if !extra.contains_key(&vf) {
-                        rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        let in_client_win = self.game.play.as_ref().is_some_and(|s| {
+                            s.client_windows.iter().any(|w| w.doc.dom.get_by_ref(vf).is_some())
+                        });
+                        if !in_client_win {
+                            rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        }
                     } else if let Some(png) = r.readback_vf_png(rs, vf) {
                         let uri = format!("rbxtemp://rustudio/vf_snap_{snap_id}.png");
                         rustudio_core::assets::register_generated(&uri, png);

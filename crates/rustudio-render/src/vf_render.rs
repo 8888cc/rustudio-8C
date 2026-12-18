@@ -163,7 +163,59 @@ const BLIT: &str = r#"
 }
 "#;
 
+/// Per-viewport ViewportFrame scene and target state swapped for detached
+/// Client windows (`Renderer::begin_extra_viewport` / `end_extra_viewport`).
+/// Compiled blit pipeline (`Layers::blit`) and `globals_gen` stay shared on
+/// `Renderer` so extra viewports reuse the pipeline and observe `rebind_globals`.
+#[derive(Default)]
+pub(super) struct ViewportFrameSlot {
+    layer_of: HashMap<Ref, Ref>,
+    items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
+    gen: HashMap<Ref, u64>,
+    targets: HashMap<Ref, Target>,
+    base: Option<Globals>,
+}
+
+impl ViewportFrameSlot {
+    pub(super) fn target_memory(&self) -> (usize, u64) {
+        let bytes: u64 = self
+            .targets
+            .values()
+            .map(|t| u64::from(t.size[0]) * u64::from(t.size[1]) * 16)
+            .sum();
+        (self.targets.len(), bytes)
+    }
+
+    pub(super) fn clear_all(&mut self, rs: &egui_wgpu::RenderState) {
+        let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t.id).collect();
+        if !gone.is_empty() {
+            let mut egui_r = rs.renderer.write();
+            for id in &gone {
+                egui_r.free_texture(id);
+            }
+            drop(egui_r);
+            for id in gone {
+                crate::world_gui::unregister_native(id);
+            }
+        }
+        self.layer_of.clear();
+        self.items.clear();
+        self.gen.clear();
+        self.base = None;
+    }
+}
+
 impl Layers {
+    /// Swaps per-viewport ViewportFrame items/targets/globals with a detached
+    /// Client window slot while keeping shared `blit` and `globals_gen`.
+    pub(super) fn swap_slot(&mut self, slot: &mut ViewportFrameSlot) {
+        std::mem::swap(&mut self.layer_of, &mut slot.layer_of);
+        std::mem::swap(&mut self.items, &mut slot.items);
+        std::mem::swap(&mut self.gen, &mut slot.gen);
+        std::mem::swap(&mut self.targets, &mut slot.targets);
+        std::mem::swap(&mut self.base, &mut slot.base);
+    }
+
     /// (live ViewportFrame target count, estimated GPU bytes across their targets).
     pub(super) fn target_memory(&self) -> (usize, u64) {
         let bytes: u64 = self
