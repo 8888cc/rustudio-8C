@@ -1965,46 +1965,10 @@ impl Walk<'_, '_> {
                     });
                     FlexItemMeta { gr, sr, ila, min_main: mn_m, max_main: mx_m, min_cross: mn_c, max_cross: mx_c, aspect }
                 }).collect();
-                // An item that grows or shrinks along a row and grows on Y is as tall as it
-                // is at the width it flexes to, before the lines and their heights are worked out.
-                if !vertical && !wraps {
-                    let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
-                    let free = room_main - used;
-                    if free > 0.0 {
-                        let gsum: f32 = flex_items.iter().map(|f| f.gr).sum();
-                        if gsum > 0.0 {
-                            for (i, k) in order.iter().enumerate() {
-                                let fi = &flex_items[i];
-                                if fi.gr > 0.0 && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
-                                    let w = (sizes[i].x + free * fi.gr / gsum).clamp(fi.min_main, fi.max_main);
-                                    sizes[i].y = if reading {
-                                        Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
-                                    } else {
-                                        Sizer::new(d, &mut *self).height_at_width(*k, w, content, scale, 0)
-                                    };
-                                }
-                            }
-                        }
-                    } else if free < 0.0 {
-                        let wsum: f32 = flex_items.iter().enumerate().map(|(i, f)| sizes[i].x * f.sr).sum();
-                        if wsum > 0.0 {
-                            for (i, k) in order.iter().enumerate() {
-                                let fi = &flex_items[i];
-                                if fi.sr > 0.0 && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
-                                    let w = (sizes[i].x + free * (sizes[i].x * fi.sr) / wsum).clamp(fi.min_main, fi.max_main);
-                                    sizes[i].y = if reading {
-                                        Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
-                                    } else {
-                                        Sizer::new(d, &mut *self).height_at_width(*k, w, content, scale, 0)
-                                    };
-                                }
-                            }
-                        }
-                    }
-                }
                 let lines = list_lines(&sizes, vertical, wraps, room_main, gap);
                 // First pass per line: flex items along the main axis (and update
-                // cross sizes for aspect-ratio-constrained items so line heights are exact).
+                // cross sizes for aspect-ratio-constrained or AutomaticSize Y items
+                // so line heights are exact).
                 let mut line_main_sizes: Vec<Vec<f32>> = Vec::with_capacity(lines.len());
                 let mut line_across_vec: Vec<f32> = Vec::with_capacity(lines.len());
                 let mut line_min_cross: Vec<f32> = Vec::with_capacity(lines.len());
@@ -2118,6 +2082,11 @@ impl Walk<'_, '_> {
                         } else {
                             sizes[i].x = main_sizes[j];
                         }
+                        if (main_sizes[j] - old_m).abs() > 1e-3 {
+                            // Clear any pre-flex `auto_bases` entry recorded at the item's
+                            // unflexed width so its children lay out against the flexed box.
+                            self.gui.auto_bases.remove(&order[i]);
+                        }
                         if let Some((ratio, _, _)) = flex_items[i].aspect {
                             if (main_sizes[j] - old_m).abs() > 1e-3 {
                                 let derived_c = if vertical {
@@ -2132,6 +2101,15 @@ impl Walk<'_, '_> {
                                     sizes[i].y = derived_c;
                                 }
                             }
+                        } else if !vertical
+                            && (main_sizes[j] - old_m).abs() > 1e-3
+                            && enum_u32(eff_prop(d, order[i], "AutomaticSize")).unwrap_or(0) & 2 != 0
+                        {
+                            sizes[i].y = if reading {
+                                Sizer::new(d, super::FaceText).height_at_width(order[i], main_sizes[j], content, scale, 0)
+                            } else {
+                                Sizer::new(d, &mut *self).height_at_width(order[i], main_sizes[j], content, scale, 0)
+                            };
                         }
                         let item_c = if vertical { sizes[i].x } else { sizes[i].y };
                         across = across.max(item_c);
@@ -2784,6 +2762,9 @@ impl<M: AutoText> Sizer<'_, M> {
                 inner.width()
             };
             let gap = p[0] * main_basis + p[1] * scale;
+            let mut kids = kids;
+            let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
+            sort_layout_order(d, lay, sort_order, &mut kids);
             // (growing with room to grow into, its items size against that
             // room, `list_item_in_room`)
             let in_room = (auto & 1 != 0 && kid_room.x.is_finite()) || (auto & 2 != 0 && kid_room.y.is_finite());
@@ -2791,32 +2772,42 @@ impl<M: AutoText> Sizer<'_, M> {
                 .iter()
                 .map(|k| {
                     let s = if in_room {
-                        self.list_item_in_room(*k, inner, kid_room, scale, auto, depth + 1)
+                        self.list_item_in_room(*k, inner, kid_room, scale, auto, vertical, depth + 1)
                     } else {
                         self.auto_child_size(*k, inner, kid_room, scale, auto, depth + 1)
                     };
                     self.constraint_held(*k, s, scale, auto, depth + 1)
                 })
                 .collect();
-            // A wrapping list breaks at the fill axis' extent — unless that
-            // axis is the one growing (nothing to wrap at: one line).
+            // A wrapping list breaks at the fill axis' extent — or at its
+            // available room (`kid_room`) when the fill axis itself is growing.
             let main_auto = if vertical { auto & 2 != 0 } else { auto & 1 != 0 };
             let room = if vertical { inner.height() } else { inner.width() };
-            let wraps = boolp(d, lay, "Wraps", false) && !main_auto;
-            // A row that isn't growing on X fills its width as `place_children`
-            // lays it out: the items that flex wider are as tall as they are
-            // at their new width.
-            // An automatic row measures against its available width in
-            // list_item_in_room. Only shrink overflowing items in that pass.
-            if !vertical && !wraps {
-                let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * kids.len().saturating_sub(1) as f32;
-                let width = if main_auto { kid_room.x } else { room };
-                if !main_auto || (width > 0.0 && used > width) {
-                    let fill = enum_u32(eff_prop(d, lay, "HorizontalFlex")) == Some(1);
-                    self.flex_heights(&kids, &mut sizes, inner, width - used, fill, scale, depth + 1);
+            let wraps = boolp(d, lay, "Wraps", false);
+            let wrap_room = if main_auto {
+                if vertical { kid_room.y } else { kid_room.x }
+            } else {
+                room
+            };
+            let mut lines = list_lines(&sizes, vertical, wraps, wrap_room, gap);
+            // A horizontal list splits into lines first, then flexes each line
+            // and pushes flexed widths down to AutomaticSize Y items before
+            // computing line heights (regardless of Wraps).
+            // An automatic row only shrinks overflowing lines (`canGrow = !main_auto`).
+            if !vertical {
+                let width = wrap_room;
+                let fill = enum_u32(eff_prop(d, lay, "HorizontalFlex")) == Some(1);
+                for line in &mut lines {
+                    let used = line.along;
+                    if !main_auto || (width.is_finite() && width > 0.0 && used > width) {
+                        let range = line.items.clone();
+                        self.flex_heights(&kids[range.clone()], &mut sizes[range.clone()], inner, width - used, fill, scale, depth + 1);
+                        let n = range.len();
+                        line.along = sizes[range.clone()].iter().map(|s| s.x).sum::<f32>() + gap * n.saturating_sub(1) as f32;
+                        line.across = sizes[range].iter().map(|s| s.y).fold(0.0f32, f32::max);
+                    }
                 }
             }
-            let lines = list_lines(&sizes, vertical, wraps, room, gap);
             let along = lines.iter().map(|l| l.along).fold(0.0f32, f32::max);
             let across = lines.iter().map(|l| l.across).sum::<f32>() + gap * lines.len().saturating_sub(1) as f32;
             let e = if vertical {
@@ -2991,7 +2982,7 @@ impl<M: AutoText> Sizer<'_, M> {
                         if grows & 2 != 0 && kid_room.y.is_finite() { kid_room.y } else { inner.height() },
                     );
                     let boxed = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, deep), scale, depth + 1, 0, deep).max(egui::Vec2::ZERO);
-                    let held = self.held_extent(k, boxed, scale, depth + 1);
+                    let held = self.held_extent(k, boxed, scale, grows, depth + 1);
                     let sz = udim2(d, k, "Size");
                     if grows & 1 != 0 {
                         s.x = if sz[0] != 0.0 { held.x } else { boxed.x.max(held.x) };
@@ -3078,7 +3069,7 @@ impl<M: AutoText> Sizer<'_, M> {
     /// r-interface project measured): (0.8, 0.8) frames three deep holding a
     /// (1, 1) frame count 0.8⁴ of the room; a 60 x 60 frame with 10 px of
     /// padding holding a (1, 1) frame counts 10 + 60 + 10.
-    fn held_extent(&mut self, k: Ref, boxed: egui::Vec2, scale: f32, depth: usize) -> egui::Vec2 {
+    fn held_extent(&mut self, k: Ref, boxed: egui::Vec2, scale: f32, axes: u32, depth: usize) -> egui::Vec2 {
         let d = self.d;
         let pad = child_of_class(d, k, "UIPadding");
         let off = |name: &str| pad.map_or(0.0, |p| udim(d, p, name)[1] * scale);
@@ -3100,11 +3091,47 @@ impl<M: AutoText> Sizer<'_, M> {
             let corner = near + egui::vec2(p[0] * content.x + p[1] * scale - anchor[0] * s.x, p[2] * content.y + p[3] * scale - anchor[1] * s.y);
             let s = self.constraint_held(c, s, scale, 3, depth);
             let mut reach = corner + s;
-            if holds && depth < 24 && plain_holder(d, c) {
-                let inside = corner + self.held_extent(c, s, scale, depth + 1);
-                let csize = udim2(d, c, "Size");
-                reach.x = if csize[0] != 0.0 { inside.x } else { reach.x.max(inside.x) };
-                reach.y = if csize[2] != 0.0 { inside.y } else { reach.y.max(inside.y) };
+            if holds && depth < 24 {
+                if plain_holder(d, c) {
+                    let inside = corner + self.held_extent(c, s, scale, axes, depth + 1);
+                    let csize = udim2(d, c, "Size");
+                    reach.x = if csize[0] != 0.0 { inside.x } else { reach.x.max(inside.x) };
+                    reach.y = if csize[2] != 0.0 { inside.y } else { reach.y.max(inside.y) };
+                } else if enum_u32(eff_prop(d, c, "AutomaticSize")).unwrap_or(0) == 0
+                    && ["UIListLayout", "UIGridLayout", "UITableLayout"].iter().any(|l| child_of_class(d, c, l).is_some())
+                    && d.class_of(c).as_deref() != Some("ScrollingFrame")
+                {
+                    // A non-automatic layout container sized by Scale on a growing
+                    // axis reports its layout content extent rather than
+                    // Scale * parentRoom.
+                    let csize = udim2(d, c, "Size");
+                    let gx = axes & 1 != 0 && csize[0] != 0.0;
+                    let gy = axes & 2 != 0 && csize[2] != 0.0;
+                    if gx || gy {
+                        let c_axes = (gx as u32) | ((gy as u32) << 1);
+                        let base = egui::vec2(
+                            if gx { (csize[1] * scale).max(0.0) } else { s.x },
+                            if gy { (csize[3] * scale).max(0.0) } else { s.y },
+                        );
+                        let ui_scale = child_of_class(d, c, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
+                        let mut c_sz = self.content_size_in(c, base, scale, c_axes, depth + 1, content) * ui_scale;
+                        if let Some(sc) = child_of_class(d, c, "UISizeConstraint") {
+                            let min = vec2(d, sc, "MinSize", [0.0, 0.0]);
+                            let max = vec2(d, sc, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+                            if min[0] <= max[0] && min[1] <= max[1] {
+                                c_sz.x = c_sz.x.clamp(constraint_bound(min[0], scale * ui_scale), constraint_bound(max[0], scale * ui_scale));
+                                c_sz.y = c_sz.y.clamp(constraint_bound(min[1], scale * ui_scale), constraint_bound(max[1], scale * ui_scale));
+                            }
+                        }
+                        let c_sz = c_sz.max(base * ui_scale);
+                        if gx {
+                            reach.x = near.x + p[0] * content.x + p[1] * scale + c_sz.x * (1.0 - anchor[0]);
+                        }
+                        if gy {
+                            reach.y = near.y + p[2] * content.y + p[3] * scale + c_sz.y * (1.0 - anchor[1]);
+                        }
+                    }
+                }
             }
             end = Some(end.map_or(reach, |e| e.max(reach)));
         }
@@ -3121,13 +3148,41 @@ impl<M: AutoText> Sizer<'_, M> {
     /// sizes, credit the Anime-Vanguards r-interface project): a (0.5, 0)
     /// label in an AutomaticSize X list frame with 290 px to grow into makes
     /// it 145 wide and is 72.5 there; AutomaticSize X, it stays 145.
-    fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
+    ///
+    /// On the cross axis, leaf items resolve Scale against `room`, while
+    /// non-leaf containers (`holds`) report their content extent rather than
+    /// resolving Scale.cross against `room.cross`.
+    #[allow(clippy::too_many_arguments)]
+    fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, vertical: bool, depth: usize) -> egui::Vec2 {
         let d = self.d;
+        let holds = children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
+        let cross_auto = if vertical { auto & 1 != 0 } else { auto & 2 != 0 };
+        let use_room_x = auto & 1 != 0 && room.x.is_finite() && (!vertical || !holds);
+        let use_room_y = auto & 2 != 0 && room.y.is_finite() && (vertical || !holds);
         let basis = egui::vec2(
-            if auto & 1 != 0 && room.x.is_finite() { room.x } else { inner.width() },
-            if auto & 2 != 0 && room.y.is_finite() { room.y } else { inner.height() },
+            if use_room_x { room.x } else { inner.width() },
+            if use_room_y { room.y } else { inner.height() },
         );
-        let mut s = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, basis).max(egui::Vec2::ZERO);
+        let room_in = egui::vec2(
+            if auto & 1 != 0 && room.x.is_finite() { room.x.max(inner.width()) } else { inner.width() },
+            if auto & 2 != 0 && room.y.is_finite() { room.y.max(inner.height()) } else { inner.height() },
+        );
+        let mut s = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, room_in).max(egui::Vec2::ZERO);
+        if holds && cross_auto && depth < 24 && d.class_of(k).as_deref() != Some("ScrollingFrame") && child_of_class(d, k, "UISizeConstraint").is_none() {
+            let sz = udim2(d, k, "Size");
+            let cross_axis = if vertical { 1u32 } else { 2u32 };
+            let cross_sc = if vertical { sz[0] } else { sz[2] };
+            let k_auto = enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0);
+            if cross_sc != 0.0 && k_auto & cross_axis == 0 {
+                let ui_scale = child_of_class(d, k, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
+                let c = self.content_size_in(k, s, scale, cross_axis, depth, room) * ui_scale;
+                if vertical {
+                    s.x = s.x.max(c.x);
+                } else {
+                    s.y = s.y.max(c.y);
+                }
+            }
+        }
         if auto & 1 == 0 || !room.x.is_finite() || !d.class_of(k).is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton" | "TextBox")) {
             // (measured again on Y alone, it keeps what the measure on X gave it)
             return with_carry(s, self.m.carried(k));
@@ -3826,19 +3881,20 @@ impl Walk<'_, '_> {
         });
         let own_scale = child_of_class(d, r, "UIScale").map_or(1.0, |s| num(d, s, "Scale", 1.0));
         let total_scale = dn.scale * own_scale;
-        let mut signed = local_size.map_or_else(|| self.own_size_signed(r, parent, dn.scale, 0), |size| size * total_scale);
-        // (a text child its AutomaticSize X parent measured keeps the height
-        // that measure gave it, `Sizer::text_child_extent`)
-        if let Some(&carry) = self.gui.carries.get(&r) {
-            signed = with_carry(signed, carry);
-        }
         // Normalize negative Size axes for painting and hit-testing (e.g.
         // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
         // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
         let (rect, abs_min, abs_size) = match laid {
-            // Layouts own both position and size (UIGridLayout overrides Size).
+            // Layouts own both position and size (UIGridLayout overrides Size);
+            // skip `own_size_signed` so we don't re-record stale unflexed `auto_bases`.
             Some(l) => (l, l.min, self.gui.laid_sizes.remove(&r).unwrap_or(l.size())),
             None => {
+                let mut signed = local_size.map_or_else(|| self.own_size_signed(r, parent, dn.scale, 0), |size| size * total_scale);
+                // (a text child its AutomaticSize X parent measured keeps the height
+                // that measure gave it, `Sizer::text_child_extent`)
+                if let Some(&carry) = self.gui.carries.get(&r) {
+                    signed = with_carry(signed, carry);
+                }
                 let p = udim2(d, r, "Position");
                 let anchor = anchor_point(d, r);
                 let at = if let Some(basis) = local {
@@ -8573,6 +8629,286 @@ mod layout_tests {
             // Title is centered at x=150 inside the 300 px popup: pos.x = 40 - 20 = 20, width = 260 -> center = 150.
             let tl = b(title_lbl);
             assert!((tl.pos[0] + tl.size[0] * 0.5 - 150.0).abs() < 0.5, "title_lbl={:?}", tl);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Report tab regression:
+    /// 1. A non-leaf child with Scale.Y=1 in a horizontal AutomaticSize.Y list
+    ///    reports its own content height rather than resolving Scale.Y against
+    ///    parent room height (`ReportTypeSelector` -> `Container`).
+    /// 2. A plain `Size=(1,0,1,0)` wrapper holding a `Size=(1,0,1,0)` UIListLayout
+    ///    frame inside an AutomaticSize.Y container reports the inner list's
+    ///    content height rather than `1.0 * parent_room.y` (`MenuItemsContainer`).
+    #[test]
+    fn report_tab_scale_cross_and_nested_list_do_not_inflate_auto_y() {
+        for &parent_h in &[580.0f32, 2000.0f32] {
+            let mut doc = Document::new_place();
+            let root = doc.dom.root_ref();
+            let page = doc.dom.insert(
+                root,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 800), UDim::new(0.0, parent_h as i32))),
+            );
+            // 1. ReportTypeSelector: Horizontal UIListLayout, AutomaticSize=Y
+            let rts = doc.dom.insert(
+                page,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            doc.dom.insert(
+                rts,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(0)),
+            );
+            doc.dom.insert(
+                rts,
+                InstanceBuilder::new("TextLabel")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 412), UDim::new(0.0, 42)))
+                    .with_property("Text", "Experience or Person?"),
+            );
+            let rts_container = doc.dom.insert(
+                rts,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 320), UDim::new(1.0, 0))),
+            );
+            doc.dom.insert(
+                rts_container,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(0)),
+            );
+            doc.dom.insert(
+                rts_container,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 256), UDim::new(0.0, 33))),
+            );
+
+            // 2. MenuItemsContainer (Auto=Y, plain) -> MenuItems1 (1,0,1,0 plain) -> MenuItems2 (1,0,1,0 Vertical UIListLayout)
+            let mic = doc.dom.insert(
+                page,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            let mi1 = doc.dom.insert(
+                mic,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+            );
+            let mi2 = doc.dom.insert(
+                mi1,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+            );
+            doc.dom.insert(
+                mi2,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1)),
+            );
+            for h in [50, 60, 74] {
+                doc.dom.insert(
+                    mi2,
+                    InstanceBuilder::new("Frame")
+                        .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, h))),
+                );
+            }
+
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, parent_h));
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+                assert!((b(rts).size[1] - 42.0).abs() < 0.5, "parent_h={parent_h} rts={:?}", b(rts).size);
+                assert!((b(rts_container).size[1] - 42.0).abs() < 0.5, "parent_h={parent_h} rts_container={:?}", b(rts_container).size);
+                assert!((b(mic).size[1] - 184.0).abs() < 0.5, "parent_h={parent_h} mic={:?}", b(mic).size);
+                assert!((b(mi1).size[1] - 184.0).abs() < 0.5, "parent_h={parent_h} mi1={:?}", b(mi1).size);
+                assert!((b(mi2).size[1] - 184.0).abs() < 0.5, "parent_h={parent_h} mi2={:?}", b(mi2).size);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    /// Help tab ControlActionRow regression: a horizontal `Wraps=true,
+    /// HorizontalFlex=Fill, AutomaticSize=Y` row flexes its
+    /// `Size=(0,0,0,0), AutomaticSize=Y` children per line and re-measures
+    /// their AutomaticSize.Y height at their flexed widths instead of keeping
+    /// 0-px character-wrapped heights (~200 px).
+    #[test]
+    fn wrapping_flex_fill_row_remeasures_auto_y_children_at_flexed_width() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let col = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 261), UDim::new(0.0, 500))),
+        );
+        let row = doc.dom.insert(
+            col,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            row,
+            InstanceBuilder::new("UIPadding")
+                .with_property("PaddingLeft", UDim::new(0.0, 8))
+                .with_property("PaddingRight", UDim::new(0.0, 8))
+                .with_property("PaddingTop", UDim::new(0.0, 8))
+                .with_property("PaddingBottom", UDim::new(0.0, 8)),
+        );
+        doc.dom.insert(
+            row,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("Wraps", true)
+                .with_property("HorizontalFlex", Enum::from_u32(1))
+                .with_property("Padding", UDim::new(0.0, 8)),
+        );
+        let make_col = |doc: &mut Document, text: &str| {
+            let c = doc.dom.insert(
+                row,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            doc.dom.insert(c, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(1)));
+            doc.dom.insert(
+                c,
+                InstanceBuilder::new("TextLabel")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(3))
+                    .with_property("Font", Enum::from_u32(3))
+                    .with_property("Text", text)
+                    .with_property("TextSize", 14.0f32)
+                    .with_property("TextWrapped", true),
+            );
+            c
+        };
+        let action_col = make_col(&mut doc, "Move forward");
+        // InputLabelContainer holds a nested wrapping auto-xy row ("W" + "/Up arrow"):
+        // must lay out against the flexed 118.5 px width, not a stale 0 px auto_bases.
+        let input_col = doc.dom.insert(
+            row,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(input_col, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(1)));
+        let input_label = doc.dom.insert(
+            input_col,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(3)),
+        );
+        doc.dom.insert(
+            input_label,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("Wraps", true),
+        );
+        for part in ["W", "/Up arrow"] {
+            let wrap = doc.dom.insert(
+                input_label,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(3)),
+            );
+            doc.dom.insert(
+                wrap,
+                InstanceBuilder::new("TextLabel")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(3))
+                    .with_property("Font", Enum::from_u32(3))
+                    .with_property("Text", part)
+                    .with_property("TextSize", 14.0f32)
+                    .with_property("TextWrapped", true),
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(261.0, 500.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(col, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+            let (rb, ab, ib, ilb) = (b(row), b(action_col), b(input_col), b(input_label));
+            // 261 - 16 padding - 8 gap = 237 -> 118.5 px each, single line tall (~15-18 px).
+            assert!((ab.size[0] - 118.5).abs() < 1.0, "action_col={:?}", ab.size);
+            assert!((ib.size[0] - 118.5).abs() < 1.0, "input_col={:?}", ib.size);
+            assert!(ab.size[1] < 28.0 && ab.size[1] >= 14.0, "action_col should be single-line tall: {:?}", ab.size);
+            assert!(ib.size[1] < 28.0 && ib.size[1] >= 14.0, "input_col should be single-line tall: {:?}", ib.size);
+            assert!(ilb.size[0] > 40.0 && ilb.size[1] < 28.0, "input_label should stay single-line horizontal: {:?}", ilb.size);
+            assert!(rb.size[1] < 45.0 && rb.size[1] >= 30.0, "row should be compact (~33 px): {:?}", rb.size);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Help tab KeyboardHelpPage regression: a vertical `Wraps=true,
+    /// AutomaticSize=Y` list wraps into multiple columns at its available
+    /// height, sorting children by `SortOrder` before wrapping.
+    #[test]
+    fn vertical_wrapping_auto_y_list_wraps_at_available_height_in_layout_order() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let viewport = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 800), UDim::new(0.0, 580))),
+        );
+        let page = doc.dom.insert(
+            viewport,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            page,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(1))
+                .with_property("Wraps", true)
+                .with_property("SortOrder", Enum::from_u32(2)),
+        );
+        // Inserted out of LayoutOrder (matches Help.Page DOM order: 1, 2, 5, 4, 3).
+        let mut add_group = |lo: i32, h: i32| {
+            doc.dom.insert(
+                page,
+                InstanceBuilder::new("Frame")
+                    .with_property("LayoutOrder", lo)
+                    .with_property("Size", UDim2::new(UDim::new(1.0 / 3.0, -1), UDim::new(0.0, h))),
+            )
+        };
+        let g1 = add_group(1, 210);
+        let g2 = add_group(2, 140);
+        let g5 = add_group(5, 175);
+        let g4 = add_group(4, 280);
+        let g3 = add_group(3, 140);
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 580.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(viewport, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+            // Column 1: g1(210) + g2(140) + g3(140) = 490 <= 580; Column 2: g4(280) + g5(175) = 455 <= 580.
+            assert!((b(page).size[1] - 490.0).abs() < 0.5, "page={:?}", b(page).size);
+            assert!(b(g1).pos[0].abs() < 0.5 && b(g2).pos[0].abs() < 0.5 && b(g3).pos[0].abs() < 0.5, "col1 x: {:?} {:?} {:?}", b(g1).pos, b(g2).pos, b(g3).pos);
+            let col2_x = 800.0 / 3.0 - 1.0;
+            assert!((b(g4).pos[0] - col2_x).abs() < 1.0 && b(g4).pos[1].abs() < 0.5, "g4={:?}", b(g4).pos);
+            assert!((b(g5).pos[0] - col2_x).abs() < 1.0 && (b(g5).pos[1] - 280.0).abs() < 0.5, "g5={:?}", b(g5).pos);
         });
         out.textures_delta.clear();
     }
