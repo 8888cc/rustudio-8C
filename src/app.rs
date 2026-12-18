@@ -7764,11 +7764,19 @@ impl RustudioApp {
         // No editor shortcut pass: all ordinary keys belong to the game.
         ed.game_keys(ctx);
         self.watchdog.stage("scene synchronization", "fullscreen viewport");
+        ed.ui.play_client_frame_dt = dt;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
-                ed.immersive_viewport_ui(ui);
+                // Multi-client Play: the root view is the Server; the focused
+                // Client lives in a dock tab that is not drawn here.
+                match ed.game.focused_play_client().filter(|_| ed.game.is_multi_window()) {
+                    Some(idx) => ed.game.render_client_window_opts(
+                        ui, idx, ed.harness.run.started, ed.ui.play_client_frame_dt, true, true,
+                    ),
+                    None => ed.immersive_viewport_ui(ui),
+                }
             });
         ed.fullscreen_hint(ctx);
         ed.user_screenshot_tick(ctx);

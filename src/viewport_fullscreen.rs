@@ -136,7 +136,8 @@ impl Editor {
         let active = self.viewport_fullscreen.hiding_chrome();
         let enabled = supported() && !self.start.visible && !self.harness.run.no_ui
             && !self.plugin_bar.shortcuts.open;
-        let captured = active && self.game.play_game_input();
+        let captured = active
+            && (self.game.play_game_input() || (self.game.is_multi_window() && self.game.focused_play_client().is_some()));
         let bindings = if enabled {
             let mut keys = self.ui.shortcuts.global_bindings().to_vec();
             keys.extend_from_slice(self.ui.shortcuts.non_global_bindings());
