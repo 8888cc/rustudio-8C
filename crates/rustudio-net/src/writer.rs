@@ -49,7 +49,13 @@ pub const ADJUSTED_MTU: usize = 1000;
 pub const COMPRESS_MIN_BYTES: usize = 256;
 
 /// Maximum `0x83` packet size eligible for `0xa9` LZ4 compression.
-pub const COMPRESS_MAX_BYTES: usize = 1 << 20;
+///
+/// Team Create servers reject any `0xa9` frame whose uncompressed length reaches
+/// 10,000 bytes, closing the session with disconnect code `0x104` ("Error while
+/// receiving data"). Capping at 9,900 bytes keeps every outgoing `0xa9` frame
+/// strictly below the server limit while larger `0x83` packets (such as large
+/// script diff operations) go out uncompressed.
+pub const COMPRESS_MAX_BYTES: usize = 9_900;
 
 /// [`property`], with this connection's [`SharedSent`].
 pub fn property_with(
@@ -2637,6 +2643,20 @@ mod tests {
             noisy.push((x & 0xff) as u8);
         }
         assert!(compress_packet(&noisy).is_none());
+
+        // Packets at or above the 10,000-byte server decompression limit must
+        // stay uncompressed so Team Create never rejects them with 0x104.
+        let mut at_cap = vec![b'a'; COMPRESS_MAX_BYTES];
+        at_cap[0] = crate::replicator::packet_id::DATA;
+        assert!(compress_packet(&at_cap).is_some());
+
+        let mut over_cap = vec![b'a'; COMPRESS_MAX_BYTES + 1];
+        over_cap[0] = crate::replicator::packet_id::DATA;
+        assert!(compress_packet(&over_cap).is_none());
+
+        let mut large_atomic_op = vec![b'a'; 25_508];
+        large_atomic_op[0] = crate::replicator::packet_id::DATA;
+        assert!(compress_packet(&large_atomic_op).is_none());
     }
 
     #[test]
