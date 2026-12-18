@@ -1843,7 +1843,7 @@ impl Guest {
                         match op {
                             RepOp::Moved(sr) => {
                                 let Some(&cr) = map.s2c.get(sr) else { continue };
-                                if Self::is_interpolatable_root(cd, cr) {
+                                if Self::is_unanchored_part(cd, cr) {
                                     if let Some(xf) = rustudio_render::scene::xform_of(cd, cr) {
                                         interp_prevs.push((cr, xf));
                                     }
@@ -1875,37 +1875,52 @@ impl Guest {
             if !interp_prevs.is_empty() {
                 let cframe_key = rustudio_core::ukey!("CFrame");
                 let prev_time = (sample_host_time - 1.0 / 60.0).max(0.0);
+                let incoming_states = frame.simulation.as_deref().map(|sim| sim.states());
                 if let Some(mut w) = rt.world_mut() {
-                    let cd = w.dm();
-                    for (cr, prev_xf) in interp_prevs {
-                        let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) else {
-                            continue;
-                        };
-                        let restore_xf = match self.pose_interp.get_mut(&cr) {
-                            Some(entry) => {
-                                let snapped = entry.push(sample_host_time, new_curr, recv_now);
-                                (!snapped).then_some(entry.last_written)
+                    let world = &mut *w;
+                    let client_states = &world.humanoid_states;
+                    if let Some(cd) = world.doc.as_mut() {
+                        for (cr, prev_xf) in interp_prevs {
+                            if !Self::is_interpolatable_part(
+                                cd,
+                                cr,
+                                &map.c2s,
+                                Some(client_states),
+                                self.simulation.states(),
+                                incoming_states,
+                            ) {
+                                self.pose_interp.remove(&cr);
+                                continue;
                             }
-                            None => {
-                                let (entry, snapped) = PoseInterpEntry::new_with_prev(
-                                    prev_xf,
-                                    prev_time,
-                                    new_curr,
-                                    sample_host_time,
-                                    recv_now,
-                                );
-                                let restore = (!snapped).then_some(entry.last_written);
-                                self.pose_interp.insert(cr, entry);
-                                restore
-                            }
-                        };
-                        // Keep the last smoothly displayed pose in `cd` until
-                        // `apply_pose_interpolation` samples at the playout
-                        // timestamp, preventing callbacks dispatched in
-                        // `finish_deliver` from seeing an un-interpolated jump.
-                        if let Some(xf) = restore_xf {
-                            if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
-                                inst.properties.insert(cframe_key, Variant::CFrame(xf.to_cframe()));
+                            let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) else {
+                                continue;
+                            };
+                            let restore_xf = match self.pose_interp.get_mut(&cr) {
+                                Some(entry) => {
+                                    let snapped = entry.push(sample_host_time, new_curr, recv_now);
+                                    (!snapped).then_some(entry.last_written)
+                                }
+                                None => {
+                                    let (entry, snapped) = PoseInterpEntry::new_with_prev(
+                                        prev_xf,
+                                        prev_time,
+                                        new_curr,
+                                        sample_host_time,
+                                        recv_now,
+                                    );
+                                    let restore = (!snapped).then_some(entry.last_written);
+                                    self.pose_interp.insert(cr, entry);
+                                    restore
+                                }
+                            };
+                            // Keep the last smoothly displayed pose in `cd` until
+                            // `apply_pose_interpolation` samples at the playout
+                            // timestamp, preventing callbacks dispatched in
+                            // `finish_deliver` from seeing an un-interpolated jump.
+                            if let Some(xf) = restore_xf {
+                                if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                                    inst.properties.insert(cframe_key, Variant::CFrame(xf.to_cframe()));
+                                }
                             }
                         }
                     }
@@ -2212,7 +2227,7 @@ impl Guest {
         // host movement updates (which carry the newest position but an older
         // yaw) before client scripts and CameraModule run this frame.
         if let Some(prev_yaw) = self.last_camera_yaw {
-            Self::apply_local_camera_yaw(game, prev_yaw, false);
+            self.apply_local_camera_yaw(game, prev_yaw, false);
         }
         let mut guest_actions: Vec<wire::GuestAction> = Vec::new();
         game.sync_guest_equipped_events(&mut self.guest_equipped_tool);
@@ -2498,7 +2513,7 @@ impl Guest {
         // still forwarding `camera_yaw` to the host below.
         self.last_camera_yaw = camera_yaw;
         if let Some(yaw) = camera_yaw {
-            Self::apply_local_camera_yaw(game, yaw, true);
+            self.apply_local_camera_yaw(game, yaw, true);
         }
         let mirror_gravity = game
             .doc
@@ -2642,33 +2657,96 @@ impl Guest {
         Ok(true)
     }
 
-    /// True when `cr` is an unanchored replicated part suitable for sub-tick
-    /// pose interpolation (character roots and dynamic bodies, excluding
-    /// character limbs posed from their root by `ClientJoints`).
-    fn is_interpolatable_root(cd: &Document, cr: Ref) -> bool {
+    fn is_unanchored_part(cd: &Document, cr: Ref) -> bool {
         let Some(inst) = cd.dom.get_by_ref(cr) else { return false };
         if !doc::is_a(&inst.class, "BasePart") || inst.class == "Terrain" {
             return false;
         }
-        if matches!(inst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
+        !matches!(inst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true)))
+    }
+
+    fn effective_humanoid_state(
+        hum: Ref,
+        c2s: &rustudio_core::RefMap,
+        client_states: Option<&HashMap<Ref, &'static str>>,
+        sim_states: &HashMap<Ref, &'static str>,
+        incoming_sim_states: Option<&[(Ref, Option<State>)]>,
+    ) -> Option<&'static str> {
+        if let Some(sr) = c2s.get(&hum) {
+            if let Some(inc) = incoming_sim_states {
+                if let Some((_, st)) = inc.iter().rev().find(|(id, _)| id == sr) {
+                    return st.map(State::enum_name);
+                }
+            }
+            if let Some(&st) = sim_states.get(sr) {
+                return Some(st);
+            }
+        }
+        client_states.and_then(|m| m.get(&hum).copied())
+    }
+
+    /// True when `cr` is an unanchored replicated part suitable for sub-tick
+    /// pose interpolation: dynamic bodies, character roots, and all unanchored
+    /// limbs of articulated ragdoll characters (whose limbs are replicated
+    /// independently from physics rather than posed from their root by
+    /// `ClientJoints`).
+    fn is_interpolatable_part(
+        cd: &Document,
+        cr: Ref,
+        c2s: &rustudio_core::RefMap,
+        client_states: Option<&HashMap<Ref, &'static str>>,
+        sim_states: &HashMap<Ref, &'static str>,
+        incoming_sim_states: Option<&[(Ref, Option<State>)]>,
+    ) -> bool {
+        if !Self::is_unanchored_part(cd, cr) {
             return false;
         }
+        let Some(inst) = cd.dom.get_by_ref(cr) else { return false };
         let parent = inst.parent();
-        if parent.is_some()
-            && cd.class_of(parent).as_deref() == Some("Model")
-            && cd.find_child(parent, "Humanoid").is_some()
-        {
-            // Inside a character Model, only interpolate the root; ClientJoints
-            // poses all connected limbs from it.
-            let is_root = inst.name == "HumanoidRootPart"
-                || matches!(cd.prop(parent, "PrimaryPart"), Some(Variant::Ref(p)) if p == cr);
-            return is_root;
+        if parent.is_some() && cd.class_of(parent).as_deref() == Some("Model") {
+            if let Some(hum) = cd.find_child(parent, "Humanoid") {
+                let is_root = inst.name == "HumanoidRootPart"
+                    || matches!(cd.prop(parent, "PrimaryPart"), Some(Variant::Ref(p)) if p == cr);
+                if is_root {
+                    return true;
+                }
+                // Articulated ragdolls (`Ragdoll`, `Physics`, or `PlatformStanding`
+                // with disabled non-root rig joints) skip `ClientJoints` and
+                // replicate every limb from physics; interpolate all their limbs
+                // alongside the root so root and limbs share one playout timestamp
+                // instead of tearing apart.
+                let state = Self::effective_humanoid_state(
+                    hum,
+                    c2s,
+                    client_states,
+                    sim_states,
+                    incoming_sim_states,
+                );
+                if matches!(state, Some("Ragdoll" | "Physics")) {
+                    return true;
+                }
+                if state == Some("PlatformStanding")
+                    || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                {
+                    let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
+                        match cd.prop(parent, "PrimaryPart") {
+                            Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                            _ => None,
+                        }
+                    });
+                    if let Some(root) = root {
+                        return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, root);
+                    }
+                }
+                return false;
+            }
         }
         true
     }
 
-    /// Writes smoothly interpolated poses for replicated moving roots into
-    /// `other_doc` (without recording a `guest_writes` script teleport).
+    /// Writes smoothly interpolated poses for replicated moving roots (and
+    /// articulated ragdoll limbs) into `other_doc` (without recording a
+    /// `guest_writes` script teleport).
     fn apply_pose_interpolation(&mut self, game: &mut Game, now: Instant) {
         if self.pose_interp.is_empty() {
             return;
@@ -2677,11 +2755,20 @@ impl Guest {
             return;
         };
         let Some(s) = game.play.as_mut() else { return };
+        let client_states = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .map(|w| &w.humanoid_states);
+        let c2s = &s.map.c2s;
         let Some(cd) = s.other_doc.as_mut() else { return };
         let cframe_key = rustudio_core::ukey!("CFrame");
         let client_sim = &s.client_sim;
+        let sim_states = self.simulation.states();
         self.pose_interp.retain(|&cr, entry| {
-            if client_sim.delegated(cr) || !Self::is_interpolatable_root(cd, cr) {
+            if client_sim.delegated(cr)
+                || !Self::is_interpolatable_part(cd, cr, c2s, client_states, sim_states, None)
+            {
                 return false;
             }
             let Some(cur_xf) = rustudio_render::scene::xform_of(cd, cr) else {
@@ -2721,7 +2808,7 @@ impl Guest {
     /// the guest's local character root in `other_doc` (without recording a
     /// script teleport in `guest_writes`) so the rendered character turns in
     /// lockstep with the client camera instead of lagging a server round-trip.
-    fn apply_local_camera_yaw(game: &mut Game, cam_yaw: f32, solve_joints: bool) {
+    fn apply_local_camera_yaw(&self, game: &mut Game, cam_yaw: f32, solve_joints: bool) {
         if !cam_yaw.is_finite() {
             return;
         }
@@ -2732,6 +2819,18 @@ impl Guest {
             }
             let Some(cd) = s.other_doc.as_mut() else { return };
             let Some(&local) = s.map.s2c.get(&s.player) else { return };
+            if let Some(Variant::Ref(model)) = cd.prop(local, "Character") {
+                if let Some(hum) = cd.find_child(model, "Humanoid") {
+                    if let Some(sr) = s.map.c2s.get(&hum) {
+                        if matches!(
+                            self.simulation.states().get(sr).copied(),
+                            Some("Dead" | "Seated" | "PlatformStanding" | "Ragdoll" | "Physics")
+                        ) {
+                            return;
+                        }
+                    }
+                }
+            }
             let states = s
                 .client
                 .as_ref()
@@ -5829,6 +5928,135 @@ mod parallel_solo_parity_tests {
             max_y - y0 >= 5.5,
             "busy-CPU stepped-keycap jump was sucked down (y0={y0:.2}, max_y={max_y:.2}, rise={:.2})",
             max_y - y0
+        );
+    }
+
+    #[test]
+    fn articulated_ragdoll_interpolates_limbs_with_root_and_evicts_on_recovery() {
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let model = cd.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Rig"));
+        let hum = cd.dom.insert(model, rbx_dom_weak::InstanceBuilder::new("Humanoid"));
+        let root = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let torso = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let arm = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Left Arm")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let shoulder = cd.dom.insert(
+            torso,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("Left Shoulder")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(arm))
+                .with_property("Enabled", Variant::Bool(true)),
+        );
+        let sr_hum = Ref::new();
+        let mut c2s = rustudio_core::RefMap::default();
+        c2s.insert(hum, sr_hum);
+        let mut client_states = HashMap::new();
+        let mut sim_states = HashMap::new();
+
+        // Running rig: only root interpolates; ClientJoints poses limbs.
+        sim_states.insert(sr_hum, "Running");
+        assert!(Guest::is_interpolatable_part(&cd, root, &c2s, Some(&client_states), &sim_states, None));
+        assert!(!Guest::is_interpolatable_part(&cd, torso, &c2s, Some(&client_states), &sim_states, None));
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+
+        // Incoming Ragdoll or Physics transition interpolates limbs together with root.
+        let inc_ragdoll = [(sr_hum, Some(State::Ragdoll))];
+        assert!(Guest::is_interpolatable_part(
+            &cd,
+            torso,
+            &c2s,
+            Some(&client_states),
+            &sim_states,
+            Some(&inc_ragdoll),
+        ));
+        assert!(Guest::is_interpolatable_part(
+            &cd,
+            arm,
+            &c2s,
+            Some(&client_states),
+            &sim_states,
+            Some(&inc_ragdoll),
+        ));
+
+        sim_states.insert(sr_hum, "Physics");
+        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+
+        // PlatformStanding without disabled joints stays root-only; with a disabled
+        // non-root Motor6D it interpolates all unanchored limbs with the root.
+        sim_states.insert(sr_hum, "PlatformStanding");
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom
+            .get_by_ref_mut(shoulder)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("Enabled"), Variant::Bool(false));
+        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+
+        // Returning to Running restores root-only interpolation so limb entries evict.
+        sim_states.insert(sr_hum, "Running");
+        client_states.insert(hum, "Running");
+        assert!(Guest::is_interpolatable_part(&cd, root, &c2s, Some(&client_states), &sim_states, None));
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+    }
+
+    #[test]
+    fn guest_camera_yaw_suppressed_for_ragdoll_physics_and_platform_standing() {
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let players = cd.find_child(cd.dom.root_ref(), "Players").unwrap();
+        let player = cd.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Local"));
+        let model = cd.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Local"));
+        let hum = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Humanoid")
+                .with_property("Health", Variant::Float32(100.0)),
+        );
+        let _root = cd.dom.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", Variant::Bool(false))
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe()),
+                ),
+        );
+        cd.dom
+            .get_by_ref_mut(player)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("Character"), Variant::Ref(model));
+
+        for blocked in ["Ragdoll", "Physics", "PlatformStanding", "Dead", "Seated"] {
+            let mut states = HashMap::new();
+            states.insert(hum, blocked);
+            assert!(
+                !super::super::apply_guest_camera_yaw_in_doc(&mut cd, player, &states, 1.25, None),
+                "camera yaw should be suppressed in state {blocked}"
+            );
+        }
+
+        let mut running = HashMap::new();
+        running.insert(hum, "Running");
+        assert!(
+            super::super::apply_guest_camera_yaw_in_doc(&mut cd, player, &running, 1.25, None),
+            "camera yaw should rotate character in Running state"
         );
     }
 }

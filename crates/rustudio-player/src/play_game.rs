@@ -316,6 +316,8 @@ pub struct GameState {
     sound_unavailable: HashSet<String>,
     /// GUI events from the viewport, fired on the client next tick.
     pub gui_events: Vec<rustudio_engine::gui::GuiEvent>,
+    /// Highest `GuiEvent::TextBoxUpdate::seq` processed by this client so far.
+    pub tb_ack_seq: u64,
     /// Where the client's GUI objects were drawn (AbsolutePosition / AbsoluteSize).
     pub gui_layout: HashMap<Ref, rustudio_engine::gui::GuiBox>,
     pub(crate) gui_layout_changed: bool,
@@ -449,11 +451,12 @@ fn mouse_input_object_for_event(
 }
 
 /// Fires the viewport's GUI events on the client: clicks, hover, text,
-/// selection and scrolling.
-pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>, gui_service: Option<Ref>) {
+/// selection and scrolling. Returns the highest `TextBoxUpdate::seq` processed.
+pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>, gui_service: Option<Ref>) -> u64 {
     use rustudio_engine::gui::{GuiArg, GuiEvent};
     let lua = &rt.lua;
     let debug = std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some();
+    let mut max_tb_seq = 0u64;
     rustudio_engine::runtime::domains::gui_input::focus_now(lua);
     let is_visible_now = |r: Ref, require_core: bool| -> bool {
         rt.world_mut().is_some_and(|w| {
@@ -569,7 +572,9 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 text,
                 cursor,
                 selection,
+                seq,
             } => {
+                max_tb_seq = max_tb_seq.max(seq);
                 rustudio_engine::runtime::domains::gui_input::apply_textbox_edit(
                     lua, r, text, cursor, selection,
                 );
@@ -617,6 +622,7 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
     }
     rt.dispatch();
+    max_tb_seq
 }
 
 /// A ScrollingFrame gliding toward its wheel target via a critically damped

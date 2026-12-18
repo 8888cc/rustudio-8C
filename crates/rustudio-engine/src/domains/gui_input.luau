@@ -1076,7 +1076,7 @@ end
 local function in_widget(box)
     return box:FindFirstAncestorWhichIsA("PluginGui") ~= nil
 end
-local function gain(box, click_pos)
+local function gain(box, click_pos, from_ui)
     local cleared = false
     if box.ClearTextOnFocus and box.TextEditable and box.Text ~= "" then
         box.Text = ""
@@ -1092,14 +1092,19 @@ local function gain(box, click_pos)
     if old_s == nil then old_s = -1 end
     cursor[box] = target
     selstart[box] = -1
-    G.sync_tb_sel(box, target, -1)
+    -- For UI-initiated clicks that did not clear the box, the UI already set its
+    -- local caret from click_pos and may already have typed ahead of this tick;
+    -- pushing target back via sync_tb_sel would clobber that newer caret.
+    if not from_ui or cleared or click_pos == nil then
+        G.sync_tb_sel(box, target, -1)
+    end
     if old_c ~= target then changed(box, "CursorPosition") end
     if old_s ~= -1 then changed(box, "SelectionStart") end
     check_gui_state(box)
     fire(box, "Focused")
     if not in_widget(box) then fire(svc("UserInputService"), "TextBoxFocused", box) end
 end
-local function lose(box, enter, input)
+local function lose(box, enter, input, from_ui)
     if focused ~= box then return end
     focused = nil
     local old_c = cursor[box]
@@ -1108,7 +1113,9 @@ local function lose(box, enter, input)
     if old_s == nil then old_s = -1 end
     cursor[box] = -1
     selstart[box] = -1
-    G.sync_tb_sel(box, -1, -1)
+    if not from_ui then
+        G.sync_tb_sel(box, -1, -1)
+    end
     if old_c ~= -1 then changed(box, "CursorPosition") end
     if old_s ~= -1 then changed(box, "SelectionStart") end
     check_gui_state(box)
@@ -1120,15 +1127,15 @@ methods["TextBox.CaptureFocus"] = function(box)
     if not box:IsDescendantOf(game) or not box:FindFirstAncestorWhichIsA("LayerCollector") then return end
     if focused then
         G.set_focus(nil)
-        lose(focused, false, nil)
+        lose(focused, false, nil, false)
     end
     G.set_focus(box)
-    gain(box, nil)
+    gain(box, nil, false)
 end
 methods["TextBox.ReleaseFocus"] = function(box, submitted)
     if focused ~= box then return end
     G.set_focus(nil)
-    lose(box, submitted, nil)
+    lose(box, submitted, nil, false)
 end
 methods["TextBox.IsFocused"] = function(box) return focused == box end
 -- (moved here from runtime_ext.rs, which answered nil)
@@ -1136,10 +1143,10 @@ methods["UserInputService.GetFocusedTextBox"] = function() return focused end
 local function step_focus()
     for _, e in G.focus_events() do
         if e.gained then
-            if focused and focused ~= e.box then lose(focused, false, nil) end
+            if focused and focused ~= e.box then lose(focused, false, nil, true) end
             if focused ~= e.box then
                 local click_pos = G.take_focus_click(e.box)
-                gain(e.box, click_pos)
+                gain(e.box, click_pos, true)
             end
         else
             local io
@@ -1153,14 +1160,14 @@ local function step_focus()
                 io = input_object({ UserInputType = Enum.UserInputType["MouseButton" .. e.button],
                     UserInputState = Enum.UserInputState.Begin, Position = Vector3.new(e.x, e.y, 0) })
             end
-            lose(e.box, e.enter, io)
+            lose(e.box, e.enter, io, true)
         end
     end
     if focused then
         if not focused:IsDescendantOf(game) then
             local box = focused
             G.set_focus(nil)
-            lose(box, false, nil)
+            lose(box, false, nil, false)
         elseif focused.Text ~= last_text then
             -- Script mutated Text while focused: clamp cursor/selection to new length
             -- without jumping CursorPosition to end (matches Studio 12a/12b).

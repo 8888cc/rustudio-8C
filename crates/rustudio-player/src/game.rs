@@ -95,6 +95,10 @@ pub struct Game {
     pub(crate) touch_gpe: HashMap<u32, bool>,
     /// Native multi-touch tracker for real touchscreens (mobile web / Android).
     pub multi_touch: crate::touch::MultiTouchTracker,
+    /// Which multi-window client (`ClientWindowState::client_id`) currently
+    /// owns active touches in `multi_touch` / `touch`, so switching focus
+    /// cancels held fingers on that client before clearing shared state.
+    pub(crate) touch_window_owner: Option<u64>,
     pub(crate) multi_touch_active_frame: bool,
     pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
     /// Native hotbar slot captured by an active touch finger (`touch_id -> (start_slot, cur_pos)`).
@@ -490,6 +494,7 @@ impl Game {
             touch: Default::default(),
             touch_gpe: HashMap::new(),
             multi_touch: Default::default(),
+            touch_window_owner: None,
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),
             hotbar_touch_slot: std::collections::HashMap::new(),

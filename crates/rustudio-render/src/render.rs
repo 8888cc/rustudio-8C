@@ -7905,7 +7905,7 @@ impl Renderer {
                 self.flush_pending_mips(device, queue);
             }
             if cfg!(any(target_os = "ios", target_os = "android")) || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                Self::poll_bounded_drain(device, "texture upload flush");
             }
             self.pending_upload_bytes = 0;
         }
@@ -8921,14 +8921,15 @@ impl Renderer {
                         grown.cpu = std::mem::take(&mut self.materials.cpu);
                         let old = std::mem::replace(&mut self.materials, grown);
                         if old.size > 1 {
-                            // Wait for copy_layers to finish and release the old array textures
-                            // immediately so consecutive material grows never stack 100+ MiB
-                            // arrays in VRAM.
-                            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                            old.albedo.destroy();
-                            old.surface.destroy();
-                            old.emission.destroy();
-                            old.params_buf.destroy();
+                            // Wait for copy_layers to finish before eagerly destroying the old
+                            // array textures so consecutive material grows never stack 100+ MiB
+                            // arrays in VRAM and a wedged GPU driver never hangs indefinitely.
+                            if Self::poll_bounded_drain(device, "material array grow") {
+                                old.albedo.destroy();
+                                old.surface.destroy();
+                                old.emission.destroy();
+                                old.params_buf.destroy();
+                            }
                         }
                         drop(old);
                         self.rebind_globals(device);
@@ -14406,9 +14407,26 @@ impl Renderer {
         self.reset_place_gpu_resources(&rs.device, &rs.queue);
     }
 
+    /// Waits for submitted GPU work to drain with a bounded timeout so a wedged
+    /// mobile Vulkan/Metal driver cannot hang the UI thread indefinitely.
+    /// Returns `true` if the drain completed cleanly (safe for eager `.destroy()`).
+    fn poll_bounded_drain(device: &wgpu::Device, context: &str) -> bool {
+        let wait = wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        };
+        match device.poll(wait) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!(target: "rustudio::gpu", "GPU drain timed out or failed during {context}: {err:?}");
+                false
+            }
+        }
+    }
+
     fn reset_place_gpu_resources(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        Self::poll_bounded_drain(device, "place GPU resource reset");
 
         self.clear_items();
         self.clear_terrain();

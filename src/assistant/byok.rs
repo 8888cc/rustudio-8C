@@ -2312,7 +2312,7 @@ impl SseDecoder {
 pub fn stream_turn_native<F>(
     cfg: &ByokConfig,
     system: &str,
-    messages: &[ApiMessage],
+    messages: Vec<ApiMessage>,
     tools: &[ToolDefinition],
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut on_event: F,
@@ -2323,7 +2323,17 @@ where
     use std::io::Read;
     use std::sync::atomic::Ordering;
 
-    let prep = prepare_request(cfg, system, messages, tools)?;
+    let PreparedRequest {
+        url,
+        headers,
+        body,
+        model_name,
+        protocol,
+        provider_label,
+    } = prepare_request(cfg, system, &messages, tools)?;
+    // Release cloned message history immediately before network I/O & streaming.
+    drop(messages);
+
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .http_status_as_error(false)
@@ -2336,13 +2346,13 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut req = agent.post(&prep.url);
-        for (k, v) in &prep.headers {
+        let mut req = agent.post(&url);
+        for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
         }
         let resp = req
-            .send(prep.body.as_slice())
-            .map_err(|e| format!("{} request failed: {e}", prep.provider_label))?;
+            .send(body.as_slice())
+            .map_err(|e| format!("{provider_label} request failed: {e}"))?;
 
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
@@ -2364,11 +2374,16 @@ where
             continue;
         }
         let short: String = err_body.trim().chars().take(320).collect();
-        return Err(format!("{} HTTP {status}: {short}", prep.provider_label));
+        return Err(format!("{provider_label} HTTP {status}: {short}"));
     };
+    // Free the serialized JSON request buffer before entering the SSE read loop
+    // so multi-hundred-KB prompts/screenshots do not sit in RAM while streaming.
+    drop(body);
+    drop(headers);
+    drop(url);
 
     let mut reader = resp.into_body().into_reader();
-    let mut decoder = SseDecoder::new(prep.protocol, prep.model_name);
+    let mut decoder = SseDecoder::new(protocol, model_name);
     let mut buf = [0u8; 4096];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -2382,7 +2397,7 @@ where
                 }
             }
             Err(e) => {
-                return Err(format!("{} stream interrupted: {e}", prep.provider_label));
+                return Err(format!("{provider_label} stream interrupted: {e}"));
             }
         }
     }

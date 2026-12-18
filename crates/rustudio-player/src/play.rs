@@ -927,10 +927,14 @@ pub struct ClientWindowState {
     pub pending_mouse_moved: bool,
     pub pending_mouse_move_processed: bool,
     pub pending_uis_mouse: Vec<(u8, bool, bool)>,
+    pub pending_touch_input: Vec<(crate::touch::TouchEvent, bool)>,
     pub pending_wheel: Vec<f32>,
     pub pending_wheel_processed: bool,
     pub pending_key_taps: Vec<(egui::Key, bool)>,
     pub pending_active: bool,
+    /// Tracks whether a multi-touch `LongPress` latched `Button1Down` in this
+    /// client window so GUI-ended touches, menu-open, or focus loss release it.
+    pub touch_tool_latched: bool,
 }
 
 impl ClientWindowState {
@@ -984,10 +988,12 @@ impl ClientWindowState {
             pending_mouse_moved: false,
             pending_mouse_move_processed: false,
             pending_uis_mouse: Vec::new(),
+            pending_touch_input: Vec::new(),
             pending_wheel: Vec::new(),
             pending_wheel_processed: false,
             pending_key_taps: Vec::new(),
             pending_active: false,
+            touch_tool_latched: false,
         }
     }
 
@@ -996,6 +1002,7 @@ impl ClientWindowState {
         self.open = false;
         self.phys.clear();
         self.pending_keyboard = None;
+        self.pending_touch_input.clear();
         self.game_grab = None;
         self.cursor_hidden = false;
     }
@@ -8056,6 +8063,7 @@ impl Game {
                     std::mem::take(&mut win.pending_mouse_moved),
                     std::mem::take(&mut win.pending_mouse_move_processed),
                     std::mem::take(&mut win.pending_uis_mouse),
+                    std::mem::take(&mut win.pending_touch_input),
                     std::mem::take(&mut win.pending_wheel),
                     std::mem::take(&mut win.pending_wheel_processed),
                     std::mem::take(&mut win.pending_key_taps),
@@ -8071,6 +8079,7 @@ impl Game {
                     win.pending_mouse_moved = false;
                     win.pending_mouse_move_processed = false;
                     win.pending_uis_mouse.clear();
+                    win.pending_touch_input.clear();
                     win.pending_wheel.clear();
                     win.pending_wheel_processed = false;
                     win.pending_key_taps.clear();
@@ -8112,6 +8121,7 @@ impl Game {
             mouse_moved,
             mouse_move_processed,
             uis_mouse,
+            touch_input,
             wheel,
             wheel_processed,
             key_taps,
@@ -8146,6 +8156,7 @@ impl Game {
                 s.mouse_moved |= mouse_moved;
                 s.mouse_move_processed |= mouse_move_processed;
                 p.uis_mouse.extend(uis_mouse);
+                p.touch_input.extend(touch_input);
                 s.wheel.extend(wheel);
                 s.wheel_processed |= wheel_processed;
                 p.key_taps.extend(key_taps);
@@ -8797,6 +8808,14 @@ impl Game {
                     continue;
                 }
                 if let Some(s) = self.play.as_mut() {
+                    let articulated_rigs = s
+                        .client
+                        .as_ref()
+                        .and_then(|c| c.world.as_ref())
+                        .zip(s.other_doc.as_ref())
+                        .map(|(w, cd)| hum_glue::collect_articulated_rigs(cd, &w.humanoid_states))
+                        .unwrap_or_default();
+                    s.client_joints.set_articulated_rigs(articulated_rigs);
                     if let Some(cd) = s.other_doc.as_mut() {
                         s.client_joints.solve(cd, &s.map.c2s);
                     }
@@ -9856,6 +9875,12 @@ impl Game {
                         })
                     });
                 s.client_joints.set_own_root(own_root);
+                let articulated_rigs = s
+                    .other_doc
+                    .as_ref()
+                    .map(|cd| hum_glue::collect_articulated_rigs(cd, &client_states))
+                    .unwrap_or_default();
+                s.client_joints.set_articulated_rigs(articulated_rigs);
                 s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
@@ -9882,6 +9907,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             s.vehicle_keys = keys_now;
         }
+        let mut max_tb_seq = 0u64;
         self.with_client_and_joints(|rt, _, map, client_joints, player, guest_yaw_sync| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -10137,7 +10163,7 @@ impl Game {
                 }
                 mouse_buttons(true);
                 if !g_began.is_empty() {
-                    game::fire_gui_events(rt, g_began, gui_service);
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_began, gui_service));
                 }
                 if multi_phase && (!t_began.is_empty()) {
                     rt.dispatch();
@@ -10146,20 +10172,20 @@ impl Game {
                     fire_touch_event(rt, e, *gpe);
                 }
                 if !g_moved.is_empty() {
-                    game::fire_gui_events(rt, g_moved, gui_service);
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_moved, gui_service));
                 }
                 if multi_phase && !t_moved.is_empty() && !t_ended.is_empty() {
                     rt.dispatch();
                 }
                 if !g_ended.is_empty() {
-                    game::fire_gui_events(rt, g_ended, gui_service);
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_ended, gui_service));
                 }
                 for (e, gpe) in &t_ended {
                     fire_touch_event(rt, e, *gpe);
                 }
             } else {
                 mouse_buttons(true);
-                game::fire_gui_events(rt, gui_events, gui_service);
+                max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, gui_events, gui_service));
             }
             game::step_smooth_scrolls(rt, dt);
             if let Some(on) = window_focus_change {
@@ -10378,6 +10404,11 @@ impl Game {
                 w.realtime = realtime;
             }
         });
+        if max_tb_seq > 0 {
+            if let Some(s) = self.play.as_mut() {
+                s.game.tb_ack_seq = s.game.tb_ack_seq.max(max_tb_seq);
+            }
+        }
         drop(lua_sc);
         if let Some((seat, cseat)) = vehicle_seat {
             self.replicate_vehicle_seat(seat, cseat);
@@ -10758,7 +10789,7 @@ fn apply_guest_camera_yaw_in_doc(
         return false;
     }
     let state = humanoid_states.get(&hum).copied();
-    if matches!(state, Some("Dead" | "Seated" | "PlatformStanding")) {
+    if matches!(state, Some("Dead" | "Seated" | "PlatformStanding" | "Ragdoll" | "Physics")) {
         return false;
     }
     if matches!(cd.prop(root, "Anchored"), Some(Variant::Bool(true)))
@@ -16038,6 +16069,41 @@ mod autoplay_sound_tests {
                 Side::Client,
                 r#"assert((workspace.ClientOnlySensor:GetAttribute("CharTouched") or 0) > 0, "expected client character Touched on ClientOnlySensor")"#,
             ),
+            None
+        );
+        game.stop_play(&mut ());
+    }
+
+    /// Direct realtime Play (`fixed_dt = None`, as on iOS or `RUSTUDIO_PLAY_WORKER=0`)
+    /// must keep `server_front()` / `shown_front()` balanced around
+    /// `before_async_physics`; otherwise `self.doc` and `other_doc` swap
+    /// backwards on frame 1 and panic in `Physics::set_client_movers`.
+    #[test]
+    fn realtime_direct_play_keeps_client_and_server_docs_aligned() {
+        let mut game = Game::new(None);
+        game.fixed_dt = None;
+        game.play_shows_client = true;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..12 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            // Allow async physics to complete between frames so pending_frame
+            // finishes and starts a fresh realtime frame every iteration.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let errs: Vec<&str> = game
+            .log
+            .iter()
+            .filter(|e| e.level == rustudio_core::log::Level::Error)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(errs.is_empty(), "direct realtime play must not swap server/client docs: {errs:?}");
+        assert_eq!(
+            game.run_luau(Side::Client, r#"assert(game.Players.LocalPlayer and game.Players.LocalPlayer.Character)"#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"assert(#game.Players:GetPlayers() == 1)"#),
             None
         );
         game.stop_play(&mut ());

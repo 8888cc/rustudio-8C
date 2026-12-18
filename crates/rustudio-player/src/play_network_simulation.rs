@@ -23,6 +23,12 @@ pub(super) struct Frame {
     state_sim_gen: u64,
 }
 
+impl Frame {
+    pub(super) fn states(&self) -> &[(Ref, Option<State>)] {
+        &self.states
+    }
+}
+
 // Diff the already-filtered client mirror. Roots, limbs and loose parts
 // share the same lookup in AssemblyLinearVelocity. Sleeping parts leave
 // the map entirely, so a removal must also clear the last moving value.
@@ -106,6 +112,10 @@ pub(super) struct Guest {
 }
 
 impl Guest {
+    pub(super) fn states(&self) -> &HashMap<Ref, &'static str> {
+        &self.states
+    }
+
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
         self.state_sim_gen = self.state_sim_gen.max(frame.state_sim_gen);
         for (id, value) in frame.velocities {

@@ -21,6 +21,71 @@ use rustudio_physics::physics::hum_body::HumCtl;
 /// CFrame before each frame's RenderStepped (`scriptable_camera_focus`).
 const SCRIPTABLE_FOCUS_AHEAD: f32 = 20.0;
 
+/// Whether a non-root `Motor6D`, `Motor`, or `AnimationConstraint` in `model`
+/// is explicitly disabled (`Enabled == false`), indicating a script-driven
+/// ragdoll or joint-broken rig.
+pub(super) fn has_disabled_rig_joint_in_doc(doc: &Document, model: Ref, root: Ref) -> bool {
+    doc.dom.descendants_of(model).any(|inst| {
+        if !matches!(inst.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint") {
+            return false;
+        }
+        if !matches!(inst.properties.get(&rustudio_core::ukey!("Enabled")), Some(Variant::Bool(false))) {
+            return false;
+        }
+        if inst.class == "AnimationConstraint" {
+            let att_part = |key: rbx_dom_weak::Ustr| -> Option<Ref> {
+                let Some(Variant::Ref(a)) = inst.properties.get(&key) else { return None };
+                if a.is_none() {
+                    return None;
+                }
+                let p = doc.dom.get_by_ref(*a)?.parent();
+                (p.is_some() && doc.is_ancestor(model, p)).then_some(p)
+            };
+            let p0 = att_part(rustudio_core::ukey!("Attachment0"));
+            let p1 = att_part(rustudio_core::ukey!("Attachment1"));
+            return (p0.is_some() || p1.is_some()) && p0 != Some(root) && p1 != Some(root);
+        }
+        let p0 = match inst.properties.get(&rustudio_core::ukey!("Part0")) {
+            Some(Variant::Ref(r)) => Some(*r),
+            _ => None,
+        };
+        let p1 = match inst.properties.get(&rustudio_core::ukey!("Part1")) {
+            Some(Variant::Ref(r)) => Some(*r),
+            _ => None,
+        };
+        p0 != Some(root) && p1 != Some(root)
+    })
+}
+
+/// Collects character models in `cd` whose limbs are articulated by physics
+/// (`Ragdoll`, `Physics`, or `PlatformStanding` with a disabled non-root rig joint)
+/// so `ClientJoints` does not overwrite their replicated limb CFrames.
+pub(super) fn collect_articulated_rigs(
+    cd: &Document,
+    humanoid_states: &HashMap<Ref, &'static str>,
+) -> HashSet<Ref> {
+    let mut out = HashSet::new();
+    for (&h, &st) in humanoid_states {
+        let Some(model) = cd.dom.get_by_ref(h).map(|i| i.parent()).filter(|m| m.is_some()) else {
+            continue;
+        };
+        if matches!(st, "Ragdoll" | "Physics") {
+            out.insert(model);
+        } else if st == "PlatformStanding" {
+            let root = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
+                Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                _ => None,
+            });
+            if let Some(root) = root {
+                if has_disabled_rig_joint_in_doc(cd, model, root) {
+                    out.insert(model);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Studio 0.747 puts a Scriptable CurrentCamera's Focus 20 studs ahead of its
 /// CFrame between a frame's Heartbeat and the next RenderStepped, whatever a
 /// script set it to (probe T24X_focus: Focus set 10 ahead at Heartbeat reads 20
@@ -1484,16 +1549,19 @@ impl Game {
             self.kill_character();
             return out;
         }
-        if out.limbs_off {
+        // Live Ragdoll / Physics limb articulation (and PlatformStanding when a
+        // ragdoll script has disabled non-root rig joints): split the character
+        // into articulated dynamic limb bodies and re-couple on exit.
+        let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
+            && self.has_disabled_rig_joint(model, root);
+        let want_art = matches!(state_after, State::Ragdoll | State::Physics)
+            || (state_after == State::PlatformStanding && disabled_rig_joint);
+        if out.limbs_off && !want_art {
             self.hum_state_collide(model, state_after);
         }
-        // Live Ragdoll / Physics limb articulation: split the character into
-        // articulated dynamic limb bodies (with synthetic spherical joints for
-        // Ragdoll on Motor6D rigs) and re-couple on exit.
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics);
         let is_art = self.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
         if want_art {
-            let ragdoll_synth = state_after == State::Ragdoll;
+            let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
             if let Some(s) = self.play.as_mut() {
                 let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
             }
@@ -1524,6 +1592,13 @@ impl Game {
     /// Whether `Humanoid.EvaluateStateMachine` is enabled (true by default).
     fn evaluate_state_machine(&self, humanoid: Ref) -> bool {
         !matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+    }
+
+    /// Whether a non-root `Motor6D`, `Motor`, or `AnimationConstraint` in `model`
+    /// is explicitly disabled (`Enabled == false`), indicating a script-driven
+    /// ragdoll or joint-broken rig.
+    pub(super) fn has_disabled_rig_joint(&self, model: Ref, root: Ref) -> bool {
+        has_disabled_rig_joint_in_doc(&self.doc, model, root)
     }
 
     /// Updates `ControllerPartSensor` instances attached to the character's

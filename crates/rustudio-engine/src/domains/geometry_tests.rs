@@ -1138,3 +1138,51 @@ fn editor_union_serializes_modern_solid_mesh_holder_for_roblox_publish() {
     let sep = super::ops::doc_separate(&mut rt, &[rt_u]).expect("separate after round-trip");
     assert_eq!(sep.len(), 2);
 }
+
+#[test]
+fn editor_non_manifold_corner_union_falls_back_to_tangent_complete_mesh_data2() {
+    use glam::{Mat3, Vec3};
+    use rbx_dom_weak::types::{Color3uint8, Variant, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_core::math::Xform;
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let add_part = |doc: &mut Document, name: &str, pos: Vec3, size: Vec3| {
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(Xform { pos, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("Size", Variant::Vector3(Vector3::new(size.x, size.y, size.z)))
+                .with_property("Color", Variant::Color3uint8(Color3uint8::new(200, 180, 160))),
+        )
+    };
+    // Two walls touching along a single vertical corner edge (x=5, z=0.5):
+    // 4 triangles share that edge, which Roblox's manifold check
+    // rejects and replaces with a 1x1x1 fallback cube.
+    let a = add_part(&mut doc, "WallA", Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 10.0, 1.0));
+    let b = add_part(&mut doc, "WallB", Vec3::new(5.5, 5.0, 5.5), Vec3::new(1.0, 10.0, 10.0));
+    let u = super::ops::doc_union(&mut doc, &[a, b]).expect("doc_union");
+
+    assert!(
+        match doc.prop(u, "SolidMeshHolder") {
+            None => true,
+            Some(Variant::NetAssetRef(h)) => h.data().is_empty(),
+            _ => false,
+        },
+        "non-manifold union must not emit SolidMeshHolder"
+    );
+    let md2 = match doc.prop(u, "MeshData2") {
+        Some(Variant::SharedString(s)) if !s.data().is_empty() => s,
+        other => panic!("non-manifold union should fall back to MeshData2, got {other:?}"),
+    };
+    assert!(
+        !rustudio_core::mesh::csgmdl_missing_tangents(md2.data()),
+        "fallback MeshData2 must include tangents"
+    );
+    let parsed = rustudio_core::mesh::parse(md2.data()).expect("fallback MeshData2 parses");
+    assert!(!parsed.positions.is_empty());
+    assert!(parsed.projection_tags.iter().all(|&t| (1..=6).contains(&t)));
+}

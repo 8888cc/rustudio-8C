@@ -2227,9 +2227,13 @@ unsafe fn fast_namecall(
                         }
                     }
                     ("SetColor", 3) if ffi::lua_type(l, 2) == ffi::LUA_TNUMBER => {
-                        if let Some(c) = crate::ltypes::color3_at(l, 3) {
-                            if editable::set_color_fast(r, ffi::lua_tonumber(l, 2), c.0) {
-                                return -3;
+                        let serial = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.read_view.is_none())
+                            .unwrap_or(false);
+                        if serial {
+                            if let Some(c) = crate::ltypes::color3_at(l, 3) {
+                                if editable::set_color_fast(r, ffi::lua_tonumber(l, 2), c.0) {
+                                    return -3;
+                                }
                             }
                         }
                     }

@@ -227,6 +227,7 @@ pub(super) struct FocusedText {
     pub(super) selection: i32,
     pub(super) caret_visible: bool,
     pub(super) preedit: String,
+    pub(super) pending_text: Option<String>,
 }
 
 /// The state outside the document that cached GUIs were drawn with.
@@ -310,6 +311,98 @@ impl GuiTessellator {
 }
 
 impl Gui {
+    fn clear_pending_text(&mut self) {
+        self.tb_pending = None;
+    }
+
+    fn next_tb_seq(&mut self) -> u64 {
+        self.tb_edit_seq = self.tb_edit_seq.wrapping_add(1).max(1);
+        self.tb_edit_seq
+    }
+
+    /// Resolves the authoritative editing text for `r`, keeping any in-flight
+    /// optimistic `TextBoxUpdate` edits while `doc`'s mirrored `Text` has not yet
+    /// caught up (or diverged due to an external script write).
+    fn resolve_textbox_text(&mut self, doc: &Document, r: Ref) -> String {
+        let doc_text = text_prop(doc, r, "Text");
+        let Some(pending) = &mut self.tb_pending else {
+            return doc_text;
+        };
+        if pending.r != r {
+            self.tb_pending = None;
+            return doc_text;
+        }
+        if doc_text == pending.base_doc_text {
+            return pending
+                .sent
+                .back()
+                .map(|(_, t)| t.clone())
+                .unwrap_or(doc_text);
+        }
+        if let Some(pos) = pending.sent.iter().position(|(_, t)| t == &doc_text) {
+            for _ in 0..=pos {
+                pending.sent.pop_front();
+            }
+            pending.base_doc_text = doc_text.clone();
+            if let Some((_, latest)) = pending.sent.back() {
+                return latest.clone();
+            }
+            self.tb_pending = None;
+            return doc_text;
+        }
+        // A script modified Text to something outside our in-flight chain.
+        self.tb_pending = None;
+        doc_text
+    }
+
+    fn record_pending_text(&mut self, r: Ref, doc: &Document, seq: u64, new_text: String) {
+        match &mut self.tb_pending {
+            Some(p) if p.r == r => {
+                p.sent.push_back((seq, new_text));
+            }
+            slot => {
+                let mut sent = std::collections::VecDeque::with_capacity(4);
+                sent.push_back((seq, new_text));
+                *slot = Some(super::PendingTextBoxEdit {
+                    r,
+                    base_doc_text: text_prop(doc, r, "Text"),
+                    sent,
+                });
+            }
+        }
+    }
+
+    fn pending_textbox_text(&self, r: Ref) -> Option<&str> {
+        let p = self.tb_pending.as_ref()?;
+        if p.r == r {
+            p.sent.back().map(|(_, t)| t.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// Acknowledges that a published `doc` snapshot includes all `TextBoxUpdate`
+    /// events up through `ack_seq`. Clears completed optimistic edits even when a
+    /// Luau `Text` listener rejected/reverted the edit back to its previous text.
+    pub fn ack_textbox_edit(&mut self, ack_seq: u64, doc: &Document) {
+        if ack_seq == 0 {
+            return;
+        }
+        let Some(pending) = &mut self.tb_pending else {
+            return;
+        };
+        let mut popped = false;
+        while pending.sent.front().is_some_and(|(s, _)| *s <= ack_seq) {
+            pending.sent.pop_front();
+            popped = true;
+        }
+        if pending.sent.is_empty() {
+            self.tb_pending = None;
+        } else if popped {
+            pending.base_doc_text = text_prop(doc, pending.r, "Text");
+        }
+    }
+
     /// Drops TextBox keyboard focus without firing FocusLost (the session
     /// it belonged to has ended: Play stopping with the chat bar focused
     /// would otherwise leave the editor's keys going to a box that's gone).
@@ -320,6 +413,7 @@ impl Gui {
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.clear_pending_text();
         self.hovered.clear();
         self.pointer_hovered.clear();
         self.touch_hovered.clear();
@@ -442,6 +536,7 @@ impl Gui {
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.clear_pending_text();
         self.clear_ime_focus();
         let mut sh = super::share();
         sh.focus_events.push((f, false, false, None));
@@ -1389,6 +1484,9 @@ impl Gui {
             Some(Variant::Ref(r)) if d.exists(r) => Some(r),
             _ => None,
         });
+        if let Some(r) = self.focus {
+            let _ = self.resolve_textbox_text(d, r);
+        }
         let (selection_visible, focus) = {
             let timed_focus = self.focus.map(|r| (r, (ui_time(ctx) - self.tb_blink).max(0.0)));
             let sh = super::share();
@@ -1399,6 +1497,7 @@ impl Gui {
                 // The caret stays solid for the first half-cycle after input.
                 caret_visible: ((elapsed / 0.53) as u64) % 2 == 0,
                 preedit: self.ime_preedit.clone(),
+                pending_text: self.pending_textbox_text(r).map(str::to_owned),
             });
             (sh.selection_visible, focus)
         };
@@ -3339,6 +3438,7 @@ impl Gui {
                         self.tb_sel = -1;
                         self.tb_selecting = None;
                         self.tb_held_key = None;
+                        self.clear_pending_text();
                         self.clear_ime_focus();
                     }
                     for h in visible_under {
@@ -3380,6 +3480,7 @@ impl Gui {
                                     self.tb_cursor = pos as i32;
                                     self.tb_sel = -1;
                                     self.tb_held_key = None;
+                                    self.clear_pending_text();
                                     let mut sh = super::share();
                                     sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
                                     sh.focus_events.push((t.r, true, false, Some((1, x, y))));
@@ -3927,6 +4028,7 @@ impl Gui {
                                     text: None,
                                     cursor: out.changed_cursor.then_some(st.cursor),
                                     selection: out.changed_selection.then_some(st.selection_start),
+                                    seq: 0,
                                 });
                             }
                         }
@@ -4021,6 +4123,7 @@ impl Gui {
                     self.tb_sel = -1;
                     self.tb_selecting = None;
                     self.tb_held_key = None;
+                    self.clear_pending_text();
                     self.clear_ime_focus();
                 }
                 let began_at = self.events.len();
@@ -4113,6 +4216,7 @@ impl Gui {
                             self.tb_sel = -1;
                             self.tb_selecting = Some(t.r);
                             self.tb_held_key = None;
+                            self.clear_pending_text();
                             let mut sh = super::share();
                             sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
                             sh.focus_events.push((t.r, true, false, Some((b, x, y))));
@@ -4149,6 +4253,7 @@ impl Gui {
                                     text: None,
                                     cursor: out.changed_cursor.then_some(st.cursor),
                                     selection: out.changed_selection.then_some(st.selection_start),
+                                    seq: 0,
                                 });
                             }
                         }
@@ -4638,6 +4743,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_pending_text();
             self.clear_ime_focus();
         }
         for req in focus_reqs {
@@ -4649,6 +4755,7 @@ impl Gui {
                 self.tb_blink = now_s;
                 self.tb_focus_at = now_s;
                 self.tb_held_key = None;
+                self.clear_pending_text();
                 ctx.memory_mut(|m| {
                     if let Some(fid) = m.focused() {
                         m.surrender_focus(fid);
@@ -4665,6 +4772,7 @@ impl Gui {
                 self.tb_sel = -1;
                 self.tb_selecting = None;
                 self.tb_held_key = None;
+                self.clear_pending_text();
                 self.clear_ime_focus();
             }
             self.focus = req;
@@ -4694,6 +4802,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_pending_text();
             self.clear_ime_focus();
             let mut sh = super::share();
             sh.focus = None;
@@ -4701,8 +4810,9 @@ impl Gui {
             sh.tb_sel.insert(f, -1);
             return false;
         }
-        // Keep live cursor valid against the document's current Text.
-        let cur_text = text_prop(doc, f, "Text");
+        // Keep live cursor valid against the authoritative editing Text
+        // (preferring any in-flight optimistic edit over a lagging mirror).
+        let cur_text = self.resolve_textbox_text(doc, f);
         let editable = boolp(doc, f, "TextEditable", true);
         let multi_line = boolp(doc, f, "MultiLine", false);
         let clear_on_focus = boolp(doc, f, "ClearTextOnFocus", true);
@@ -4938,6 +5048,13 @@ impl Gui {
                     self.tb_cursor = state.cursor;
                     self.tb_sel = state.selection_start;
                     self.tb_blink = now_s;
+                    let seq = if changed_text {
+                        let seq = self.next_tb_seq();
+                        self.record_pending_text(f, doc, seq, state.text.clone());
+                        seq
+                    } else {
+                        0
+                    };
                     {
                         let mut sh = super::share();
                         sh.tb_cursor.insert(f, state.cursor);
@@ -4948,6 +5065,7 @@ impl Gui {
                         text: changed_text.then(|| state.text.clone()),
                         cursor: changed_cursor.then_some(state.cursor),
                         selection: changed_selection.then_some(state.selection_start),
+                        seq,
                     });
                 }
             }
@@ -4967,6 +5085,13 @@ impl Gui {
                 self.tb_cursor = state.cursor;
                 self.tb_sel = state.selection_start;
                 self.tb_blink = now_s;
+                let seq = if out.changed_text {
+                    let seq = self.next_tb_seq();
+                    self.record_pending_text(f, doc, seq, state.text.clone());
+                    seq
+                } else {
+                    0
+                };
                 {
                     let mut sh = super::share();
                     sh.tb_cursor.insert(f, state.cursor);
@@ -4977,6 +5102,7 @@ impl Gui {
                     text: out.changed_text.then(|| state.text.clone()),
                     cursor: out.changed_cursor.then_some(state.cursor),
                     selection: out.changed_selection.then_some(state.selection_start),
+                    seq,
                 });
             }
         }
@@ -4997,6 +5123,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_pending_text();
             self.clear_ime_focus();
         } else if editable {
             let touch_device = cfg!(any(target_os = "android", target_os = "ios"))
@@ -9550,5 +9677,153 @@ mod image_waiter_tests {
         assert_eq!(text_prop(&d, tb, "Text"), "hi luau");
         assert_eq!(gui.tb_cursor, 8);
         assert_eq!(gui.tb_sel, -1);
+    }
+
+    #[test]
+    fn stale_mirror_does_not_clamp_cursor_before_first_typed_char() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("ScreenGui"));
+        let tb = d.insert(
+            sg,
+            InstanceBuilder::new("TextBox")
+                .with_name("Note")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 32)))
+                .with_property("Text", "")
+                .with_property("ClearTextOnFocus", false),
+        );
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut gui = Gui::default();
+        gui.focus = Some(tb);
+        gui.tb_cursor = 1;
+        gui.tb_sel = -1;
+
+        let step = |gui: &mut Gui, d: &Document, ch: Option<&str>| -> Vec<(String, u64)> {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            if let Some(s) = ch {
+                raw.events.push(egui::Event::Text(s.to_string()));
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(gui.keyboard(ui.ctx(), d));
+            });
+            out.textures_delta.clear();
+            gui.events
+                .drain(..)
+                .filter_map(|ev| match ev {
+                    GuiEvent::TextBoxUpdate { r, text: Some(t), seq, .. } if r == tb => Some((t, seq)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Frame 1: type 'c' into empty box.
+        let mut emitted = step(&mut gui, &d, Some("c"));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].0, "c");
+        assert_eq!(gui.tb_cursor, 2);
+
+        // Frame 2: idle UI frame while mirror STILL has Text == "" (parallel client lag).
+        // Must NOT clamp tb_cursor back to 1 behind 'c'.
+        assert!(step(&mut gui, &d, None).is_empty());
+        assert_eq!(gui.tb_cursor, 2, "stale empty mirror must not clamp cursor behind first char");
+
+        // Frame 3: worker publishes "c".
+        let (txt, seq) = emitted.pop().unwrap();
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(txt));
+        gui.ack_textbox_edit(seq, &d);
+
+        // Type the rest of "camera recentering" with a lagging idle frame after each char.
+        for ch in "amera recentering".chars() {
+            let s = ch.to_string();
+            let mut evs = step(&mut gui, &d, Some(&s));
+            assert_eq!(evs.len(), 1);
+            assert!(step(&mut gui, &d, None).is_empty());
+            let (t, q) = evs.pop().unwrap();
+            d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(t));
+            gui.ack_textbox_edit(q, &d);
+        }
+
+        assert_eq!(text_prop(&d, tb, "Text"), "camera recentering");
+        assert_eq!(gui.tb_cursor, ("camera recentering".len() + 1) as i32);
+    }
+
+    #[test]
+    fn fast_typing_and_script_rejection_keep_cursor_consistent() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("ScreenGui"));
+        let tb = d.insert(
+            sg,
+            InstanceBuilder::new("TextBox")
+                .with_name("Note")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 32)))
+                .with_property("Text", "")
+                .with_property("ClearTextOnFocus", false),
+        );
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut gui = Gui::default();
+        gui.focus = Some(tb);
+        gui.tb_cursor = 1;
+        gui.tb_sel = -1;
+
+        let type_char = |gui: &mut Gui, d: &Document, ch: &str| -> (String, u64) {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(gui.keyboard(ui.ctx(), d));
+            });
+            out.textures_delta.clear();
+            gui.events
+                .drain(..)
+                .find_map(|ev| match ev {
+                    GuiEvent::TextBoxUpdate { r, text: Some(t), seq, .. } if r == tb => Some((t, seq)),
+                    _ => None,
+                })
+                .expect("expected TextBoxUpdate")
+        };
+
+        // 1. Three rapid keystrokes while mirror stays at "".
+        let (t1, s1) = type_char(&mut gui, &d, "a");
+        let (t2, s2) = type_char(&mut gui, &d, "b");
+        let (t3, s3) = type_char(&mut gui, &d, "c");
+        assert_eq!((t1.as_str(), t2.as_str(), t3.as_str()), ("a", "ab", "abc"));
+        assert_eq!(gui.tb_cursor, 4);
+
+        // Partial publication of edit 1 ("a") while edits 2 & 3 are still in flight.
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(t1));
+        gui.ack_textbox_edit(s1, &d);
+        let (t4, s4) = type_char(&mut gui, &d, "d");
+        assert_eq!(t4, "abcd");
+        assert_eq!(gui.tb_cursor, 5);
+
+        // Coalesced publication through edit 4.
+        assert!(s2 < s3 && s3 < s4);
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(t4));
+        gui.ack_textbox_edit(s4, &d);
+
+        // 2. Script rejects an edit (reverts Text back to "abcd"): ack must clear
+        // the optimistic pending edit so the next keystroke edits "abcd", not "abcdx".
+        let (t5, s5) = type_char(&mut gui, &d, "x");
+        assert_eq!(t5, "abcdx");
+        assert_eq!(gui.tb_cursor, 6);
+        // Mirror stays "abcd", but worker acknowledged s5.
+        gui.ack_textbox_edit(s5, &d);
+        let (t6, _) = type_char(&mut gui, &d, "!");
+        assert_eq!(t6, "abcd!");
+        assert_eq!(gui.tb_cursor, 6);
     }
 }
