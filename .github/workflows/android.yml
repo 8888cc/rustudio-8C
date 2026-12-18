@@ -50,7 +50,17 @@ jobs:
             "ndk;27.2.12479018"
 
       - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          fi
+          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
           chmod +x tools/android/build-apk.sh
           case "${{ inputs.abi }}" in
             armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
