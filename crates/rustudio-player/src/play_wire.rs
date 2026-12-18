@@ -543,6 +543,10 @@ impl Publisher {
         self.parents.contains_key(&id)
     }
 
+    pub fn published_count(&self) -> usize {
+        self.parents.len()
+    }
+
     #[cfg(test)]
     pub fn changes(&mut self, d: &mut Document) -> Vec<Change> {
         self.collect(d, HashMap::new(), &HashSet::new(), |_| None)
@@ -1419,5 +1423,68 @@ mod tests {
             .ops
             .iter()
             .all(|op| matches!(op, RepOp::Attr(_, name) if name=="Step" || name=="fixed2")));
+    }
+
+    #[test]
+    fn seeded_welcome_doc_clone_reachable_allows_parked_orphan_to_reenter() {
+        use rbx_dom_weak::types::UniqueId;
+
+        let mut host = scene();
+        let root = host.dom.root_ref();
+        let live_uid = UniqueId::now().unwrap();
+        let orphan_uid = UniqueId::now().unwrap();
+        let ws = host.dom.insert(
+            root,
+            InstanceBuilder::new("Workspace")
+                .with_name("Workspace")
+                .with_property("UniqueId", live_uid),
+        );
+        let live = host.dom.insert(ws, InstanceBuilder::new("Part").with_name("Live"));
+        let parked = host.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Parked")
+                .with_property("UniqueId", orphan_uid),
+        );
+        let parked_child = host.dom.insert(parked, InstanceBuilder::new("Decal").with_name("Face"));
+        // Detach `parked` to `Ref::none()` (as streaming park / hidden does)
+        // before seeding and cloning the local welcome document.
+        host.dom.transfer_within(parked, Ref::none());
+
+        host.dom.share_properties();
+        let mut publisher = Publisher::default();
+        publisher.seed(&mut host);
+        assert_eq!(publisher.published_count(), 3);
+        assert_eq!(host.dom.len(), 5);
+
+        let welcome_dom = if publisher.published_count() == host.dom.len() {
+            host.dom.clone()
+        } else {
+            host.dom.clone_reachable()
+        };
+        let mut mirror = Document::from_play_dom(welcome_dom, host.title.clone());
+        assert_eq!(mirror.dom.len(), 3);
+        assert!(mirror.exists(live));
+        assert!(mirror.dom.get_by_ref(parked).is_none());
+        assert!(mirror.dom.get_by_ref(parked_child).is_none());
+        assert_eq!(mirror.dom.get_unique_id(ws), Some(live_uid));
+        assert!(mirror.dom.get_unique_id(parked).is_none());
+
+        // Later unparking re-attaches the same `Ref` under Workspace:
+        // Publisher emits `Change::Create { id: parked, .. }` and `wire::apply`
+        // must accept it cleanly instead of failing with "Invalid Play creation".
+        host.dom.transfer_within(parked, ws);
+        host.mark_tree(parked);
+        let changes = publisher.changes(&mut host);
+        assert!(
+            changes.iter().any(|c| matches!(c, Change::Create { id, parent, .. } if *id == parked && *parent == ws)),
+            "expected Create for unparked instance (changes.len() = {})",
+            changes.len()
+        );
+        let delta = apply(&mut mirror, changes, &mut TerrainMirror::default())
+            .expect("unparking a previously detached instance must apply cleanly");
+        assert!(delta.ops.contains(&RepOp::Parent(parked)));
+        assert_eq!(mirror.dom.get_by_ref(parked).map(|i| i.parent()), Some(ws));
+        assert_eq!(mirror.dom.get_by_ref(parked_child).map(|i| i.parent()), Some(parked));
     }
 }

@@ -765,6 +765,7 @@ fn run_client_thread(
                 match guest.drain_pending_messages(&mut game, &mut host, budget) {
                     Ok(live) => dirty_live |= live,
                     Err(err) => {
+                        game.error(format!("Local Play client {name} disconnected: {err}"));
                         if let Ok(mut mb) = mailbox.lock() {
                             mb.log.extend(std::mem::take(&mut game.log));
                             mb.disconnected = Some(err);
@@ -915,6 +916,7 @@ fn run_client_thread(
                 }
             }
             Err(err) => {
+                game.error(format!("Local Play client {name} disconnected: {err}"));
                 if let Ok(mut mb) = mailbox.lock() {
                     mb.log.extend(std::mem::take(&mut game.log));
                     mb.disconnected = Some(err);
@@ -932,9 +934,14 @@ fn run_client_thread(
         next_step_at = advance_next_step_at(next_step_at, step_start, interval);
     }
 
+    let pre_stop_logs = std::mem::take(&mut game.log);
     game.stop_play_now(&mut host);
+    let teardown_logs = std::mem::take(&mut game.log)
+        .into_iter()
+        .filter(|line| !line.text.starts_with("■ Stopped after "));
     if let Ok(mut mb) = mailbox.lock() {
-        mb.log.extend(std::mem::take(&mut game.log));
+        mb.log.extend(pre_stop_logs);
+        mb.log.extend(teardown_logs);
         if mb.disconnected.is_none() {
             mb.disconnected = Some("stopped".to_string());
         }

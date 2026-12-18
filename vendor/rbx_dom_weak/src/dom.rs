@@ -177,6 +177,41 @@ impl WeakDom {
         }
     }
 
+    /// Clones only instances reachable from `root_ref()`, omitting detached
+    /// orphans (`parent == Ref::none()`) and their subtrees while keeping
+    /// copy-on-write shared property maps intact.
+    pub fn clone_reachable(&self) -> WeakDom {
+        let src = &self.inner;
+        let root_ref = src.root_ref;
+        let mut instances = RefMap::with_capacity_and_hasher(src.instances.len(), Default::default());
+        let mut unique_ids = AHashSet::new();
+        let uid_key = unique_id_key();
+        let mut stack: Vec<Ref> = Vec::with_capacity(256);
+        stack.push(root_ref);
+
+        while let Some(r) = stack.pop() {
+            let Some(inst) = src.instances.get(&r) else {
+                continue;
+            };
+            if let Some(Variant::UniqueId(id)) = inst.properties.get(&uid_key) {
+                unique_ids.insert(*id);
+            }
+            stack.extend_from_slice(&inst.children);
+            instances.insert(r, inst.clone());
+        }
+
+        WeakDom {
+            departures: None,
+            inner: Arc::new(WeakDomInner {
+                instances,
+                root_ref,
+                unique_ids,
+                props_shared_dirty: src.props_shared_dirty,
+                remove_revision: src.remove_revision,
+            }),
+        }
+    }
+
     /// Subscribe to changes in sibling positions. A missing batch calls for
     /// a keyframe. Bulk detaches use a full parent record instead of slots.
     pub fn take_departures(&mut self) -> Option<Vec<(Ref, usize)>> {
@@ -1572,6 +1607,43 @@ mod test {
             .insert(ustr("UniqueId"), UniqueId::now().unwrap().into());
 
         let _ = WeakDom::from_raw(root, tree);
+    }
+
+    #[test]
+    fn clone_reachable_omits_detached_orphans() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let live_uid = UniqueId::now().unwrap();
+        let orphan_uid = UniqueId::now().unwrap();
+        let ws = dom.insert(
+            root,
+            InstanceBuilder::new("Workspace").with_property("UniqueId", live_uid),
+        );
+        let child = dom.insert(ws, InstanceBuilder::new("Part").with_name("Live"));
+        let orphan = dom.insert(
+            ws,
+            InstanceBuilder::new("Model")
+                .with_name("Detached")
+                .with_property("UniqueId", orphan_uid),
+        );
+        let orphan_child = dom.insert(orphan, InstanceBuilder::new("Part").with_name("DetachedLeaf"));
+        dom.transfer_within(orphan, Ref::none());
+
+        assert_eq!(dom.len(), 5);
+        dom.share_properties();
+        let cloned = dom.clone_reachable();
+
+        assert_eq!(cloned.len(), 3);
+        assert!(cloned.get_by_ref(root).is_some());
+        assert!(cloned.get_by_ref(ws).is_some());
+        assert!(cloned.get_by_ref(child).is_some());
+        assert!(cloned.get_by_ref(orphan).is_none());
+        assert!(cloned.get_by_ref(orphan_child).is_none());
+        assert_eq!(cloned.get_unique_id(ws), Some(live_uid));
+        assert!(cloned.get_unique_id(orphan).is_none());
+        // Original DOM keeps its detached subtree intact.
+        assert_eq!(dom.len(), 5);
+        assert!(dom.get_by_ref(orphan).is_some());
     }
 }
 

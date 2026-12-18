@@ -1060,6 +1060,133 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert!(text.starts_with("t=12.345s CLIENT id=1 gap_ms=112.4 "), "{text}");
         assert!(text.contains("tick_ms=102.0") && text.contains("host_msgs_drained=4"), "{text}");
     }
+
+    /// Real-time parallel Play Solo on a `StreamingEnabled` place where a t=0
+    /// server script creates a nearby `Part` and >64 nearby parts trigger
+    /// `apply_immediate_with_deferred` must keep the local client connected,
+    /// spawn and replicate its character, and switch `CurrentCamera` to
+    /// `Custom` following the `Humanoid`.
+    #[test]
+    fn parallel_solo_streaming_t0_part_and_backlog_stays_connected_with_custom_camera() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.workspace().unwrap();
+        if let Some(inst) = game.doc.dom.get_by_ref_mut(ws) {
+            inst.properties.insert(rbx_dom_weak::ustr("StreamingEnabled"), Variant::Bool(true));
+            inst.properties.insert(rbx_dom_weak::ustr("StreamingMinRadius"), Variant::Int32(64));
+            inst.properties.insert(rbx_dom_weak::ustr("StreamingTargetRadius"), Variant::Int32(1024));
+            inst.properties.insert(
+                rbx_dom_weak::ustr("StreamingIntegrityMode"),
+                Variant::Enum(Enum::from_u32(3)),
+            );
+        }
+        let spawn_cf = CFrame::new(Vector3::new(335.0, 12.91, 181.0), Matrix3::identity());
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(64.0, 4.0, 64.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(335.0, 10.0, 181.0), Matrix3::identity())),
+        );
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpawnLocation")
+                .with_name("SpawnLocation")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(8.0, 1.0, 8.0))
+                .with_property("CFrame", spawn_cf),
+        );
+        let folder = game.doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("NearbyParts"));
+        for i in 0..72 {
+            game.doc.dom.insert(
+                folder,
+                InstanceBuilder::new("Part")
+                    .with_name(format!("P{i}"))
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(325.0 + (i % 8) as f32, 15.0, 175.0), Matrix3::identity()),
+                    ),
+            );
+        }
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        game.doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("StartupPart")
+                .with_property(
+                    "Source",
+                    r#"
+                    local p = Instance.new("Part")
+                    p.Name = "StartupHitBox"
+                    p.Size = Vector3.new(5, 3, 4)
+                    p.Anchored = true
+                    p.CanCollide = false
+                    p.CFrame = CFrame.new(335, 15, 181)
+                    p.Parent = workspace
+                    "#,
+                ),
+        );
+
+        assert!(game.fixed_dt.is_none());
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.has_play_worker());
+        assert!(game.play_thread.as_ref().is_some_and(|t| t.parallel_clients));
+
+        let game_id = rustudio_engine::runtime::security::GAME;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut last_probe = String::new();
+        let mut ok = false;
+        while std::time::Instant::now() < deadline {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            let res = game
+                .threaded_luau_client(
+                    0,
+                    r#"
+                    local lp = game:GetService("Players").LocalPlayer
+                    local cam = workspace.CurrentCamera
+                    local ch = lp and lp.Character
+                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                    local hb = workspace:FindFirstChild("StartupHitBox")
+                    local pos = hrp and hrp.Position
+                    error(string.format(
+                        "STATE char=%s hb=%s cam=%s subj=%s pos=%s",
+                        tostring(ch ~= nil),
+                        tostring(hb ~= nil),
+                        tostring(cam and cam.CameraType),
+                        tostring(cam and cam.CameraSubject == hum and hum ~= nil),
+                        pos and string.format("%.1f,%.1f,%.1f", pos.X, pos.Y, pos.Z) or "nil"
+                    ), 0)
+                    "#,
+                    game_id,
+                )
+                .unwrap_or_default();
+            if !res.is_empty() {
+                last_probe = res;
+            }
+            if last_probe.contains("STATE char=true hb=true cam=Enum.CameraType.Custom subj=true") {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let logs: Vec<String> = game.log.iter().map(|l| l.text.clone()).collect();
+        assert!(ok, "client did not reach spawned Custom camera state; last_probe={last_probe:?}, logs={logs:?}");
+        assert!(
+            !logs.iter().any(|l| l.contains("Invalid Play creation") || l.contains("Play peer 1 left") || l.contains("Stopped after 0.0 s")),
+            "unexpected disconnect/stop log during parallel Play Solo: {logs:?}"
+        );
+
+        game.stop_play(&mut ());
+        assert!(!game.is_playing());
+        assert!(!game.has_play_worker());
+    }
 }
 use egui::Rect;
 use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};

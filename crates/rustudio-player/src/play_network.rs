@@ -1154,8 +1154,13 @@ impl Peer {
             .then(|| proxy.inputs.len().min(u8::MAX as usize) as u8);
         let local_welcome_doc = if !self.joined && self.link.is_local() {
             doc.dom.share_properties();
-            let cloned = Document::from_play_dom(doc.dom.clone(), doc.title.clone());
             self.publisher.seed(doc);
+            let cloned_dom = if self.publisher.published_count() == doc.dom.len() {
+                doc.dom.clone()
+            } else {
+                doc.dom.clone_reachable()
+            };
+            let cloned = Document::from_play_dom(cloned_dom, doc.title.clone());
             proxy.attributes.clear();
             proxy.authored_poses.clear();
             Some(cloned)

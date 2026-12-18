@@ -1098,6 +1098,10 @@ pub struct PlaySession {
     /// every joining client's `RepMap` when `StreamingEnabled` is active.
     streaming_index: Option<replicate::SharedStreamingIndex>,
     streaming_batch_id: u64,
+    /// Prefix of `server.world.rep` already applied to `streaming_index`
+    /// during a mid-tick `add_play_slot`, so `replicate_to_clients` applies
+    /// every op to `streaming_index` exactly once.
+    streaming_rep_cursor: usize,
     pub physics: PlayPhysics,
     pending_frame: Option<PendingPlayFrame>,
     /// A tick whose server half the gameplay worker already ran while it
@@ -1340,6 +1344,7 @@ impl PlaySession {
             map: Default::default(),
             streaming_index: None,
             streaming_batch_id: 0,
+            streaming_rep_cursor: 0,
             physics: PlayPhysics(None),
             pending_frame: None,
             closing: None,
@@ -3397,6 +3402,54 @@ impl Game {
         }
     }
 
+    /// Synchronizes the shared `StreamingIndex` with any unflushed server
+    /// `RepOp`s before `add_play_slot` snapshots `self.doc` for a joining
+    /// client. When no clients exist yet, startup ops are drained (the joining
+    /// client copies post-script `self.doc` directly); when clients already
+    /// exist, only the unapplied suffix is forwarded and recorded in
+    /// `streaming_rep_cursor` so `replicate_to_clients` never double-applies.
+    fn sync_streaming_index_for_join(&mut self) {
+        let Some((idx, client_count, cursor)) = self.play.as_ref().and_then(|s| {
+            Some((s.streaming_index.clone()?, s.client_count, s.streaming_rep_cursor))
+        }) else {
+            return;
+        };
+        if client_count == 0 {
+            let ops = match self.server_world() {
+                Some(w) => {
+                    w.destroyed_trees.clear();
+                    std::mem::take(&mut w.rep)
+                }
+                None => return,
+            };
+            if let Some(s) = self.play.as_mut() {
+                s.streaming_rep_cursor = 0;
+                if !ops.is_empty() {
+                    s.streaming_batch_id = s.streaming_batch_id.wrapping_add(1);
+                    let bid = s.streaming_batch_id;
+                    idx.lock().unwrap().apply_ops(&self.doc, Some(bid), &ops);
+                }
+            }
+        } else {
+            let (ops_len, pending_ops) = match self.server_world() {
+                Some(w) => {
+                    let len = w.rep.len();
+                    let start = cursor.min(len);
+                    (len, w.rep[start..].to_vec())
+                }
+                None => return,
+            };
+            if let Some(s) = self.play.as_mut() {
+                s.streaming_rep_cursor = ops_len;
+                if !pending_ops.is_empty() {
+                    s.streaming_batch_id = s.streaming_batch_id.wrapping_add(1);
+                    let bid = s.streaming_batch_id;
+                    idx.lock().unwrap().apply_ops(&self.doc, Some(bid), &pending_ops);
+                }
+            }
+        }
+    }
+
     /// Late-joins a new client (`Player{K}`, `UserId -K`) into a running
     /// multi-client ("Server & Clients") session, up to 8 concurrent clients.
     /// Returns the new client's slot index on success.
@@ -3455,6 +3508,7 @@ impl Game {
         }
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.
+        self.sync_streaming_index_for_join();
         let base_title = self
             .doc
             .title
@@ -5074,10 +5128,11 @@ impl Game {
             Vec::new()
         };
         let streaming_batch_id = if let Some(s) = self.play.as_mut() {
+            let cursor = std::mem::take(&mut s.streaming_rep_cursor).min(ops.len());
             if let Some(idx) = s.streaming_index.clone() {
                 s.streaming_batch_id = s.streaming_batch_id.wrapping_add(1);
                 let bid = s.streaming_batch_id;
-                idx.lock().unwrap().apply_ops(&self.doc, Some(bid), &ops);
+                idx.lock().unwrap().apply_ops(&self.doc, Some(bid), &ops[cursor..]);
                 Some(bid)
             } else {
                 None
