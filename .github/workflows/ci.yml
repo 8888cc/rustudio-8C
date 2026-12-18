@@ -358,3 +358,24 @@ jobs:
           else
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest
           fi
+      - name: Checkout R2 upload helper
+        uses: actions/checkout@v5
+        with:
+          path: r2-tools
+          sparse-checkout: |
+            tools/web/upload-r2.py
+          sparse-checkout-cone-mode: false
+      - name: Upload static web assets to Cloudflare R2
+        continue-on-error: true
+        env:
+          CLOUDFLARE_R2_TOKEN: ${{ secrets.CLOUDFLARE_R2_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET || 'rustudio-web-static' }}
+        run: |
+          if [ -z "$CLOUDFLARE_R2_TOKEN" ]; then
+            echo "CLOUDFLARE_R2_TOKEN not configured; skipping R2 static upload."
+            exit 0
+          fi
+          mkdir -p stage-r2
+          tar -xzf dist/rustudio-web.tar.gz -C stage-r2
+          python3 r2-tools/tools/web/upload-r2.py --dist stage-r2/rustudio-web/dist --skip-existing
